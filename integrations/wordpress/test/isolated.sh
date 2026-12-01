@@ -1,9 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-fixture="$(mktemp -d "${RUNNER_TEMP:-/tmp}/artex-r401.XXXXXX")"
+fixture="$(mktemp -d "${RUNNER_TEMP:-/tmp}/artex-r402.XXXXXX")"
 prefix="artex-$(basename "$fixture" | tr '[:upper:]' '[:lower:]')"
 host="wp.r4.test"
+# WordPress 7.1.5 with PHP 8.3.37, verified in R4-01.
+readonly wp_image='wordpress@sha256:9b46af6a41fd0dcb2e5cf85033a6350d05010356847ede1cfcac5cf94292eb26'
+readonly db_image='mariadb:11.4.13@sha256:a8992b5e5404d11e03c54a31d0c1bdea3fd116d283aa6d1a627551f29045309b'
+# The CLI tag specifies PHP 8.3. Its digest pins the exact CLI image.
+readonly wp_cli_image='wordpress:cli-php8.3@sha256:fc50189ac8d3256891d0d964f8d80cf62189eb6262f53c7fd8bfc40debd71029'
+results="$fixture/results"
+touch "$results"
+record() {
+  printf '%s %s\n' "$1" "$2" | tee -a "$results"
+}
+check() {
+  local name="$1"
+  shift
+  if "$@"; then
+    record PASS "$name"
+  else
+    record FAIL "$name"
+    return 1
+  fi
+}
 proxy_pid=""
 cleanup() {
   if [ -n "$proxy_pid" ]; then kill "$proxy_pid" 2>/dev/null || true; fi
@@ -11,14 +31,24 @@ cleanup() {
   docker network rm "$prefix" >/dev/null 2>&1 || true
   rm -rf -- "$fixture"
 }
-trap cleanup EXIT
+finish() {
+  local rc=$?
+  trap - EXIT
+  if [ "$rc" -ne 0 ] && ! awk '$1=="FAIL" {fail=1} END {exit !fail}' "$results"; then
+    record FAIL "Isolated_WordPress_suite"
+  fi
+  awk '{count[$1]++} END {printf "WordPress checks: PASS=%d FAIL=%d SKIPPED=%d\n", count["PASS"], count["FAIL"], count["SKIPPED"]}' "$results"
+  cleanup
+  exit "$rc"
+}
+trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 key="$(openssl rand -base64 32)"
 docker network create "$prefix" >/dev/null
 docker run -d --name "$prefix-db" --network "$prefix" \
   -e MARIADB_ROOT_PASSWORD=fixture-mariadb -e MARIADB_DATABASE=wordpress \
-  -e MARIADB_USER=wordpress -e MARIADB_PASSWORD=fixture-db mariadb:11.4 >/dev/null
+  -e MARIADB_USER=wordpress -e MARIADB_PASSWORD=fixture-db "$db_image" >/dev/null
 for _ in {1..45}; do
   if docker exec "$prefix-db" healthcheck.sh --connect --innodb_initialized >/dev/null 2>&1; then break; fi
   sleep 1
@@ -28,7 +58,7 @@ docker run -d --name "$prefix-wp" --network "$prefix" -p 127.0.0.1::80 \
   -e WORDPRESS_DB_HOST="$prefix-db" -e WORDPRESS_DB_USER=wordpress -e WORDPRESS_DB_PASSWORD=fixture-db \
   -e WORDPRESS_DB_NAME=wordpress -e WORDPRESS_DB_CHARSET=utf8mb4 \
   -e "WORDPRESS_CONFIG_EXTRA=define('ARTEXSEO_PILOT_USER_ID', 2);
-define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');
+require '/var/www/html/wp-content/.artex-fixture-config.php';
 define('ARTEXSEO_BRIDGE_KEY', '$key');
 define('WP_HOME', 'https://$host');
 define('WP_SITEURL', 'https://$host');
@@ -36,7 +66,7 @@ define('WP_ENVIRONMENT_TYPE', 'local');
 define('WP_HTTP_BLOCK_EXTERNAL', true);
 define('DISABLE_WP_CRON', true);
 if ((\$_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https') { \$_SERVER['HTTPS'] = 'on'; }" \
-  wordpress:php8.3-apache >/dev/null
+  "$wp_image" >/dev/null
 wp_port="$(docker port "$prefix-wp" 80)"
 wp_port="${wp_port##*:}"
 for _ in {1..45}; do
@@ -46,15 +76,22 @@ done
 wp() {
   docker run --rm --network "$prefix" --user 33:33 --volumes-from "$prefix-wp" \
     -e WORDPRESS_DB_HOST="$prefix-db" -e WORDPRESS_DB_USER=wordpress \
-    -e WORDPRESS_DB_PASSWORD=fixture-db -e WORDPRESS_DB_NAME=wordpress wordpress:cli-php8.3 wp "$@"
+    -e WORDPRESS_DB_PASSWORD=fixture-db -e WORDPRESS_DB_NAME=wordpress "$wp_cli_image" wp "$@"
 }
+set_bridge_config() {
+  docker exec -i "$prefix-wp" sh -c 'cat > /var/www/html/wp-content/.artex-fixture-config.php' <<EOF
+<?php
+$1
+EOF
+}
+set_bridge_config "define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');"
 wp core install --url="https://$host" --title="ARTEXSEO isolated WordPress" \
   --admin_user=fixture-admin --admin_email=fixture-admin@example.test --admin_password=fixture-only-admin --skip-email
 id="$(wp user create fixture-pilot fixture-pilot@example.test --role=contributor --porcelain)"
 test "$id" = 2
 wp user add-cap "$id" upload_files
 docker cp integrations/wordpress/artexseo-bridge "$prefix-wp:/var/www/html/wp-content/plugins/"
-docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/artexseo-bridge.php
+check PHP_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/artexseo-bridge.php
 wp plugin activate artexseo-bridge
 wp rewrite structure '/%postname%/'
 docker exec "$prefix-wp" sh -c 'printf "%s\n" "RewriteEngine On" "RewriteBase /" \
@@ -92,12 +129,26 @@ export ARTEX_WP_FIXTURE_ID="$(wp option get artexseo_bridge_identity)"
 wp core version
 docker exec "$prefix-db" mariadb --version
 docker exec "$prefix-wp" php -r 'echo PHP_VERSION . "\n";'
-if [ "$#" -eq 0 ]; then
-  export ARTEX_WP_FIXTURE_COMMAND="$fixture/command.json"
-  set -- go test -race -v ./server -run '^TestWordPressR401$' -count=1
+test "$(wp core version)" = "7.1.5"
+if [ "$#" -ne 0 ]; then
+  "$@"
+  exit
 fi
-"$@"
 
-if [ -n "${ARTEX_WP_FIXTURE_COMMAND:-}" ]; then
-  python3 integrations/wordpress/test/schema.py "$ARTEX_WP_FIXTURE_COMMAND"
+# The legacy fixture verifies read and deny-only behavior through real REST.
+# shellcheck source=integrations/wordpress/test/legacy-rest.sh
+source integrations/wordpress/test/legacy-rest.sh
+verify_legacy_rest
+
+export ARTEX_WP_FIXTURE_COMMAND="$fixture/command.json"
+export ARTEX_WP_FIXTURE_REQUIRED=1
+export ARTEX_TEST_REQUIRE_POSTGRES=1
+if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' > "$fixture/go-tests.json"; then
+  go_result=0
+else
+  go_result=$?
 fi
+python3 integrations/wordpress/test/go-results.py "$fixture/go-tests.json" "$results" "$go_result"
+check V1_Schema python3 integrations/wordpress/test/schema.py --schema v1
+check V2_Schema python3 integrations/wordpress/test/schema.py --schema v2
+check V2_generated_request python3 integrations/wordpress/test/schema.py --schema v2 "$ARTEX_WP_FIXTURE_COMMAND"

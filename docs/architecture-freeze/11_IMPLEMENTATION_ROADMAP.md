@@ -18,6 +18,9 @@ R1 先完成模型来源与固定合同，R2 才接统一运行。R3 的可执�
 阶段验收应提交源码、现有及新增测试、版本/对象、运行结果和失败回退证据。以 [09 风险矩阵](09_DEPENDENCY_AND_RISK_MATRIX.md) 和 [12 验收规则](12_ARCHITECTURE_VALIDATION.md) 作为交接依据。
 
 
-## R3 与 R4-01
+## R3、R4-01 与 R4-02
 
 R3 的共享注册、Planner 路径和 22 个导航槽位已在 `3674ec2` 验收。R4-01 接入 WordPress Bridge V2、连接管理、个人审批、条件写入、独立回读、对账和条件撤回。多个独立安装分站登记，写入只在明确配置的隔离单站试点开放。外部试点 WRT-30 等待专用站和授权，正式生产开关保持关闭。 [连接、协议与测试](07_WORDPRESS_BRIDGE_STANDARD.md)
+
+
+R4-02 收敛 V1 为只读历史接口，执行授权绑定当前个人批准版本。GitHub Actions 的 `wordpress` 作业自动运行固定环境下的 WordPress、PostgreSQL 和 Chromium 验收。P3-01 原测试和 R4-01 本地测试保留为各自阶段证据。外部专用站验收 WRT-30 继续等待授权。 [Bridge 协议和验收入口](07_WORDPRESS_BRIDGE_STANDARD.md)

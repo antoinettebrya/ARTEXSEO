@@ -45,6 +45,20 @@ type SEOBridgeScope struct {
 	PayloadHash        string `json:"operation_payload_hash"`
 }
 
+// The decision, its personal receipt, and the current site membership must
+// represent the same approved revision. Authorization also locks the member.
+const seoBridgeCurrentApprovalDecision = `SELECT d.actor_id,d.created_at
+FROM seo.approval_decisions d
+JOIN seo.approval_decision_receipts r
+ON (r.site_id,r.approval_id,r.approval_version,r.decision_id,r.actor_ref)=(d.site_id,d.approval_id,d.version,d.id,d.actor_id)
+JOIN seo.site_memberships m ON (m.site_id,m.account_id)=(r.site_id,r.actor_id)
+JOIN seo.accounts u ON u.id=m.account_id
+WHERE d.site_id=a.site_id AND d.approval_id=a.id AND d.version=a.version
+AND a.status='approved' AND d.decision='approved' AND d.actor_kind='account'
+AND a.record->'requester'->>'kind'='account' AND d.actor_id<>a.record->'requester'->>'id'
+AND m.revoked_at IS NULL AND u.status='active' AND m.role IN ('site_owner','seo_approver')
+AND (m.revision,m.role)=(r.membership_revision,r.membership_role)`
+
 func (x *SEOBridgeTx) Approval(id string) (SEOBridgeApproval, error) {
 	var a SEOBridgeApproval
 	var raw []byte
@@ -53,8 +67,7 @@ a.proposal_revision,a.expires_at,COALESCE(a.record->'requester'->>'id',''),COALE
 a.action_count,a.dependency_count,
 COALESCE(d.actor_id,''),d.created_at,
 COALESCE((SELECT jsonb_agg(record ORDER BY ordinal) FROM seo.approval_actions WHERE site_id=a.site_id AND approval_id=a.id),'[]')
-FROM seo.approvals a LEFT JOIN seo.approval_decisions d ON (d.site_id,d.approval_id)=(a.site_id,a.id)
-AND d.decision='approved' AND d.version<=a.version
+FROM seo.approvals a LEFT JOIN LATERAL (`+seoBridgeCurrentApprovalDecision+`) d ON true
 WHERE a.site_id=$1 AND a.id=$2 FOR UPDATE OF a`, x.Site.ID, id).
 		Scan(&a.ID, &a.Status, &a.Version, &a.Task, &a.Proposal, &a.Type, &a.Revision, &a.Expires,
 			&a.requester, &a.requesterKind, &a.count, &a.dependencies, &a.Approver, &a.Decided, &raw)
@@ -115,14 +128,12 @@ WHERE site_id=$1 AND approval_id=$2 FOR SHARE`, x.Site.ID, a.ID).Scan(&fixedRequ
 		return err
 	}
 	if approved {
-		var valid bool
-		err = x.q.QueryRowContext(x.ctx, `SELECT m.revision=r.membership_revision AND m.role=r.membership_role
-FROM seo.approval_decision_receipts r JOIN seo.site_memberships m ON (m.site_id,m.account_id)=(r.site_id,r.actor_id)
-JOIN seo.accounts a ON a.id=m.account_id
-WHERE r.site_id=$1 AND r.approval_id=$2 AND r.approval_version=$3 AND m.account_id=$4
-AND m.revoked_at IS NULL AND a.status='active' AND m.role IN ('site_owner','seo_approver') FOR SHARE OF m,a`,
-			x.Site.ID, a.ID, version, a.Approver).Scan(&valid)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && (!valid || a.Approver == a.requester) {
+		var currentApprover string
+		err = x.q.QueryRowContext(x.ctx, `SELECT d.actor_id FROM seo.approvals a
+JOIN LATERAL (`+seoBridgeCurrentApprovalDecision+` FOR SHARE OF m,u) d ON true
+WHERE a.site_id=$1 AND a.id=$2 AND a.version=$3 FOR UPDATE OF a`,
+			x.Site.ID, a.ID, version).Scan(&currentApprover)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && currentApprover != a.Approver {
 			return ErrSEOBridgeDenied
 		}
 		if err != nil {

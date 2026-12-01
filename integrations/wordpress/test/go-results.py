@@ -1,0 +1,59 @@
+"""Report Go test outcomes and require the WordPress integration to run."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+events, report = map(Path, sys.argv[1:3])
+go_status = int(sys.argv[3])
+labels = {"pass": "PASS", "fail": "FAIL", "skip": "SKIPPED"}
+outcomes = {}
+package_failures = set()
+
+with events.open() as source:
+    for line in source:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            print(line.rstrip())
+            continue
+        kind, test = event["Action"], event.get("Test")
+        if kind in ("output", "build-output"):
+            output = event.get("Output", "")
+            if "Setup token for the /setup page" not in output:
+                print(output, end="")
+        if kind in labels and test:
+            outcomes[test] = labels[kind]
+        elif kind in ("fail", "build-fail"):
+            package_failures.add(event.get("Package", "Go packages"))
+
+required = {
+    "TestWordPressConnectorBoundary",
+    "TestWordPressLedgerUpgradeRetainsConnectionAndHistory",
+    "TestWordPressExecutionReadbackKeepsOriginalBytes",
+    "TestWordPressR401",
+    "TestWordPressR401/ApprovalVersion",
+    "TestWordPressR401/DailyActionBudget",
+    "TestWordPressR401/ConcurrentEdits",
+}
+
+if os.environ.get("ARTEX_WP_FIXTURE_REQUIRE_BROWSER") == "1":
+    required.update({"TestWordPressR401/Chromium_1440", "TestWordPressR401/Chromium_412"})
+
+with report.open("a") as dest:
+    def record(status, name):
+        print(f"{status} {name}")
+        print(f"{status} {name}", file=dest)
+
+    for test, status in outcomes.items():
+        record(status, test)
+    for test in sorted(required - outcomes.keys()):
+        record("FAIL", f"{test} did not run")
+    for test in sorted(t for t in required if outcomes.get(t) == "SKIPPED"):
+        record("FAIL", f"{test} is required")
+    if go_status and "FAIL" not in outcomes.values():
+        record("FAIL", "Go test command (" + ", ".join(sorted(package_failures)) + ")")
+
+if go_status or any(outcomes.get(t) != "PASS" for t in required):
+    sys.exit(1)

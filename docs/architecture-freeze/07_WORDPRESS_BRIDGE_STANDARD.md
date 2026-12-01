@@ -22,7 +22,7 @@ ARTEXSEO Controlled Execution Bridge 是 ARTEXSEO 管理 WordPress 对象和执�
 
 | 协议 | 当前用途 |
 | --- | --- |
-| `WordPressWrite@1`、`artexseo-bridge/1` | 保留历史端点及已有回执。登记 V2 站点后默认关闭旧协议派发 |
+| `WordPressWrite@1`、`artexseo-bridge/1` | 保留已授权的身份和 V1 历史回执读取。V1 POST 返回 HTTP 403 |
 | `WordPressWrite@2`、`artexseo-bridge/2` | 当前执行。每个动作固定任务审批、动作、站点、远端对象、版本、前后字段哈希、Payload 哈希和幂等键 |
 
 V2 的 HMAC-SHA256 绑定执行 ID、fence、签发时间、过期时间和原始 Payload 摘要。Bridge 在相同 MySQL 事务内锁定对象、比较原字段与版本、写入允许字段、确认结果及保存回执。两次独立 HTTPS GET 用于查询回执和读取当前 WordPress 对象，存在修订时再查修订。WordPress 使用原生 REST 提供独立读回。固定 SQL 保留 P3-01 的原子 CAS，仅操作指定的本人草稿、媒体 Alt 与事务回执。
@@ -31,9 +31,9 @@ V2 的 HMAC-SHA256 绑定执行 ID、fence、签发时间、过期时间和原�
 
 派发、丢失响应或进程中断后，先按同一执行 ID 查远端账本并独立读对象。未知结果保留待对账。回执、派发和旧执行记录按原迁移保护。旧 V1 未知执行使用原协议核验。
 
-## 配置与验收
+## R4-01 配置与验收
 
-隔离试点运行 `integrations/wordpress/test/isolated.sh`，使用 PostgreSQL 16、WordPress、MariaDB、PHP 和本地 TLS。设置 `ARTEX_WP_FIXTURE_WEB` 为静态构建路径并提供 Chromium 时，验收执行和刷新后的回执。Schema 验证检查 V1 和 V2，并校验实际生成的 V2 命令。当前验证入口是 `TestWordPressR401`、`TestWordPressConnectorBoundary`和 `TestWordPressLedgerUpgradeRetainsConnectionAndHistory`。GitHub 的常规 Go CI 执行连接边界和迁移测试，隔离 WordPress 与 Chromium 使用单独的验收脚本。
+隔离试点运行 `integrations/wordpress/test/isolated.sh`，使用 PostgreSQL 16、WordPress、MariaDB、PHP 和本地 TLS。设置 `ARTEX_WP_FIXTURE_WEB` 为静态构建路径并提供 Chromium 时，验收执行和刷新后的回执。Schema 验证检查 V1 和 V2，并校验实际生成的 V2 命令。当前验证入口是 `TestWordPressR401`、`TestWordPressConnectorBoundary`和 `TestWordPressLedgerUpgradeRetainsConnectionAndHistory`。R4-01 的 GitHub Go CI 执行了连接边界和迁移测试，隔离 WordPress 与 Chromium 由本地验收脚本完成。
 
 WordPress 测试安装需设置 `ARTEXSEO_PILOT_USER_ID`、`ARTEXSEO_BRIDGE_SITE_ID` 和专用 32 字节 Base64 `ARTEXSEO_BRIDGE_KEY`。使用获准专用用户的 Application Password 进行登记，安装以共享时钟和 InnoDB 保证验收条件。默认配置关闭 ARTEX 派发。授权试点需同时设置 `ARTEX_SEO_WORDPRESS_WRITE_PILOT=1` 与绑定连接 ID、远端身份、能力摘要、动作和额度的 `ARTEX_SEO_WORDPRESS_PILOT_FILE`，并在 `seo.cms_write_pilot` 绑定同一连接身份。沿用原按动作计数的每日额度。
 
@@ -50,4 +50,14 @@ WordPress 测试安装需设置 `ARTEXSEO_PILOT_USER_ID`、`ARTEXSEO_BRIDGE_SITE
 | WRT-24～26 | 默认关闭写入、隔离站点试点边界、桌面和移动浏览器执行 |
 | WRT-27～29 | 不可改回执、P2 模拟和 P3 对象历史迁移、Bridge 与实际 REST 能力确认 |
 
-WRT-30 保持 **BLOCKED**，待获得专用测试站和明确授权。R4-01 的外部站点写入次数为 **0**。
+## R4-02 安全闭环与集成 CI
+
+V1 的 REST 兼容范围为身份和 V1 历史执行回执读取。已认证的 V1 POST 固定返回 `artexseo_legacy_write_disabled` 和 HTTP 403。测试覆盖缺失及无效站点 ID、有效站点 ID，以及旧开关缺失、为 false 和为 true 的情况。V1 身份明确返回只读能力。V2 派发及回执继续使用 V2 端点。
+
+当前批准人来自 `approval.status=approved` 对应的精确版本。批准决策、个人回执、站点角色和成员权限版本必须匹配。执行前再次检查审批版本、申请人与批准人的身份和当前权限、任务与 QA。V2、V3、V4 的历史样本保留原决策回执。正常重新审批沿用 `0021` 的新审批记录合同。
+
+GitHub Actions 的 `wordpress` 作业调用 `integrations/wordpress/test/isolated.sh`，使用按摘要固定的 PostgreSQL 16.16、WordPress 7.1.5 与 PHP 8.3.37、MariaDB 11.4.13、WP-CLI，以及 `go.mod` 固定的 Go。作业要求真实 HTTPS fixture、迁移回归、两版 Schema、生成的 V2 请求和两个 Chromium 尺寸。日志按命名检查项列出 PASS、FAIL 和 SKIPPED，必要用例缺失或跳过时作业失败。Chromium 执行同一隔离 WordPress 和 ARTEX API，包括批准信息、预检、确认、写入、回执刷新和真实版本冲突。
+
+R4-02 本地以 CI 必需模式运行同一脚本，共 21 项 PASS、0 项 FAIL、0 项 SKIPPED。远端结论以对应提交的 Actions 运行记录为准。
+
+WRT-30 保持 **BLOCKED**，待获得专用测试站和明确授权。R4-01 与 R4-02 的外部站点写入次数为 **0**。

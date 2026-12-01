@@ -94,6 +94,9 @@ func newWPFixture(t *testing.T) *wpFixture {
 	t.Helper()
 	addr := os.Getenv("ARTEX_WP_FIXTURE_ADDR")
 	if addr == "" {
+		if os.Getenv("ARTEX_WP_FIXTURE_REQUIRED") == "1" {
+			t.Fatal("required ARTEX_WP_FIXTURE_ADDR is missing")
+		}
 		t.Skip("run integrations/wordpress/test/isolated.sh for the isolated WordPress")
 	}
 	host, _, err := net.SplitHostPort(addr)
@@ -502,13 +505,26 @@ func TestWordPressR401(t *testing.T) {
 		t.Fatal("restore failed to preserve the original WordPress fields")
 	}
 	t.Log("WRT-12, WRT-21: title revision and conditional restoration")
-	if web := os.Getenv("ARTEX_WP_FIXTURE_WEB"); web != "" {
-		f.browser(c, client, draft, web)
-	}
+	f.browser(c, client, draft, os.Getenv("ARTEX_WP_FIXTURE_WEB"))
 	f.verifyExecutionFences(c, client, draft)
 	f.verifyRestoreConflict(c, client, draft)
 	f.verifyPilotSite(c)
 	f.verifyBridgeFields(c, client, draft)
+	t.Run("ApprovalVersion", func(t *testing.T) {
+		fixture := *f
+		fixture.t = t
+		fixture.verifyApprovalVersion(c, client, draft)
+	})
+	t.Run("DailyActionBudget", func(t *testing.T) {
+		fixture := *f
+		fixture.t = t
+		fixture.verifyDailyActionBudget()
+	})
+	t.Run("ConcurrentEdits", func(t *testing.T) {
+		fixture := *f
+		fixture.t = t
+		fixture.verifyConcurrentEdits(c, client, draft)
+	})
 	if output := os.Getenv("ARTEX_WP_FIXTURE_COMMAND"); output != "" {
 		tx, err := f.pg.BeginSEOBridge(t.Context(), wpFixtureSite, "")
 		if err != nil {
@@ -552,25 +568,37 @@ func (f *wpFixture) browser(c db.SEOBridgeConnection, client wordpress.Connector
 	}))
 	defer testServer.Close()
 	for _, width := range []string{"1440", "412"} {
-		post, err := client.ReadPost(f.t.Context(), draft)
-		if err != nil {
-			f.t.Fatal(err)
-		}
-		id := f.seedTitle(c, post, "Chromium approved "+width, "update_title")
-		f.approve(id)
-		var proposal string
-		if err := f.pg.QueryRow("SELECT proposal_id FROM seo.approvals WHERE id=$1", id).Scan(&proposal); err != nil {
-			f.t.Fatal(err)
-		}
-		command := exec.CommandContext(f.t.Context(), "node", "../integrations/wordpress/test/browser.cjs", width)
-		command.Env = append(os.Environ(), "ARTEX_WP_UI_BASE="+testServer.URL,
-			"ARTEX_WP_UI_SESSION="+f.session[f.owner], "ARTEX_WP_UI_PROPOSAL="+proposal)
-		output, err := command.CombinedOutput()
-		if err != nil {
-			f.t.Fatalf("Chromium acceptance: %s: %v", output, err)
-		}
-		f.t.Log(strings.TrimSpace(string(output)))
+		f.t.Run("Chromium_"+width, func(t *testing.T) {
+			if web == "" {
+				if os.Getenv("ARTEX_WP_FIXTURE_REQUIRE_BROWSER") == "1" {
+					t.Fatal("required ARTEX_WP_FIXTURE_WEB is missing")
+				}
+				t.Skip("build the web export and set ARTEX_WP_FIXTURE_WEB to run Chromium")
+			}
+			fixture := *f
+			fixture.t = t
+
+			post, err := client.ReadPost(fixture.t.Context(), draft)
+			if err != nil {
+				fixture.t.Fatal(err)
+			}
+			id := fixture.seedTitle(c, post, "Chromium approved "+width, "update_title")
+			fixture.approve(id)
+			var proposal string
+			if err := f.pg.QueryRow("SELECT proposal_id FROM seo.approvals WHERE id=$1", id).Scan(&proposal); err != nil {
+				fixture.t.Fatal(err)
+			}
+			command := exec.CommandContext(fixture.t.Context(), "node", "../integrations/wordpress/test/browser.cjs", width)
+			command.Env = append(os.Environ(), "ARTEX_WP_UI_BASE="+testServer.URL,
+				"ARTEX_WP_UI_SESSION="+f.session[f.owner], "ARTEX_WP_UI_PROPOSAL="+proposal)
+			output, err := command.CombinedOutput()
+			if err != nil {
+				fixture.t.Fatalf("Chromium acceptance: %s: %v", output, err)
+			}
+			fixture.t.Log(strings.TrimSpace(string(output)))
+		})
 	}
+
 }
 
 // Test only. Individual protocol assertions use the real fixture's REST

@@ -30,6 +30,7 @@ async function main() {
     const proposal = process.env.ARTEX_WP_UI_PROPOSAL;
     const row = page.getByRole("row").filter({ hasText: proposal });
     await row.getByRole("button").click();
+    await page.getByText("Review proposed changes", { exact: true }).waitFor();
     await page.getByRole("button", { name: "Run preflight" }).click();
     const execute = page.getByRole("button", { name: "Execute approved changes" });
     await execute.waitFor();
@@ -50,13 +51,22 @@ async function main() {
     });
     await page.reload();
     await page.getByText("independent_readback_verified", { exact: false }).first().waitFor();
+    // The same approved revision now conflicts with the real remote object.
+    await page.goto(base + "/function/workspace/?site=wp-fixture");
+    await page.getByRole("row").filter({ hasText: proposal }).getByRole("button").click();
+    const stale = page.waitForResponse((res) => res.request().method() === "POST" && res.url().endsWith("/preflight"));
+    await page.getByRole("button", { name: "Run preflight" }).click();
+    assert.equal((await stale).status(), 409);
+    await page.getByRole("alert").filter({ hasText: /version|scope|conflict/i }).first().waitFor();
     await page.goto(base + "/function/assets/?site=wp-fixture");
     await page.getByText("WordPress Bridge", { exact: true }).waitFor();
+    const health = page.waitForResponse((res) => res.request().method() === "POST" && res.url().endsWith("/health"));
     await page.getByRole("button", { name: "Check connection" }).click();
+    assert.equal((await health).status(), 200);
     await page.getByText("Verified", { exact: true }).first().waitFor();
     assert.equal(await page.getByLabel("Application Password").count(), 0);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
-    console.log(`WRT-26: ${viewport.width}px preflight, confirmation, write, receipt after refresh, and site-scoped connection view`);
+    console.log(`WRT-26: ${viewport.width}px preflight, confirmation, write, refreshed receipt, conflict alert, and site-scoped connection view`);
   } finally {
     await browser.close();
   }

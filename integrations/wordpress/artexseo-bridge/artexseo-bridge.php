@@ -66,32 +66,22 @@ function artexseo_bridge_storage(): bool {
         count($rows) === count($tables) && array_unique(array_map('strtolower', $rows)) === array('innodb');
 }
 
-function artexseo_bridge_description(): string {
-    $key = defined('ARTEXSEO_DESCRIPTION_META') ? ARTEXSEO_DESCRIPTION_META : '';
-    if (!is_string($key) || !preg_match('/^[a-zA-Z0-9_-]{1,64}$/D', $key)) {
-        return '';
-    }
-    $meta = get_registered_meta_keys('post', 'post')[$key] ?? array();
-    return !empty($meta['show_in_rest']) && !empty($meta['single']) && ($meta['type'] ?? '') === 'string' ? $key : '';
-}
-
 function artexseo_bridge_identity(): WP_REST_Response {
     $origin = rtrim(home_url(), '/');
-    $ready = artexseo_bridge_storage() && artexseo_bridge_secret() !== '' && rtrim(site_url(), '/') === $origin;
-    return new WP_REST_Response(array(
+    return artexseo_bridge_uncached(array(
         'origin' => $origin,
         'remote_site_identity' => get_option('artexseo_bridge_identity', ''),
         'wp_version' => get_bloginfo('version'),
         'user_id' => get_current_user_id(),
         'protocol' => 'artexseo-bridge/1',
-        'draft_create' => $ready,
-        'conditional_update' => $ready,
-        'description_field' => $ready ? artexseo_bridge_description() : '',
-        'media_alt' => $ready,
+        'draft_create' => false,
+        'conditional_update' => false,
+        'description_field' => '',
+        'media_alt' => false,
     ));
 }
 
-function artexseo_bridge_result(WP_REST_Request $request): WP_REST_Response|WP_Error {
+function artexseo_bridge_result(WP_REST_Request $request, string $contract = 'WordPressWrite@1'): WP_REST_Response|WP_Error {
     global $wpdb;
     $table = artexseo_bridge_table();
     $record = $wpdb->get_var($wpdb->prepare("SELECT result FROM $table WHERE execution_id=%s AND owner_id=%d",
@@ -102,9 +92,14 @@ function artexseo_bridge_result(WP_REST_Request $request): WP_REST_Response|WP_E
     if (!is_string($record) || $record === '') {
         return artexseo_bridge_error('execution_absent', 404);
     }
-    $response = new WP_REST_Response(json_decode($record, true, 16, JSON_THROW_ON_ERROR));
-    $response->header('Cache-Control', 'no-store, private');
-    return $response;
+    $receipt = json_decode($record, true, 16);
+    if (!is_array($receipt)) {
+        return artexseo_bridge_error('storage', 503);
+    }
+    if (($receipt['contract_version'] ?? 'WordPressWrite@1') !== $contract) {
+        return artexseo_bridge_error('execution_absent', 404);
+    }
+    return artexseo_bridge_uncached($receipt);
 }
 
 add_action('rest_api_init', static function (): void {
@@ -190,14 +185,13 @@ function artexseo_bridge_post(mysqli $db, int $id): array {
         post_author,post_modified,post_modified_gmt,post_name,post_password FROM $wpdb->posts WHERE ID=%d FOR UPDATE", $id));
 }
 
-function artexseo_bridge_apply(mysqli $db, array $plan, int $user, bool $v2 = false): array {
+function artexseo_bridge_apply(mysqli $db, array $plan, int $user): array {
     global $wpdb;
     foreach (($plan['link_targets'] ?? array()) as $destination) {
         $target = artexseo_bridge_post($db, $destination['remote_object_id']);
         if (!$target || $target['post_status'] !== 'publish' || $target['post_type'] !== $destination['remote_object_type'] ||
-            ($v2 ? ($target['post_password'] !== '' ||
-                !hash_equals(artexseo_bridge_target_version($target), $destination['remote_version'])) :
-                artexseo_bridge_modified_gmt($target) !== str_replace('T', ' ', $destination['modified_gmt']))) {
+            $target['post_password'] !== '' ||
+            !hash_equals(artexseo_bridge_target_version($target), $destination['remote_version'])) {
             throw new DomainException('target_changed');
         }
     }
@@ -213,7 +207,7 @@ function artexseo_bridge_apply(mysqli $db, array $plan, int $user, bool $v2 = fa
     $beforeVersion = $row ? artexseo_bridge_version($row) : '';
     if (!$row || (int) $row['post_author'] !== $user ||
         ($media ? $row['post_type'] !== 'attachment' || $row['post_status'] !== 'inherit' :
-            $row['post_type'] !== ($v2 ? $kind : 'post') || $row['post_status'] !== 'draft')) {
+            $row['post_type'] !== $kind || $row['post_status'] !== 'draft')) {
         throw new DomainException('object_scope_changed');
     }
     if (!hash_equals($beforeVersion, $plan['expected_version'])) {
@@ -237,10 +231,10 @@ function artexseo_bridge_apply(mysqli $db, array $plan, int $user, bool $v2 = fa
             $assignments[] = $wpdb->prepare("$column=%s", $value);
             continue;
         }
-        $key = $field === 'alt' ? '_wp_attachment_image_alt' : artexseo_bridge_description();
-        if ($key === '') {
+        if ($field !== 'alt') {
             throw new DomainException('unsupported');
         }
+        $key = '_wp_attachment_image_alt';
         $results = artexseo_bridge_query($db, $wpdb->prepare(
             "SELECT meta_id,meta_key,meta_value FROM $wpdb->postmeta WHERE post_id=%d FOR UPDATE", $id));
         $matched = array_values(array_filter($results->fetch_all(MYSQLI_ASSOC), static fn($item) => $item['meta_key'] === $key));
@@ -266,148 +260,8 @@ function artexseo_bridge_uuid(mixed $value): bool {
     return is_string($value) && preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/D', $value) === 1;
 }
 
-function artexseo_bridge_plan_valid(array $plan): bool {
-    $expected = array('contract_version','remote_site_identity','approval_id','approval_version',
-        'remote_object_type','remote_object_id','remote_parent','remote_parent_version','expected_version','link_targets','before','after');
-    if (count($plan) !== count($expected) || array_diff($expected, array_keys($plan)) ||
-        $plan['contract_version'] !== 'WordPressWrite@1' || $plan['remote_site_identity'] !== get_option('artexseo_bridge_identity') ||
-        !artexseo_bridge_uuid($plan['approval_id']) || !is_int($plan['approval_version']) || $plan['approval_version'] < 2 ||
-        !is_int($plan['remote_object_id']) || $plan['remote_object_id'] < 0 || !is_int($plan['remote_parent']) ||
-        !is_string($plan['expected_version']) || !is_string($plan['remote_parent_version']) ||
-        !is_array($plan['before']) || !is_array($plan['after']) ||
-        ($plan['link_targets'] !== null && !is_array($plan['link_targets'])) ||
-        count($plan['after']) < 1) {
-        return false;
-    }
-    foreach (($plan['link_targets'] ?? array()) as $target) {
-        if (!is_array($target) || !is_int($target['remote_object_id'] ?? null) || $target['remote_object_id'] < 1 ||
-            !in_array($target['remote_object_type'] ?? '', array('post','page'), true) ||
-            !is_string($target['modified_gmt'] ?? null) || strlen($target['modified_gmt']) !== 19) {
-            return false;
-        }
-    }
-    $keys = array_keys($plan['after']);
-    foreach (array($plan['before'], $plan['after']) as $fields) {
-        foreach ($fields as $value) {
-            if (!is_string($value) || strlen($value) > 479232 || str_contains($value, "\0")) {
-                return false;
-            }
-        }
-    }
-    if ($plan['remote_object_id'] === 0) {
-        return $plan['remote_object_type'] === 'post' && $plan['remote_parent'] === 0 && $plan['expected_version'] === '' &&
-            count($plan['before']) === 0 && count($keys) === 2 && !array_diff(array('title','content'), $keys) &&
-            $plan['after']['title'] !== '' && $plan['after']['content'] !== '';
-    }
-    if (!preg_match('/^[0-9a-f]{64}$/D', $plan['expected_version']) || array_keys($plan['before']) !== $keys ||
-        !current_user_can('edit_post', $plan['remote_object_id'])) {
-        return false;
-    }
-    if ($plan['remote_object_type'] === 'media') {
-        return $plan['remote_parent'] > 0 && preg_match('/^[0-9a-f]{64}$/D', $plan['remote_parent_version']) &&
-            $keys === array('alt') &&
-            current_user_can('edit_post', $plan['remote_parent']) && sanitize_text_field($plan['after']['alt']) === $plan['after']['alt'];
-    }
-    return $plan['remote_object_type'] === 'post' && $plan['remote_parent'] === 0 &&
-        !array_diff($keys, array('content','title','description')) &&
-        (!in_array('description', $keys, true) || (artexseo_bridge_description() !== '' &&
-            current_user_can('edit_post_meta', $plan['remote_object_id'], artexseo_bridge_description()) &&
-            sanitize_meta(artexseo_bridge_description(), $plan['after']['description'], 'post', 'post') === $plan['after']['description']));
-}
-
-function artexseo_bridge_execute(WP_REST_Request $request): WP_REST_Response|WP_Error {
-    global $wpdb;
-    if (artexseo_bridge_scope() !== '' &&
-        (!defined('ARTEXSEO_BRIDGE_LEGACY_WRITES') || ARTEXSEO_BRIDGE_LEGACY_WRITES !== true)) {
-        return artexseo_bridge_error('legacy_write_disabled', 403);
-    }
-    if (strlen($request->get_body()) > 2 * 1024 * 1024) {
-        return artexseo_bridge_error('payload_limit', 413);
-    }
-    $envelope = $request->get_json_params();
-    if (!is_array($envelope)) {
-        return artexseo_bridge_error('input', 400);
-    }
-    $id = $envelope['execution_id'] ?? '';
-    $raw = $envelope['plan'] ?? null;
-    $fence = $envelope['fencing_token'] ?? null;
-    $expires = $envelope['expires_ms'] ?? null;
-    $signature = $envelope['signature'] ?? '';
-    if (!artexseo_bridge_uuid($id) || !is_string($raw) || !is_int($fence) || $fence < 1 || $fence > 5 ||
-        !is_int($expires) || !is_string($signature) || strlen($signature) !== 64) {
-        return artexseo_bridge_error('input', 400);
-    }
-    $secret = artexseo_bridge_secret();
-    $hash = hash('sha256', $raw);
-    $message = implode("\n", array('WordPressWrite@1', $id, $fence, $expires, $hash));
-    if ($secret === '' || !hash_equals(hash_hmac('sha256', $message, $secret), $signature)) {
-        return artexseo_bridge_error('permit', 403);
-    }
-    $now = (int) floor(microtime(true) * 1000);
-    if ($expires <= $now || $expires > $now + 15000) {
-        return artexseo_bridge_error('permit_expired', 409);
-    }
-    try {
-        $plan = json_decode($raw, true, 24, JSON_THROW_ON_ERROR);
-    } catch (Throwable $exception) {
-        return artexseo_bridge_error('input', 400);
-    }
-    if (!is_array($plan) || !artexseo_bridge_plan_valid($plan)) {
-        return artexseo_bridge_error('scope', 403);
-    }
-    if (!artexseo_bridge_storage()) {
-        return artexseo_bridge_error('storage', 503);
-    }
-    $db = $wpdb->dbh;
-    $table = artexseo_bridge_table();
-    $user = get_current_user_id();
-    try {
-        artexseo_bridge_query($db, 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-        if (!$db->begin_transaction()) {
-            throw new RuntimeException('storage');
-        }
-        artexseo_bridge_query($db, $wpdb->prepare("INSERT INTO $table (execution_id,owner_id,payload_hash,result)
-            VALUES(%s,%d,%s,'') ON DUPLICATE KEY UPDATE execution_id=execution_id", $id, $user, $hash));
-        $claim = artexseo_bridge_row($db, $wpdb->prepare("SELECT owner_id,payload_hash,result FROM $table WHERE execution_id=%s FOR UPDATE", $id));
-        if ((int) $claim['owner_id'] !== $user || !hash_equals($claim['payload_hash'], $hash)) {
-            throw new DomainException('key_conflict');
-        }
-        if ($claim['result'] !== '') {
-            $db->rollback();
-            return new WP_REST_Response(json_decode($claim['result'], true, 16, JSON_THROW_ON_ERROR));
-        }
-        if ($expires <= (int) floor(microtime(true) * 1000)) {
-            throw new DomainException('permit_expired');
-        }
-        list($object, $revision, $before, $after) = artexseo_bridge_apply($db, $plan, $user);
-        $result = array(
-            'execution_id' => $id, 'payload_hash' => $hash, 'remote_site_identity' => $plan['remote_site_identity'],
-            'approval_id' => $plan['approval_id'], 'approval_version' => $plan['approval_version'], 'fencing_token' => $fence,
-            'remote_object_type' => $plan['remote_object_type'], 'remote_object_id' => $object,
-            'remote_revision_id' => $revision, 'before_version' => $before, 'after_version' => $after,
-        );
-        artexseo_bridge_query($db, $wpdb->prepare("UPDATE $table SET result=%s WHERE execution_id=%s",
-            wp_json_encode($result), $id));
-        if ($expires <= (int) floor(microtime(true) * 1000)) {
-            throw new DomainException('permit_expired');
-        }
-        if (!$db->commit()) {
-            throw new RuntimeException('storage');
-        }
-    } catch (Throwable $exception) {
-        try {
-            $db->rollback();
-        } catch (Throwable $ignored) {
-            // The server's ledger is checked after an ambiguous disconnect.
-        }
-        $conflict = $exception instanceof DomainException;
-        return artexseo_bridge_error($conflict ? $exception->getMessage() : 'storage', $conflict ? 409 : 503);
-    }
-    clean_post_cache($object);
-    if ($revision > 0) {
-        clean_post_cache($revision);
-    }
-    return new WP_REST_Response($result, 201);
+function artexseo_bridge_execute(): WP_Error {
+    return artexseo_bridge_error('legacy_write_disabled', 403);
 }
 
 function artexseo_bridge_scope(): string {
@@ -463,13 +317,13 @@ function artexseo_bridge_target(WP_REST_Request $request): WP_REST_Response|WP_E
 }
 
 function artexseo_bridge_result_v2(WP_REST_Request $request): WP_REST_Response|WP_Error {
-    $response = artexseo_bridge_result($request);
+    $response = artexseo_bridge_result($request, 'WordPressWrite@2');
     if (is_wp_error($response)) {
         return $response;
     }
     $record = $response->get_data();
-    if (($record['contract_version'] ?? '') !== 'WordPressWrite@2' ||
-        $record['site_id'] !== artexseo_bridge_scope() || $record['remote_site_identity'] !== get_option('artexseo_bridge_identity')) {
+    if (($record['site_id'] ?? '') !== artexseo_bridge_scope() ||
+        ($record['remote_site_identity'] ?? '') !== get_option('artexseo_bridge_identity')) {
         return artexseo_bridge_error('execution_absent', 404);
     }
     return $response;
@@ -739,7 +593,7 @@ function artexseo_bridge_execute_v2(WP_REST_Request $request): WP_REST_Response|
         if ($expires <= (int) floor(microtime(true) * 1000)) {
             throw new DomainException('permit_expired');
         }
-        list($object, $revision, $before, $after) = artexseo_bridge_apply($db, $plan, $user, true);
+        list($object, $revision, $before, $after) = artexseo_bridge_apply($db, $plan, $user);
         artexseo_bridge_verify_fields($db, $object, $plan['after']);
         $result = array(
             'contract_version' => 'WordPressWrite@2', 'execution_id' => $id, 'payload_hash' => $hash,
