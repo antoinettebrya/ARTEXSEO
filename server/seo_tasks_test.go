@@ -18,7 +18,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-func seoRuntimeTestDB(t *testing.T) *db.DB {
+func seoRuntimeTestDSN(t *testing.T) string {
 	t.Helper()
 	dsn, _, err := db.DSN()
 	if err != nil {
@@ -28,14 +28,13 @@ func seoRuntimeTestDB(t *testing.T) *db.DB {
 	if err != nil {
 		t.Fatal("invalid test PostgreSQL URL")
 	}
-	name := "artex_r2_http_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	name := "artex_seo_test_" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	target.Path = "/" + name
-	pg, err := db.Open(target.String())
-	if err != nil {
-		db.SkipPGUnavailable(t, err)
-	}
+	isolated := target.String()
 	t.Cleanup(func() {
-		pg.Close()
+		if t.Skipped() {
+			return
+		}
 		target.Path = "/postgres"
 		admin, err := sql.Open("pgx", target.String())
 		if err != nil {
@@ -43,10 +42,20 @@ func seoRuntimeTestDB(t *testing.T) *db.DB {
 			return
 		}
 		defer admin.Close()
-		if _, err := admin.Exec(`DROP DATABASE "` + name + `" WITH (FORCE)`); err != nil {
+		if _, err := admin.Exec(`DROP DATABASE IF EXISTS "` + name + `" WITH (FORCE)`); err != nil {
 			t.Error(err)
 		}
 	})
+	return isolated
+}
+
+func seoRuntimeTestDB(t *testing.T) *db.DB {
+	t.Helper()
+	pg, err := db.Open(seoRuntimeTestDSN(t))
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { pg.Close() })
 	if err := pg.InitSecrets(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
@@ -54,6 +63,15 @@ func seoRuntimeTestDB(t *testing.T) *db.DB {
 }
 
 func TestSEOSharedWorkerThroughAuthenticatedQueueAndRestart(t *testing.T) {
+	t.Run("shared manager", func(t *testing.T) {
+		testSEOSharedWorkerThroughAuthenticatedQueueAndRestart(t, false)
+	})
+	t.Run("SEO product", func(t *testing.T) {
+		testSEOSharedWorkerThroughAuthenticatedQueueAndRestart(t, true)
+	})
+}
+
+func testSEOSharedWorkerThroughAuthenticatedQueueAndRestart(t *testing.T, product bool) {
 	pg := seoRuntimeTestDB(t)
 	type modelCall struct {
 		Model     string `json:"model"`
@@ -96,7 +114,7 @@ func TestSEOSharedWorkerThroughAuthenticatedQueueAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	newServer := func(enabled bool) (*Server, func()) {
-		m := &Manager{pg: pg, tasks: map[string]*Task{}}
+		m := &Manager{pg: pg, tasks: map[string]*Task{}, legacyHistoryOnly: product}
 		ctx, cancel := context.WithCancel(context.Background())
 		e := NewEngine(m)
 		s := &Server{m: m, engine: e, ctx: ctx, jwtKey: key}
@@ -226,7 +244,11 @@ func TestSEOSharedWorkerThroughAuthenticatedQueueAndRestart(t *testing.T) {
 	if s.m.SetActive(i64s(*beta.SharedTaskID)) || s.m.ActiveTask() != nil || len(s.m.List()) != 0 {
 		t.Fatal("SEO task became available to the legacy task view")
 	}
-	request(handler, http.MethodDelete, "/api/tasks/"+i64s(*beta.SharedTaskID), "", "", true, http.StatusNotFound)
+	legacyDeleteStatus := http.StatusNotFound
+	if product {
+		legacyDeleteStatus = http.StatusGone
+	}
+	request(handler, http.MethodDelete, "/api/tasks/"+i64s(*beta.SharedTaskID), "", "", true, legacyDeleteStatus)
 	paused := decodeTask(request(handler, http.MethodPost, betaPath+"/control", `{"action":"pause"}`, "", true, http.StatusOK))
 	if paused.RuntimeState != "paused" {
 		t.Fatalf("pause did not persist: %+v", paused)

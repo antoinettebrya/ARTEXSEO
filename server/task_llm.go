@@ -758,7 +758,7 @@ func (s *Server) globalProviderWithProfile() (llm.Provider, agent.Config, int64,
 // the task chain, then global. An exhausted chain is a hard stop for unbound
 // roles rather than a silent fall through to global — same as current().
 func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
-	if t == nil || len(agentKeys) == 0 {
+	if !s.m.allowsTaskExecution(t) || len(agentKeys) == 0 {
 		return false
 	}
 	state := t.llmStateSnapshot()

@@ -83,7 +83,7 @@ func (s *Server) startTaskEngine(t *Task) {
 }
 
 func (s *Server) occupiesConcurrencySlot(t *Task) bool {
-	if t == nil {
+	if !s.m.allowsTaskExecution(t) {
 		return false
 	}
 	lifecycle := t.lifecycleSnapshot()
@@ -127,6 +127,9 @@ func (s *Server) admitPausedTask(t *Task) (queued bool, err error) {
 func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued bool, err error) {
 	if t == nil {
 		return false, fmt.Errorf("task not found")
+	}
+	if !s.m.allowsTaskExecution(t) {
+		return false, errLegacyTaskReadOnly
 	}
 	if mode != "bootstrap" {
 		mode = "resume"
@@ -249,6 +252,9 @@ func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 }
 
 func (s *Server) startAdmittedTask(t *Task, mode string) {
+	if !s.m.allowsTaskExecution(t) {
+		return
+	}
 	if t.Domain == db.TaskDomainSEO {
 		s.engine.Resume(t)
 		s.engine.Run(s.ctx, t)

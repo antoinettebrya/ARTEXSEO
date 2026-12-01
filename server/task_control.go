@@ -97,6 +97,9 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 	if t == nil {
 		return taskControlResult{}, fmt.Errorf("task not found")
 	}
+	if !s.m.allowsTaskExecution(t) {
+		return taskControlResult{}, errLegacyTaskReadOnly
+	}
 	out := taskControlResult{ID: t.ID}
 	switch action {
 	case "pause":

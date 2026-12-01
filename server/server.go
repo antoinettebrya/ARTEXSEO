@@ -211,20 +211,21 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	s.initSetupToken()
 	s.loadPasswordVersion()
-	s.initSideQuestions()
+	if !m.legacyHistoryOnly {
+		s.initSideQuestions()
+		// Each legacy task has a stable router through its Agent bindings,
+		// explicit task chain and the shared global provider.
+		s.engine.SetAuthoritativeAgentResolver(func(t *Task) (*agent.Planner, *agent.Worker) {
+			if !s.taskRuntimeAvailable(t, "planner", "worker") {
+				return nil, nil
+			}
+			b := s.agentsForTask(t)
+			return b.pl, b.wk
+		})
+	}
 	// Circuit-breaker thresholds/cooldowns are hot parameters on the failure path; push the global retry policy to the Registry once at startup,
 	// and again on every policy save (saveLLMRetryPolicy).
 	s.applyRetryPolicy()
-	// Every task uses a stable task router. An empty explicit chain is resolved by
-	// that router through Agent bindings and then the global provider, so adding a
-	// first chain to a running task takes effect on its very next LLM call.
-	s.engine.SetAuthoritativeAgentResolver(func(t *Task) (*agent.Planner, *agent.Worker) {
-		if !s.taskRuntimeAvailable(t, "planner", "worker") {
-			return nil, nil
-		}
-		b := s.agentsForTask(t)
-		return b.pl, b.wk
-	})
 	// Global readiness (Ready()/llm_configured): a global active LLM provider is
 	// installed. Task-level runnability is separate (ReadyFor → the resolver above).
 	s.engine.SetReadiness(func() bool {
@@ -234,7 +235,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	})
 	// Wire DB-stored prompt templates into the agents (new design plan §3.3 / §5a). With no
 	// override row, agents keep their built-in defaults — behavior is unchanged.
-	if m.pg != nil {
+	if m.pg != nil && !m.legacyHistoryOnly {
 		agent.SetPromptOverride(func(key string) (string, bool) {
 			a, err := m.pg.GetAgentByKey(key)
 			if err != nil || a == nil {
@@ -296,6 +297,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		// and only allowlisted chats are served; long polling only, so no inbound port is opened.
 		s.chatBridges = newChatBridgeRunner(m.pg)
 		go s.chatBridges.Run(s.ctx)
+	}
+	if m.pg != nil {
 		logSink.SetDB(ctx, m.pg) // restore last 100 log rows and enable async persistence
 	}
 	// precedence: persisted DB config > env.
@@ -314,7 +317,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	} else {
 		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
 	}
-	s.initTaskArchiveStore()
+	if !m.legacyHistoryOnly {
+		s.initTaskArchiveStore()
+	}
 	if m.pg != nil && os.Getenv("ARTEX_SEO_SHARED_TASKS") == "1" {
 		if err := s.enableSEOSharedTasks(newSEOPlanProvider()); err != nil {
 			log.Printf("[seo] shared task startup: %v", err)
@@ -328,12 +333,15 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if s.scrubSecrets {
 		ScrubSecretEnv()
 	}
-	// Fill the tool cache for any enabled MCP that has none yet (notably the
-	// seeded browser MCP on first run). Async so it never blocks startup.
-	go s.discoverEmptyMCPsOnStartup()
+	if !m.legacyHistoryOnly {
+		// Fill the tool cache for enabled MCPs with no cache on startup.
+		go s.discoverEmptyMCPsOnStartup()
+	}
 	s.restoreTaskRuntimes()
 	go s.reconcileConcurrency()
-	s.startTaskArchiveWorker()
+	if !m.legacyHistoryOnly {
+		s.startTaskArchiveWorker()
+	}
 	s.wireInterceptReviewer() // LLM fallback approval: commands that hit no interception rule go to the model for judgment
 	return s
 }
@@ -345,7 +353,7 @@ func (s *Server) restoreTaskRuntimes() {
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
-		if t.Domain == db.TaskDomainSEO && s.engine.seoPlanProvider == nil {
+		if !m.allowsTaskExecution(t) || (t.Domain == db.TaskDomainSEO && s.engine.seoPlanProvider == nil) {
 			continue
 		}
 		lifecycle := t.lifecycleSnapshot()
@@ -587,22 +595,21 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	// (agentsForTask), resolved through the engine's authoritative resolver. Global
 	// readiness (Ready()/llm_configured) is reported from s.llmOn, set below.
 
-	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
-	win := cfg.CompactionWindow()
 	// chat stays the GLOBAL fallback since one ChatAgent serves many agent keys — its
 	// per-agent binding is resolved at Chat time (runConversationSync →
 	// chatAgentForProfile). The main-agent has no global instance: each task builds its
 	// own via agentsForTask (task-routed), so nothing is constructed for it here.
 	s.cfgMu.Lock()
-	// chat agent serves MANY custom agents by key → it holds the GLOBAL opts
-	// (backend/key) and gates Enabled per-conversation-agent at Chat time. Conversations always use the active profile.
-	s.chatAgent = agent.NewChatAgent(prov, cfg.Model, s.m.dir, tx, win) // chat page runner
-	s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	s.chatAgent.SetWebSearch(s.m.WebSearchOpts())
-	s.chatAgent.SetGuard(s.chatGuard())
-	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
-	s.chatAgent.SetMaxTokens(maxTokensResolver(cfg))
-	s.chatAgent.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (read per run)
+	if !s.m.legacyHistoryOnly {
+		tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
+		s.chatAgent = agent.NewChatAgent(prov, cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
+		s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+		s.chatAgent.SetWebSearch(s.m.WebSearchOpts())
+		s.chatAgent.SetGuard(s.chatGuard())
+		s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
+		s.chatAgent.SetMaxTokens(maxTokensResolver(cfg))
+		s.chatAgent.SetNoaEnabled(s.m.NoaCompactionEnabled)
+	}
 	s.llmProv = prov
 	s.llmCfg = cfg
 	s.llmHealthProfileID = healthID
@@ -1118,7 +1125,11 @@ func (s *Server) Handler() http.Handler {
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (public — auth is enforced client-side and on the API). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
-	api := cors(s.requireAuth(mux))
+	var routes http.Handler = mux
+	if s.m != nil && s.m.legacyHistoryOnly {
+		routes = seoProductAPI(mux)
+	}
+	api := cors(s.requireAuth(routes))
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
 	webui := s.webuiHandler()
@@ -1257,7 +1268,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		if companyParam != "" && (companyErr != nil || !slices.Contains(t.lifecycleSnapshot().CompanyIDs, companyID)) {
 			continue
 		}
-		dto := taskDTO(t, s.resolvedTaskStatus(t))
+		dto := s.taskView(t)
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		s.applyTaskMetrics(&dto, t, metrics[t.ExpID])
 		dtos = append(dtos, dto)
@@ -1288,12 +1299,20 @@ func (s *Server) applyTaskMetrics(dto *TaskDTO, t *Task, metric db.TaskListMetri
 	}
 }
 
+func (s *Server) taskView(t *Task) TaskDTO {
+	dto := taskDTO(t, s.resolvedTaskStatus(t))
+	dto.ReadOnly = !s.m.allowsTaskExecution(t)
+	return dto
+}
+
 func (s *Server) resolvedTaskStatus(t *Task) string {
 	if t == nil {
 		return "created"
 	}
 	lifecycle := t.lifecycleSnapshot()
 	switch {
+	case !s.m.allowsTaskExecution(t):
+		return lifecycle.Status
 	case isTerminalStatus(lifecycle.Status):
 		return lifecycle.Status
 	case lifecycle.Queued:
@@ -2167,7 +2186,7 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	dto := taskDTO(t, s.resolvedTaskStatus(t))
+	dto := s.taskView(t)
 	metrics, err := s.m.PG().TaskListMetrics(t.ExpID)
 	if err != nil {
 		log.Printf("[tasks] detail metrics query failed for %s — metrics zeroed: %v", t.ID, err)
@@ -4117,6 +4136,16 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	if s.m.legacyHistoryOnly &&
+		(req.TrafficCapture != nil || req.AgentTrafficBinding != nil || req.PythonInterp != nil ||
+			req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil ||
+			req.TavilyKey != nil || req.KeenableKey != nil || req.WebSearchProxy != nil ||
+			req.TriageProfileID != nil || req.TriageMinConfidence != nil || req.NotifyEnabled != nil ||
+			req.NotifyBaseURL != nil || req.NotifyDigestMins != nil || req.NotifySummaryMaxRunes != nil ||
+			req.NotifyAssetsMaxShown != nil || req.NoiseProfile != nil) {
+		writeErr(w, http.StatusGone, "legacy execution settings are retired")
 		return
 	}
 	// Validated before any other field is written, so a bad value changes nothing.

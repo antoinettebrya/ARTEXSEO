@@ -275,6 +275,7 @@ retry_stream_interval_ms=$24,user_agent=$25,custom_headers=CASE WHEN $27 THEN $2
 var (
 	ErrActiveLLMProfileDelete      = errors.New("cannot delete the active LLM profile; activate another profile first")
 	ErrLLMProfileReferencesChanged = errors.New("LLM profile references changed while deleting; retry the request")
+	ErrLLMProfileHistoryReference  = errors.New("the LLM profile is referenced by historical records")
 	ErrLLMProfileNotFound          = errors.New("LLM profile not found")
 	ErrLLMCredentialRouteChanged   = errors.New("enter the API key again when changing the provider, base URL or proxy")
 )
@@ -289,6 +290,16 @@ func (d *DB) DeleteProfile(id int64) error {
 // the profile row lock. A bound prevents a continuously changing workload from
 // keeping an HTTP request alive forever.
 func (d *DB) DeleteProfileContext(ctx context.Context, id int64) error {
+	return d.deleteProfileContext(ctx, id, false)
+}
+
+// DeleteUnreferencedProfileContext preserves the original profile bindings of
+// historical tasks, agents, and conversations when managing SEO models.
+func (d *DB) DeleteUnreferencedProfileContext(ctx context.Context, id int64) error {
+	return d.deleteProfileContext(ctx, id, true)
+}
+
+func (d *DB) deleteProfileContext(ctx context.Context, id int64, protectReferences bool) error {
 	const (
 		maxAttempts = 8
 		maxDuration = 15 * time.Second
@@ -299,7 +310,7 @@ func (d *DB) DeleteProfileContext(ctx context.Context, id int64) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		retry, err := d.deleteProfile(ctx, id)
+		retry, err := d.deleteProfile(ctx, id, protectReferences)
 		if err != nil || !retry {
 			return err
 		}
@@ -307,7 +318,7 @@ func (d *DB) DeleteProfileContext(ctx context.Context, id int64) error {
 	return fmt.Errorf("%w: profile %d", ErrLLMProfileReferencesChanged, id)
 }
 
-func (d *DB) deleteProfile(ctx context.Context, id int64) (bool, error) {
+func (d *DB) deleteProfile(ctx context.Context, id int64, protectReferences bool) (bool, error) {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -387,6 +398,10 @@ ORDER BY ref_kind, ref_id`, id)
 		return false, err
 	}
 	for rows.Next() {
+		if protectReferences {
+			rows.Close()
+			return false, ErrLLMProfileHistoryReference
+		}
 		var (
 			kind  string
 			rowID int64

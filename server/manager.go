@@ -258,12 +258,13 @@ type DeleteTaskResult struct {
 // Manager owns the PostgreSQL data source (asset graph + every task's exploration
 // graph + config) and the in-memory set of task handles.
 type Manager struct {
-	dir         string
-	pg          *pgdb.DB
-	assets      *pgdb.AssetStore
-	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
-	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
-	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	legacyHistoryOnly bool
+	dir               string
+	pg                *pgdb.DB
+	assets            *pgdb.AssetStore
+	traffic           *traffic.Traffic       // process-wide recording proxy (may be nil)
+	enrich            *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
+	interceptor       *intercept.Interceptor // user-configured tool-call interception rules
 
 	taskUserAgents config.TaskUserAgents // existing tasks verified at startup
 
@@ -411,6 +412,15 @@ func (m *Manager) Enrich() *enrich.Engine { return m.enrich }
 // NewManager connects to PostgreSQL and, if proxyAddr is non-empty, starts the
 // traffic-recording proxy. PostgreSQL is required (it is the single data source).
 func NewManager(dir, proxyAddr string) (*Manager, error) {
+	return newManager(dir, proxyAddr, false)
+}
+
+// NewSEOManager opens the shared stores with legacy tasks available as history.
+func NewSEOManager(dir string) (*Manager, error) {
+	return newManager(dir, "", true)
+}
+
+func newManager(dir, proxyAddr string, legacyHistoryOnly bool) (*Manager, error) {
 	cfg, err := config.Load()
 	if err != nil {
 		return nil, err
@@ -432,7 +442,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		return nil, err
 	}
 	log.Printf("[pg] database config source: %s", source)
-	pg, err := pgdb.Open(dsn)
+	open := pgdb.Open
+	if legacyHistoryOnly {
+		open = pgdb.OpenSEO
+	}
+	pg, err := open(dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -455,9 +469,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		pg.Close()
 		return nil, fmt.Errorf("secrets at rest: %w", err)
 	}
-	if err := pg.RecoverFindingRetests(); err != nil {
-		pg.Close()
-		return nil, fmt.Errorf("recover finding retests: %w", err)
+	if !legacyHistoryOnly {
+		if err := pg.RecoverFindingRetests(); err != nil {
+			pg.Close()
+			return nil, fmt.Errorf("recover finding retests: %w", err)
+		}
 	}
 	egress.SetProfile(startupNoiseProfile(pg))
 	if err := pg.EnsureLLMRecordsTable(); err != nil {
@@ -468,7 +484,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	}
 	m := &Manager{
 		dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg),
-		taskUserAgents: cfg.TaskUserAgents,
+		taskUserAgents: cfg.TaskUserAgents, legacyHistoryOnly: legacyHistoryOnly,
 	}
 	// Behind any proxy in the path (the recording proxy, the global egress proxy,
 	// or a custom tool's own proxy) the proxy chooses the address, so a target
@@ -568,16 +584,20 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			log.Printf("[proxy] global proxy %q invalid, ignored; set it again in Settings (shown without credentials, empty when it cannot be parsed)", proxyWithoutCredentials(m.globalProxy))
 		}
 	}
-	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
-	// Reconcile the seeded browser MCP with the persisted capture state, so a
-	// restart with capture already on keeps Playwright routed through the proxy.
-	m.syncBrowserMCPProxy()
+	if !legacyHistoryOnly {
+		m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
+		// Keep the seeded browser MCP in sync with the persisted capture state.
+		m.syncBrowserMCPProxy()
+	}
 	return m, nil
 }
 
 // TrafficEnabled reports whether traffic capture is on (default off). When off,
 // no proxy/traffic tools/prompt are injected into agents (nothing is recorded).
 func (m *Manager) TrafficEnabled() bool {
+	if m.legacyHistoryOnly {
+		return false
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.trafficOn
@@ -777,6 +797,9 @@ const browserMCPName = "browser"
 // capture off → strip both. Idempotent, and a no-op if the user deleted/renamed the
 // MCP. Must be called WITHOUT m.mu held (ProxyAddr/ProxyCACert take the lock).
 func (m *Manager) syncBrowserMCPProxy() {
+	if m.legacyHistoryOnly {
+		return
+	}
 	servers, err := m.pg.ListMCP()
 	if err != nil {
 		log.Printf("[mcp] browser proxy sync: failed to read MCP list: %v", err)
@@ -1129,6 +1152,9 @@ func (m *Manager) CreateTask(description, goal string, llmProfileID *int64, time
 }
 
 func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.TaskCreateOptions) (*Task, error) {
+	if m.legacyHistoryOnly {
+		return nil, errLegacyTaskReadOnly
+	}
 	if len(opts.CompanyIDs) > 0 {
 		m.companyMu.Lock()
 		defer m.companyMu.Unlock()
@@ -1149,7 +1175,7 @@ func (m *Manager) registerTask(pt *pgdb.Task) *Task {
 	}
 	t := m.taskFromPG(pt)
 	m.tasks[t.ID] = t
-	if t.Domain != pgdb.TaskDomainSEO {
+	if m.allowsTaskExecution(t) && t.Domain != pgdb.TaskDomainSEO {
 		m.active = t.ID
 	}
 	return t
@@ -1350,7 +1376,7 @@ func (m *Manager) LoadExisting() []*Task {
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 	}
-	if m.active == "" {
+	if m.active == "" && !m.legacyHistoryOnly {
 		var newest *Task
 		for _, t := range m.tasks {
 			if t.Domain == pgdb.TaskDomainSEO {
@@ -1996,7 +2022,7 @@ func (m *Manager) ActiveTask() *Task {
 func (m *Manager) SetActive(id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if t, ok := m.tasks[id]; !ok || t.Domain == pgdb.TaskDomainSEO {
+	if t, ok := m.tasks[id]; !ok || !m.allowsTaskExecution(t) || t.Domain == pgdb.TaskDomainSEO {
 		return false
 	}
 	m.active = id
@@ -2015,16 +2041,20 @@ func (m *Manager) List() []*Task {
 	return m.listTasks(false)
 }
 
+func (m *Manager) allowsTaskExecution(t *Task) bool {
+	return t != nil && (m == nil || !m.legacyHistoryOnly || t.Domain == pgdb.TaskDomainSEO)
+}
+
 func (m *Manager) runtimeTasks() []*Task {
 	return m.listTasks(true)
 }
 
-func (m *Manager) listTasks(includeSEO bool) []*Task {
+func (m *Manager) listTasks(forExecution bool) []*Task {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]*Task, 0, len(m.tasks))
 	for _, t := range m.tasks {
-		if includeSEO || t.Domain != pgdb.TaskDomainSEO {
+		if (forExecution && m.allowsTaskExecution(t)) || (!forExecution && t.Domain != pgdb.TaskDomainSEO) {
 			out = append(out, t)
 		}
 	}

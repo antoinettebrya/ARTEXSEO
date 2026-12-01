@@ -50,6 +50,12 @@ func (e *Engine) inflightCounter(taskID string) *int64 {
 // The delete handler and Wait can therefore wait for inflight==0 without a
 // check-then-start race admitting work that outlives the drain.
 func (e *Engine) beginTaskOperation(taskID string) bool {
+	if e.m != nil && e.m.legacyHistoryOnly {
+		t, _ := e.m.runtimeTask(taskID)
+		if !e.m.allowsTaskExecution(t) {
+			return false
+		}
+	}
 	e.deleteMu.RLock()
 	defer e.deleteMu.RUnlock()
 	if e.IsDeleting(taskID) {
@@ -165,7 +171,7 @@ func (e *Engine) clockCtx(base context.Context, t *Task, final bool) context.Con
 // Called from Run() and from the restart reload path, so non-active timeout tasks
 // still get settled after their deadline even without live planner/worker loops.
 func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
-	if t == nil || t.TimeoutSeconds <= 0 {
+	if !e.m.allowsTaskExecution(t) || t.TimeoutSeconds <= 0 {
 		return
 	}
 	e.deleteMu.RLock()

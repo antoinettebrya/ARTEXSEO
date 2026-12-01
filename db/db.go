@@ -179,9 +179,19 @@ func Open(dsn string) (*DB, error) {
 	return openWithMigrations(dsn, migrationsFS())
 }
 
+// OpenSEO uses the shared schema and security defaults without provisioning the
+// retired agent, skill and browser registrations.
+func OpenSEO(dsn string) (*DB, error) {
+	return openDatabase(dsn, migrationsFS(), false)
+}
+
 // openWithMigrations is Open with the migration set as a parameter, so tests
 // can pass an fstest.MapFS.
 func openWithMigrations(dsn string, migrations fs.FS) (*DB, error) {
+	return openDatabase(dsn, migrations, true)
+}
+
+func openDatabase(dsn string, migrations fs.FS, seedLegacy bool) (*DB, error) {
 	if err := ensureDatabase(dsn); err != nil {
 		return nil, err
 	}
@@ -219,7 +229,11 @@ func openWithMigrations(dsn string, migrations fs.FS) (*DB, error) {
 		if err := applyMigrations(context.Background(), conn, migrations); err != nil {
 			return fmt.Errorf("apply migrations: %w", err)
 		}
-		if err := d.seedBuiltins(); err != nil {
+		seed := d.seedSecurityDefaults
+		if seedLegacy {
+			seed = d.seedBuiltins
+		}
+		if err := seed(); err != nil {
 			return fmt.Errorf("seed builtins: %w", err)
 		}
 		return nil
@@ -280,8 +294,14 @@ var builtinAgents = []builtinAgent{
 	{"pentest", "Penetration Testing", "assistant", "Solo pentest agent: single-handedly walks the full chain from recon → attack surface → deep exploitation → verification → wrap-up, with its own planning, execution, and adversarial verification.", nil, true, intp(0)},
 }
 
-// seedBuiltins inserts the fixed built-in agents and their variable catalog (idempotent).
 func (d *DB) seedBuiltins() error {
+	if err := d.seedLegacyRegistry(); err != nil {
+		return err
+	}
+	return d.seedSecurityDefaults()
+}
+
+func (d *DB) seedLegacyRegistry() error {
 	for _, a := range builtinAgents {
 		var agentID int64
 		err := d.QueryRow(`
@@ -349,6 +369,10 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedBuiltinSkillVisibility(); err != nil {
 		return fmt.Errorf("seed skill visibility: %w", err)
 	}
+	return nil
+}
+
+func (d *DB) seedSecurityDefaults() error {
 	if err := d.seedDefaultInterceptRules(); err != nil {
 		return fmt.Errorf("seed intercept rules: %w", err)
 	}

@@ -101,7 +101,6 @@ func run() int {
 	var (
 		addr    = flag.String("addr", "127.0.0.1:8787", "HTTP listen address")
 		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "runtime data directory: traffic index, task files, transcripts (default: data/ next to the executable)")
-		proxy   = flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty to disable)")
 		// Identity of every agent process (Bash, the shell, custom tools, MCP stdio).
 		// A negative uid turns the drop off; 0 (root) is refused.
 		execUID = flag.Int("exec-uid", server.DefaultExecUID, "uid that agent processes run as (Bash, shell, custom tools, MCP stdio); -1 turns the drop off")
@@ -109,6 +108,7 @@ func run() int {
 		// Development escape of the isolation self-test, off by default.
 		devNoIsolation = flag.Bool(server.DevNoIsolationFlag, false, "DEVELOPMENT ONLY: on Linux as root, start even when the agent isolation self-test fails; agent processes and file tools may then read the server's keys, config and database credentials")
 	)
+	flag.String("proxy", "", "retired traffic recording option (accepted for existing launch scripts)")
 	flag.Parse()
 
 	// hand the build version to the server package so GET /api/health can report it
@@ -139,7 +139,7 @@ func run() int {
 	if abs, e := filepath.Abs(skillDir); e == nil {
 		skillDir = abs
 	}
-	// JWT signing key directory (also holds secret.key, see server.NewManager).
+	// JWT signing key directory (also holds secret.key).
 	keyDir := config.KeyDir()
 	// Proxies whose X-Forwarded-For the login rate limit reads; empty trusts none.
 	trusted, err := server.ParseTrustedProxies(os.Getenv("ARTEX_TRUSTED_PROXIES"))
@@ -152,7 +152,7 @@ func run() int {
 		trustedAddrs = append(trustedAddrs, p.String())
 	}
 
-	// NewManager resolves the DSN too, but does so internally. Calling
+	// NewSEOManager resolves the DSN too, but does so internally. Calling
 	// PostgresDSN here is idempotent (no connection, no side effects) and lets
 	// the snapshot show the source and a redacted view even on a failed start.
 	dsn, dsnSource, dsnErr := config.PostgresDSN()
@@ -169,7 +169,6 @@ func run() int {
 		SkillDir:          skillDir,
 		KeyDir:            keyDir,
 		Addr:              *addr,
-		Proxy:             *proxy,
 		NoiseProfile:      egress.ProfileFromEnv().Name,
 		UntrustedBoundary: agent.UntrustedBoundaryEnabled(),
 		TrustedProxies:    trustedAddrs,
@@ -207,7 +206,7 @@ func run() int {
 	ctx, shutdown := shutdownContext(sigCtx)
 	defer shutdown(agent.AbortShutdown)
 
-	mgr, err := server.NewManager(*dataDir, *proxy)
+	mgr, err := server.NewSEOManager(*dataDir)
 	if err != nil {
 		log.Fatalf("open stores: %v", err)
 	}

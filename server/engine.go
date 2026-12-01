@@ -809,7 +809,7 @@ func (e *Engine) SetAuthoritativeAgentResolver(fn func(t *Task) (*agent.Planner,
 // resolver. nil,nil means the task is deliberately unavailable (e.g. an exhausted
 // failover chain); there is no global-pair fallback.
 func (e *Engine) snapshotFor(t *Task) (*agent.Planner, *agent.Worker) {
-	if t != nil && t.Domain == db.TaskDomainSEO {
+	if !e.m.allowsTaskExecution(t) || t.Domain == db.TaskDomainSEO {
 		return nil, nil
 	}
 	if e.resolve != nil {
@@ -842,6 +842,9 @@ func (e *Engine) ReadyFor(t *Task) bool {
 // but no-op until an LLM is configured (so a task created while idle picks up
 // automatically once LLM is set from the UI).
 func (e *Engine) Run(ctx context.Context, t *Task) {
+	if !e.m.allowsTaskExecution(t) {
+		return
+	}
 	workers := e.m.Workers()
 	routines := 2 + workers
 	if t.Domain == db.TaskDomainSEO {
