@@ -1,0 +1,435 @@
+package db
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+const (
+	TaskDomainSEO   = "seo"
+	SEOPlanningRole = "seo_planner"
+)
+
+var (
+	ErrSEOTaskInput       = errors.New("invalid SEO site, goal, paths, or idempotency key")
+	ErrSEOTaskNotFound    = errors.New("SEO task or approved site not found")
+	ErrSEOSiteConflict    = errors.New("SEO site ID or origin already registered")
+	ErrSEOSitePaused      = errors.New("SEO site is paused")
+	ErrSEOTaskBusy        = errors.New("this site already has an active SEO task")
+	ErrSEOTaskReplay      = errors.New("idempotency key already used for different SEO input")
+	ErrSEOTaskInactive    = errors.New("SEO task is unavailable for this operation")
+	ErrSEODispatchUnknown = errors.New("a model dispatch was already recorded for this task")
+)
+
+var seoIdempotencyKey = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,128}$`)
+
+type SEOTaskRequest struct {
+	SiteID string   `json:"site_id"`
+	Goal   string   `json:"goal"`
+	Paths  []string `json:"paths,omitempty"`
+	Kind   string   `json:"kind,omitempty"`
+}
+
+type SEOTaskScope struct {
+	Origin string   `json:"origin"`
+	Paths  []string `json:"paths"`
+}
+
+type SEOTaskDetails struct {
+	Goal  string       `json:"goal"`
+	Scope SEOTaskScope `json:"scope"`
+}
+
+type SEOSharedTask struct {
+	ID                 string            `json:"id"`
+	SiteID             string            `json:"site_id"`
+	Kind               string            `json:"kind"`
+	State              string            `json:"state"`
+	RuntimeState       string            `json:"runtime_state,omitempty"`
+	EndReason          string            `json:"end_reason,omitempty"`
+	Revision           int               `json:"revision"`
+	SiteProfileVersion *int              `json:"site_profile_version,omitempty"`
+	SharedTaskID       *int64            `json:"shared_task_id,string,omitempty"`
+	ReadOnly           bool              `json:"read_only"`
+	ModelSnapshot      *SEOModelSnapshot `json:"model_snapshot,omitempty"`
+	DispatchedProfile  *SEOProfileRef    `json:"dispatched_profile,omitempty"`
+	Record             json.RawMessage   `json:"record"`
+	CreatedAt          time.Time         `json:"created_at"`
+	UpdatedAt          time.Time         `json:"updated_at"`
+}
+
+type SEOTaskStage struct {
+	SEOTaskDetails
+	Snapshot   SEOModelSnapshot
+	SiteActive bool
+	Dispatched bool
+}
+
+type SEOPlanStep struct {
+	Path   string `json:"path"`
+	Action string `json:"action"`
+}
+
+type SEOPlanResult struct {
+	Steps            []SEOPlanStep `json:"steps,omitempty"`
+	Error            string        `json:"error,omitempty"`
+	InputTokens      int           `json:"input_tokens,omitempty"`
+	OutputTokens     int           `json:"output_tokens,omitempty"`
+	CacheReadTokens  int           `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int           `json:"cache_write_tokens,omitempty"`
+}
+
+type SEOTerminalState struct {
+	Status      string
+	CompletedAt time.Time
+}
+
+func seoDigest(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+// CreateSEOSharedTask commits the site, model snapshot, queue position, and
+// planner intent together. Replays are resolved before today's model or site
+// profile is consulted; they always return the originally accepted task.
+func (d *DB) CreateSEOSharedTask(ctx context.Context, request SEOTaskRequest, key string) (string, *Task, error) {
+	request.Goal = strings.TrimSpace(request.Goal)
+	if request.Kind == "" {
+		request.Kind = "analysis"
+	}
+	if !seoSiteID.MatchString(request.SiteID) || !seoIdempotencyKey.MatchString(key) ||
+		request.Goal == "" || len(request.Goal) > 2400 || request.Kind != "analysis" || !validSEOPaths(request.Paths) {
+		return "", nil, ErrSEOTaskInput
+	}
+	body, err := json.Marshal(request)
+	if err != nil {
+		return "", nil, err
+	}
+	hash := seoDigest(body)
+	policy := d.LLMRetryPolicy()
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	defer tx.Rollback()
+
+	var status, origin string
+	var siteVersion int
+	err = tx.QueryRowContext(ctx, `SELECT status, origin, current_profile_version
+FROM seo.sites WHERE id=$1 FOR UPDATE`, request.SiteID).Scan(&status, &origin, &siteVersion)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil, ErrSEOTaskNotFound
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	var id, storedHash string
+	err = tx.QueryRowContext(ctx, `SELECT id, request_hash FROM seo.tasks
+WHERE site_id=$1 AND idempotency_key=$2 AND shared_task_id IS NOT NULL`, request.SiteID, key).Scan(&id, &storedHash)
+	if err == nil {
+		if storedHash != hash {
+			return "", nil, ErrSEOTaskReplay
+		}
+		return id, nil, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", nil, err
+	}
+	if status != "active" {
+		return "", nil, ErrSEOSitePaused
+	}
+	var active bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seo.tasks
+WHERE site_id=$1 AND state IN ('queued','running'))`, request.SiteID).Scan(&active); err != nil {
+		return "", nil, err
+	}
+	if active {
+		return "", nil, ErrSEOTaskBusy
+	}
+
+	var profileJSON []byte
+	if err := tx.QueryRowContext(ctx, `SELECT record FROM seo.site_profile_versions
+WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON); err != nil {
+		return "", nil, err
+	}
+	var profile SEOSiteProfile
+	if err := json.Unmarshal(profileJSON, &profile); err != nil {
+		return "", nil, err
+	}
+	site, err := validateSEOSite(profile.SEOSite)
+	if err != nil || site.ID != request.SiteID || site.Origin != origin || profile.Version != siteVersion {
+		return "", nil, ErrSEOTaskInput
+	}
+	paths := request.Paths
+	if len(paths) == 0 {
+		paths = site.Pages
+	}
+	for _, page := range paths {
+		if !slices.Contains(site.Pages, page) {
+			return "", nil, ErrSEOTaskInput
+		}
+	}
+
+	budget := SEOModelBudget{TaskTokens: 12288, StageTokens: 12288, MaxOutputTokens: 768, TimeoutSeconds: 60}
+	snapshot, err := freezeSEOModelBinding(ctx, tx, SEOPlanningRole, budget, policy)
+	if err != nil {
+		return "", nil, err
+	}
+	snapshotJSON, err := json.Marshal(snapshot)
+	if err != nil {
+		return "", nil, err
+	}
+	coverage := false
+	shared, err := createTaskTx(tx, "SEO plan", request.Goal, TaskDomainSEO, TaskCreateOptions{CoverageEnabled: &coverage})
+	if err != nil {
+		return "", nil, err
+	}
+	if err := tx.QueryRowContext(ctx, `UPDATE public.tasks
+SET status='running', queued=true, queued_at=clock_timestamp(), queue_mode='bootstrap'
+WHERE id=$1 RETURNING status, queued, queued_at, queue_mode`, shared.ID).
+		Scan(&shared.Status, &shared.Queued, &shared.QueuedAt, &shared.QueueMode); err != nil {
+		return "", nil, err
+	}
+	var intentID int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO public.exploration_nodes(exploration_id,kind,payload,priority,state,origin)
+VALUES ($1,'intent','{"summary":"Prepare a read-only SEO plan"}',0,'open','system') RETURNING id`, shared.ExplorationID).Scan(&intentID); err != nil {
+		return "", nil, err
+	}
+	record, err := json.Marshal(SEOTaskDetails{Goal: request.Goal, Scope: SEOTaskScope{Origin: origin, Paths: paths}})
+	if err != nil {
+		return "", nil, err
+	}
+	id = uuid.NewString()
+	_, err = tx.ExecContext(ctx, `INSERT INTO seo.tasks(id, site_id, site_profile_version, kind, state, revision, created_at, updated_at,
+record, shared_task_id, shared_intent_id, idempotency_key, request_hash, model_snapshot)
+VALUES ($1,$2,$3,'analysis','queued',1,now(),now(),
+        $4::jsonb || jsonb_build_object('id',$1::text,'site_id',$2::text,'kind','analysis','state','queued',
+                                       'revision',1,'created_at',now(),'updated_at',now(),'paths',$4::jsonb->'scope'->'paths'),
+        $5,$6,$7,$8,$9)`, id, request.SiteID, siteVersion, record, shared.ID, intentID, key, hash, snapshotJSON)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", nil, err
+	}
+	return id, shared, nil
+}
+
+func (d *DB) GetSEOSharedTask(ctx context.Context, siteID, id string) (SEOSharedTask, error) {
+	var task SEOSharedTask
+	var snapshot []byte
+	var profileID, profileRevision sql.NullInt64
+	err := d.QueryRowContext(ctx, `SELECT seo.id, seo.site_id, seo.kind, seo.state, seo.revision, seo.site_profile_version,
+seo.shared_task_id, seo.model_snapshot, seo.record, seo.created_at, seo.updated_at,
+CASE WHEN shared.paused THEN 'paused' WHEN shared.queued THEN 'queued' ELSE COALESCE(shared.status,'') END,
+COALESCE(shared.end_reason,''), shared.id IS NULL OR shared.deleted_at IS NOT NULL OR shared.archived_at IS NOT NULL,
+seo.dispatched_profile_id, seo.dispatched_profile_revision
+FROM seo.tasks seo LEFT JOIN public.tasks shared ON shared.id=seo.shared_task_id
+WHERE seo.site_id=$1 AND seo.id=$2`, siteID, id).
+		Scan(&task.ID, &task.SiteID, &task.Kind, &task.State, &task.Revision, &task.SiteProfileVersion,
+			&task.SharedTaskID, &snapshot, &task.Record, &task.CreatedAt, &task.UpdatedAt,
+			&task.RuntimeState, &task.EndReason, &task.ReadOnly, &profileID, &profileRevision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return task, ErrSEOTaskNotFound
+	}
+	if err == nil && len(snapshot) > 0 {
+		err = json.Unmarshal(snapshot, &task.ModelSnapshot)
+	}
+	if profileID.Valid && profileRevision.Valid {
+		task.DispatchedProfile = &SEOProfileRef{ProfileID: profileID.Int64, ProfileRevision: profileRevision.Int64}
+	}
+	return task, err
+}
+
+// SEOClaimableIntent identifies the only stage the shared worker may claim for
+// this task. Extra frontier nodes cannot enter the SEO execution path.
+func (d *DB) SEOClaimableIntent(ctx context.Context, taskID int64) (int64, error) {
+	var id int64
+	err := d.QueryRowContext(ctx, `SELECT node.id FROM seo.tasks seo
+JOIN public.tasks task ON task.id=seo.shared_task_id
+JOIN public.exploration_nodes node ON node.id=seo.shared_intent_id AND node.exploration_id=task.exploration_id
+WHERE task.id=$1 AND task.task_domain='seo' AND task.status='running' AND NOT task.queued AND NOT task.paused
+AND task.deleted_at IS NULL AND task.archived_at IS NULL AND node.kind='intent' AND node.state='open'`, taskID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
+func (d *DB) LoadSEOTaskStage(ctx context.Context, taskID, intentID int64) (SEOTaskStage, error) {
+	var stage SEOTaskStage
+	var record, snapshot []byte
+	err := d.QueryRowContext(ctx, `SELECT seo.record, seo.model_snapshot, site.status='active', seo.dispatched_at IS NOT NULL
+FROM seo.tasks seo JOIN seo.sites site ON site.id=seo.site_id
+WHERE seo.shared_task_id=$1 AND seo.shared_intent_id=$2`, taskID, intentID).
+		Scan(&record, &snapshot, &stage.SiteActive, &stage.Dispatched)
+	if err != nil {
+		return stage, err
+	}
+	if err := json.Unmarshal(record, &stage.SEOTaskDetails); err != nil {
+		return stage, err
+	}
+	return stage, json.Unmarshal(snapshot, &stage.Snapshot)
+}
+
+func lockSEOSharedTask(ctx context.Context, tx *sql.Tx, taskID, intentID int64) (int64, error) {
+	var explorationID int64
+	err := tx.QueryRowContext(ctx, `SELECT task.exploration_id FROM public.tasks task
+JOIN seo.tasks seo ON seo.shared_task_id=task.id
+WHERE task.id=$1 AND task.task_domain='seo' AND seo.shared_intent_id=$2 AND task.status='running'
+AND NOT task.queued AND NOT task.paused AND task.deleted_at IS NULL AND task.archived_at IS NULL
+FOR UPDATE OF task`, taskID, intentID).Scan(&explorationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrSEOTaskInactive
+	}
+	return explorationID, err
+}
+
+// BeginSEOTaskDispatch durably fences a single outbound call. A different
+// worker can resume a pre-dispatch claim; after this commit an interrupted
+// request is reconciled as unknown and is never automatically issued again.
+func (d *DB) BeginSEOTaskDispatch(ctx context.Context, taskID, intentID int64, token string, ref SEOProfileRef) error {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	expID, err := lockSEOSharedTask(ctx, tx, taskID, intentID)
+	if err != nil {
+		return err
+	}
+	var active string
+	err = tx.QueryRowContext(ctx, `SELECT site.status FROM seo.tasks seo JOIN seo.sites site ON site.id=seo.site_id
+WHERE seo.shared_task_id=$1 FOR SHARE OF site`, taskID).Scan(&active)
+	if err != nil {
+		return err
+	}
+	if active != "active" {
+		return ErrSEOSitePaused
+	}
+	var id int64
+	err = tx.QueryRowContext(ctx, `SELECT profile.id FROM public.llm_profiles profile
+JOIN public.llm_profile_versions version ON version.profile_id=profile.id AND version.config_revision=$2
+WHERE profile.id=$1 AND profile.seo_revoked_at IS NULL AND EXISTS (
+    SELECT 1 FROM seo.tasks seo, jsonb_array_elements(seo.model_snapshot->'candidates') candidate
+    WHERE seo.shared_task_id=$3 AND candidate->>'profile_id'=$1::bigint::text
+      AND candidate->>'profile_revision'=$2::bigint::text
+) FOR SHARE OF profile`, ref.ProfileID, ref.ProfileRevision, taskID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrSEOModelUnavailable
+	}
+	if err != nil {
+		return err
+	}
+	err = tx.QueryRowContext(ctx, `SELECT id FROM public.exploration_nodes WHERE id=$1 AND exploration_id=$2
+AND kind='intent' AND state='running' AND unclaim_token=$3
+AND last_heartbeat_at >= clock_timestamp() - $4 * INTERVAL '1 second' FOR UPDATE`,
+		intentID, expID, token, IntentClaimTTL.Seconds()).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrIntentClaimLost
+	}
+	if err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE seo.tasks
+SET dispatched_at=clock_timestamp(), dispatched_profile_id=$2, dispatched_profile_revision=$3
+WHERE shared_task_id=$1 AND dispatched_at IS NULL`, taskID, ref.ProfileID, ref.ProfileRevision)
+	if err != nil {
+		return err
+	}
+	if n, _ := result.RowsAffected(); n == 0 {
+		return ErrSEODispatchUnknown
+	}
+	return tx.Commit()
+}
+
+func (d *DB) FinishSEOTaskStage(ctx context.Context, taskID, intentID int64, token string, result SEOPlanResult) (SEOTerminalState, error) {
+	body, err := json.Marshal(result)
+	if err != nil {
+		return SEOTerminalState{}, err
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return SEOTerminalState{}, err
+	}
+	defer tx.Rollback()
+	expID, err := lockSEOSharedTask(ctx, tx, taskID, intentID)
+	if err != nil {
+		return SEOTerminalState{}, err
+	}
+	status, nodeState := "done", "done"
+	if result.Error != "" {
+		status, nodeState = "failed", "exhausted"
+	}
+	if result.Error == "model_timeout" {
+		status = "timeout"
+	}
+	settled, err := tx.ExecContext(ctx, settleIntentClaimSQL+
+		` AND last_heartbeat_at >= clock_timestamp() - $6 * INTERVAL '1 second'`,
+		nodeState, intentID, expID, token, true, IntentClaimTTL.Seconds())
+	if err != nil {
+		return SEOTerminalState{}, err
+	}
+	if n, _ := settled.RowsAffected(); n != 1 {
+		return SEOTerminalState{}, ErrIntentClaimLost
+	}
+	updated, err := tx.ExecContext(ctx, `UPDATE seo.tasks
+SET record=record || jsonb_build_object('plan_result',$2::jsonb)
+WHERE shared_task_id=$1 AND ($3 OR dispatched_at IS NOT NULL)`, taskID, body, result.Error != "")
+	if err != nil {
+		return SEOTerminalState{}, err
+	}
+	if n, _ := updated.RowsAffected(); n != 1 {
+		return SEOTerminalState{}, ErrSEOTaskInactive
+	}
+	state := SEOTerminalState{Status: status}
+	err = tx.QueryRowContext(ctx, `UPDATE public.tasks SET status=$2, end_reason=$3, completed_at=now()
+WHERE id=$1 RETURNING completed_at`, taskID, status, result.Error).Scan(&state.CompletedAt)
+	if err != nil {
+		return SEOTerminalState{}, err
+	}
+	return state, tx.Commit()
+}
+
+// CancelSEOSharedTask revokes even an active intent's claim in the same
+// transaction as the terminal state. The stable site/task mapping is retained.
+func (d *DB) CancelSEOSharedTask(ctx context.Context, siteID, id string) (SEOTerminalState, error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return SEOTerminalState{}, err
+	}
+	defer tx.Rollback()
+	state := SEOTerminalState{Status: "failed"}
+	var expID, intentID int64
+	err = tx.QueryRowContext(ctx, `UPDATE public.tasks task
+SET status='failed', end_reason='cancelled', paused=false, paused_at=NULL,
+    queued=false, queued_at=NULL, queue_mode='', completed_at=now()
+FROM seo.tasks seo
+WHERE seo.site_id=$1 AND seo.id=$2 AND task.id=seo.shared_task_id AND task.task_domain='seo'
+AND task.deleted_at IS NULL AND task.archived_at IS NULL AND task.status NOT IN ('done','failed','timeout')
+RETURNING task.exploration_id, seo.shared_intent_id, task.completed_at`, siteID, id).
+		Scan(&expID, &intentID, &state.CompletedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SEOTerminalState{}, ErrSEOTaskInactive
+	}
+	if err != nil {
+		return SEOTerminalState{}, err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE public.exploration_nodes
+SET state='stopped', owner=NULL, unclaim_token=NULL, last_heartbeat_at=NULL, completed_at=now(), content_version=content_version+1
+WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state IN ('open','running')`, intentID, expID)
+	if err != nil {
+		return SEOTerminalState{}, err
+	}
+	return state, tx.Commit()
+}

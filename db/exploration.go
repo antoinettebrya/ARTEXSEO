@@ -1420,11 +1420,13 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='running' AND uncl
 // the claim is still the caller's but the intent left 'running' concurrently.
 func (s *ExplorationStore) SettleIntentClaim(id int64, token, state string) error {
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
-	res, err := s.db.Exec(`UPDATE exploration_nodes
-SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END, unclaim_token=NULL
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='running' AND unclaim_token=$4`, state, id, s.expID, token, terminal)
+	res, err := s.db.Exec(settleIntentClaimSQL, state, id, s.expID, token, terminal)
 	return s.settleIntentClaimResult(id, token, res, err)
 }
+
+const settleIntentClaimSQL = `UPDATE exploration_nodes
+SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END, unclaim_token=NULL
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='running' AND unclaim_token=$4`
 
 // SettleIntentClaimBlocked is the fenced counterpart of SetIntentBlockedReason:
 // it settles the running intent as blocked with reason under the same token

@@ -315,6 +315,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
 	}
 	s.initTaskArchiveStore()
+	if m.pg != nil && os.Getenv("ARTEX_SEO_SHARED_TASKS") == "1" {
+		if err := s.enableSEOSharedTasks(newSEOPlanProvider()); err != nil {
+			log.Printf("[seo] shared task startup: %v", err)
+		}
+	}
 	// Startup env readers have now run (NewManager for the DSN, the LLM provider
 	// and archive store for their credentials). Drop the secrets before anything
 	// below can spawn a child process:
@@ -340,6 +345,9 @@ func (s *Server) restoreTaskRuntimes() {
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
+		if t.Domain == db.TaskDomainSEO && s.engine.seoPlanProvider == nil {
+			continue
+		}
 		lifecycle := t.lifecycleSnapshot()
 		// clear stale 'running' intents from a prior crash/restart (no live worker
 		// owns them) so they re-claim instead of spinning forever in the UI.
@@ -366,7 +374,7 @@ func (s *Server) restoreTaskRuntimes() {
 	// only the active UI task left other non-queued tasks counted as concurrency
 	// occupants without live loops, which could permanently block the persistent
 	// FIFO. Paused loops remain idle; queued tasks are admitted below as slots allow.
-	for _, t := range m.List() {
+	for _, t := range m.runtimeTasks() {
 		lifecycle := t.lifecycleSnapshot()
 		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
 			s.engine.Run(s.ctx, t)
@@ -616,6 +624,15 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	if err != nil || p == nil {
 		return agent.Config{}, false
 	}
+	cfg := profileAgentConfig(p)
+	s.applyProfileRetry(&cfg, p)
+	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
+		return cfg, false
+	}
+	return cfg, true
+}
+
+func profileAgentConfig(p *db.LLMProfile) agent.Config {
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
@@ -626,11 +643,7 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	cfg.UserAgent = p.UserAgent
 	cfg.CustomHeaders = p.CustomHeaders
-	s.applyProfileRetry(&cfg, p)
-	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
-		return cfg, false
-	}
-	return cfg, true
+	return cfg
 }
 
 // effectiveProfileForAgent resolves the LLM profile id an agent should run on, by
@@ -772,6 +785,9 @@ func (s *Server) chatAgentRef() *agent.ChatAgent {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerSideRoutes(mux)
+	if s.engine != nil && s.engine.seoPlanProvider != nil {
+		s.registerSEOSharedTaskRoutes(mux)
+	}
 
 	// Auth routes — exempt from JWT check (handled in requireAuth)
 	mux.HandleFunc("GET /api/auth/status", s.authStatus)

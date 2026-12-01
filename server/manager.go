@@ -34,6 +34,7 @@ import (
 // is the exploration the task owns.
 type Task struct {
 	ID           string `json:"id"`
+	Domain       string `json:"-"`
 	ExpID        int64  `json:"exploration_id"`
 	Name         string `json:"name"` // optional task name; empty = unnamed
 	CategoryID   *int64 `json:"category_id,omitempty"`
@@ -1017,7 +1018,7 @@ func unixNanoOrZero(t *time.Time) int64 {
 
 func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor) *Task {
 	t := &Task{
-		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
+		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID, Domain: pt.Domain,
 		Name:       pt.Name,
 		CategoryID: cloneInt64Ptr(pt.CategoryID), CategoryName: pt.CategoryName,
 		PinnedAt:    unixOrZero(pt.PinnedAt),
@@ -1136,12 +1137,22 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	if err != nil {
 		return nil, err
 	}
-	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	return m.registerTask(pt), nil
+}
+
+func (m *Manager) registerTask(pt *pgdb.Task) *Task {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := strconv.FormatInt(pt.ID, 10)
+	if existing := m.tasks[id]; existing != nil {
+		return existing
+	}
+	t := m.taskFromPG(pt)
 	m.tasks[t.ID] = t
-	m.active = t.ID
-	m.mu.Unlock()
-	return t, nil
+	if t.Domain != pgdb.TaskDomainSEO {
+		m.active = t.ID
+	}
+	return t
 }
 
 // RenameTaskCategory persists a category name and refreshes every live task DTO
@@ -1342,6 +1353,9 @@ func (m *Manager) LoadExisting() []*Task {
 	if m.active == "" {
 		var newest *Task
 		for _, t := range m.tasks {
+			if t.Domain == pgdb.TaskDomainSEO {
+				continue
+			}
 			if newest == nil || t.CreatedAt > newest.CreatedAt {
 				newest = t
 			}
@@ -1954,6 +1968,14 @@ func deleteTaskFiles(dataDir, taskID string, explorationID int64) (bool, error) 
 }
 
 func (m *Manager) Task(id string) (*Task, bool) {
+	t, ok := m.runtimeTask(id)
+	if ok && t.Domain == pgdb.TaskDomainSEO {
+		return nil, false
+	}
+	return t, ok
+}
+
+func (m *Manager) runtimeTask(id string) (*Task, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	t, ok := m.tasks[id]
@@ -1974,7 +1996,7 @@ func (m *Manager) ActiveTask() *Task {
 func (m *Manager) SetActive(id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.tasks[id]; !ok {
+	if t, ok := m.tasks[id]; !ok || t.Domain == pgdb.TaskDomainSEO {
 		return false
 	}
 	m.active = id
@@ -1990,11 +2012,21 @@ func (m *Manager) ResolveTask(id string) *Task {
 }
 
 func (m *Manager) List() []*Task {
+	return m.listTasks(false)
+}
+
+func (m *Manager) runtimeTasks() []*Task {
+	return m.listTasks(true)
+}
+
+func (m *Manager) listTasks(includeSEO bool) []*Task {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]*Task, 0, len(m.tasks))
 	for _, t := range m.tasks {
-		out = append(out, t)
+		if includeSEO || t.Domain != pgdb.TaskDomainSEO {
+			out = append(out, t)
+		}
 	}
 	// Pinned tasks come first, ordered by pin time descending within the group;
 	// ordinary tasks by id descending. m.tasks is a map, so every poll must re-sort, and id is the stable, unique tiebreaker for same-instant tasks.

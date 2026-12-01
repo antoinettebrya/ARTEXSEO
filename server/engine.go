@@ -98,6 +98,9 @@ type Engine struct {
 
 	bc *Broadcaster // live activity pub/sub (SSE)
 
+	seoPlanProvider seoPlanProvider
+	onSEOTerminal   func()
+
 	started  sync.Map // taskID -> bool, so Run is idempotent per task
 	lastAct  sync.Map // taskID -> int64 unix, last planner/worker activity (heartbeat)
 	llmCalls sync.Map // taskID -> *int64, actual planner/worker/main-agent LLM calls
@@ -806,6 +809,9 @@ func (e *Engine) SetAuthoritativeAgentResolver(fn func(t *Task) (*agent.Planner,
 // resolver. nil,nil means the task is deliberately unavailable (e.g. an exhausted
 // failover chain); there is no global-pair fallback.
 func (e *Engine) snapshotFor(t *Task) (*agent.Planner, *agent.Worker) {
+	if t != nil && t.Domain == db.TaskDomainSEO {
+		return nil, nil
+	}
 	if e.resolve != nil {
 		p, w := e.resolve(t)
 		if (p != nil && w != nil) || e.resolveAuthoritative {
@@ -825,6 +831,9 @@ func (e *Engine) Ready() bool {
 // An explicit task profile chain can be runnable even when no global default
 // provider is configured, so task status must not rely on Ready alone.
 func (e *Engine) ReadyFor(t *Task) bool {
+	if t != nil && t.Domain == db.TaskDomainSEO {
+		return e.seoPlanProvider != nil
+	}
 	p, w := e.snapshotFor(t)
 	return p != nil && w != nil
 }
@@ -834,6 +843,13 @@ func (e *Engine) ReadyFor(t *Task) bool {
 // automatically once LLM is set from the UI).
 func (e *Engine) Run(ctx context.Context, t *Task) {
 	workers := e.m.Workers()
+	routines := 2 + workers
+	if t.Domain == db.TaskDomainSEO {
+		if !e.ReadyFor(t) {
+			return
+		}
+		workers, routines = 1, 2
+	}
 	e.deleteMu.RLock()
 	if e.IsDeleting(t.ID) {
 		e.deleteMu.RUnlock()
@@ -844,18 +860,23 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		t.Notify() // already running — just nudge a planning round
 		return
 	}
-	rt := e.registerTaskRoutines(ctx, t.ID, 2+workers)
+	rt := e.registerTaskRoutines(ctx, t.ID, routines)
 	e.deleteMu.RUnlock()
 	if rt == nil {
 		e.started.Delete(t.ID)
 		return
 	}
 	e.touch(t.ID)
-	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
+	if t.Domain != db.TaskDomainSEO {
+		runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
+	}
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.claimSweepLoop(loopCtx, t) })
 	for i := 0; i < workers; i++ {
 		name := fmt.Sprintf("work#%d", i+1)
 		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })
+	}
+	if t.Domain == db.TaskDomainSEO {
+		return
 	}
 	e.startDeadlineCoordinator(ctx, t) // task-level timeout timer (only when timeout>0; deduplicated)
 	// Kick the first planning round only when there are no active intents at all
@@ -1073,6 +1094,9 @@ func (e *Engine) claimSweepLoop(ctx context.Context, t *Task) {
 			return
 		case <-ticker.C:
 		}
+		if t.Domain == db.TaskDomainSEO && isTerminalStatus(e.m.TaskStatus(t.ID)) {
+			return
+		}
 		if !e.beginTaskOperation(t.ID) {
 			return
 		}
@@ -1126,7 +1150,11 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 		default:
 		}
 		_, worker := e.snapshotFor(t)
-		if worker == nil {
+		if t.Domain == db.TaskDomainSEO {
+			if !e.ReadyFor(t) || isTerminalStatus(e.m.TaskStatus(t.ID)) {
+				return
+			}
+		} else if worker == nil {
 			if sleepCtx(ctx, 1500*time.Millisecond) {
 				return
 			}
@@ -1174,6 +1202,9 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 // runIntent. Returns false when nothing was claimable. The pool worker loop is its
 // only caller.
 func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker *agent.Worker) bool {
+	if t.Domain == db.TaskDomainSEO {
+		return e.runSEOWorkerStep(ctx, t, name)
+	}
 	intent, token := e.claimNext(t, name)
 	if intent == nil {
 		return false

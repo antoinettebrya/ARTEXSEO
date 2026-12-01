@@ -239,6 +239,10 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid task id")
 		return
 	}
+	if task, exists := s.m.runtimeTask(id); exists && task.Domain == db.TaskDomainSEO {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
 	var opts DeleteTaskOptions
 	if err := decode(w, r, &opts); err != nil && err != io.EOF {
 		writeErr(w, 400, "invalid JSON: "+err.Error())

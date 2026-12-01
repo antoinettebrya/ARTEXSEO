@@ -102,7 +102,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 	case "pause":
 		s.concMu.Lock()
 		defer s.concMu.Unlock()
-		current, exists := s.m.Task(t.ID)
+		current, exists := s.m.runtimeTask(t.ID)
 		if !exists || current != t || s.engine.IsDeleting(t.ID) {
 			return out, fmt.Errorf("task is being deleted, control unavailable")
 		}

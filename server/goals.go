@@ -102,7 +102,7 @@ func (s *Server) occupiesConcurrencySlot(t *Task) bool {
 
 func (s *Server) runningTaskCount(excludeID string) int {
 	count := 0
-	for _, task := range s.m.List() {
+	for _, task := range s.m.runtimeTasks() {
 		if task.ID != excludeID && s.occupiesConcurrencySlot(task) {
 			count++
 		}
@@ -136,7 +136,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	// Delete installs its barrier under concMu as well. Re-resolve after acquiring
 	// the lock so a request that captured a task pointer before successful deletion
 	// cannot revive that stale handle after StopTask clears its Engine maps.
-	current, exists := s.m.Task(t.ID)
+	current, exists := s.m.runtimeTask(t.ID)
 	if !exists || current != t || s.engine.IsDeleting(t.ID) {
 		return false, fmt.Errorf("task is being deleted")
 	}
@@ -160,6 +160,9 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	engineWasPaused := s.engine.IsPaused(t.ID)
 	enabled, limit := s.m.ConcurrencyLimit()
 	ready := s.engine.ReadyFor(t)
+	if t.Domain == db.TaskDomainSEO && !ready {
+		return false, db.ErrSEOTaskInactive
+	}
 
 	// Work added to a task that is already admitted only needs a wake-up. This
 	// matters when the configured limit was lowered below the current running
@@ -236,7 +239,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 }
 
 func (s *Server) hasReadyQueuedTask(excludeID string) bool {
-	for _, task := range s.m.List() {
+	for _, task := range s.m.runtimeTasks() {
 		lifecycle := task.lifecycleSnapshot()
 		if task.ID != excludeID && lifecycle.Queued && !lifecycle.Paused && !isTerminalStatus(lifecycle.Status) && s.engine.ReadyFor(task) {
 			return true
@@ -246,6 +249,11 @@ func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 }
 
 func (s *Server) startAdmittedTask(t *Task, mode string) {
+	if t.Domain == db.TaskDomainSEO {
+		s.engine.Resume(t)
+		s.engine.Run(s.ctx, t)
+		return
+	}
 	if mode == "bootstrap" {
 		if !s.engine.beginTaskOperation(t.ID) {
 			return
@@ -280,7 +288,10 @@ func (s *Server) reconcileConcurrency() {
 	// must not reserve a limited running slot forever. Park it persistently so a
 	// later profile edit/recovery can re-enter through the same FIFO path.
 	if enabled {
-		for _, task := range s.m.List() {
+		for _, task := range s.m.runtimeTasks() {
+			if task.Domain == db.TaskDomainSEO {
+				continue
+			}
 			lifecycle := task.lifecycleSnapshot()
 			if lifecycle.Queued || lifecycle.Paused || s.engine.IsPaused(task.ID) || s.engine.IsDeleting(task.ID) ||
 				isTerminalStatus(lifecycle.Status) || s.engine.ReadyFor(task) || s.engine.ActiveLLMCalls(task.ID) > 0 {
@@ -304,7 +315,7 @@ func (s *Server) reconcileConcurrency() {
 		lifecycle taskLifecycleState
 	}
 	queued := []queuedTask{}
-	for _, task := range s.m.List() {
+	for _, task := range s.m.runtimeTasks() {
 		lifecycle := task.lifecycleSnapshot()
 		if lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
 			queued = append(queued, queuedTask{task: task, lifecycle: lifecycle})
@@ -344,7 +355,7 @@ func (s *Server) reconcileConcurrency() {
 		// Keep FIFO order, but do not consume a concurrency slot for a task
 		// whose explicit chain/global provider is unavailable. It will be retried
 		// after the user configures or resets its LLM chain.
-		if lifecycle.Paused || (enabled && !s.engine.ReadyFor(task)) {
+		if lifecycle.Paused || ((enabled || task.Domain == db.TaskDomainSEO) && !s.engine.ReadyFor(task)) {
 			continue
 		}
 		mode := lifecycle.QueueMode

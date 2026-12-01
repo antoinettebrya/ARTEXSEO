@@ -39,3 +39,18 @@ R2 回归使用以下位置。`db/task_queue_test.go`、`db/intent_claim_test.go
 | MCP 与数据 | `server/mcpdiscover.go` 的 `discoverAndCacheMCP` 与 `mcphttp.Client.Tools/Call`。GSC `GSCService.authorized` 管 OAuth 与版本。DataForSEO `MarketService.request` 及市场服务保存额度、重试与回执 | 是原有连接和发现的 SEO 业务扩展。GSC 的属性选择、窗口和版本，DataForSEO 的市场配置、去重和费用校验，WordPress 的能力和审批均留在专用 Adapter。用 `mcphttp/client_test.go`、`internal/seo/gsc_sync_test.go`、`market_store_test.go` 验证。 |
 
 R2 在隔离环境以受限 SEO 相同输入验证新路径，原运行器在过渡期间只处理自有任务。生产启用之前完成 R3 的服务端准入和旧业务退出验收。详见 [02 退出范围](02_PENTEST_REMOVAL.md)、[11 路线图](11_IMPLEMENTATION_ROADMAP.md)。
+
+## R2 隔离试跑
+
+在单实例测试环境使用独立数据库或历史数据库副本，启动时设置 `ARTEX_SEO_SHARED_TASKS=1`。默认关闭。启用时按原文件名和校验值核对 SEO 迁移账本，再追加 `0028_shared_task_runtime.sql`。历史任务沿用站点和原任务 ID，未映射的记录只读。历史活动任务仍占用其站点名额，由原任务所有者处理。R2 的共享任务保留站点、任务和快照记录，取消后可继续通过站点路径读取。
+
+用系统 LLM 页已有的 Profile 绑定 `seo_planner`。以下接口沿用 ARTEX 管理员会话认证。
+
+| 接口 | 输入或结果 |
+| --- | --- |
+| `POST /api/seo/v1/sites` | 在空库登记已获授权的站点，提交 `id`、`name`、`origin` 及可选的 `pages`。旧库可沿用既有站点。 |
+| `POST /api/seo/v1/tasks` | 提交 `site_id`、`goal` 及可选的 `paths`，并带一个 `Idempotency-Key`。任务类型为 `analysis`，省略路径时使用站点版本中登记的路径。 |
+| `GET /api/seo/v1/sites/{site}/tasks/{id}` | 读取站点内的任务、共享状态、模型快照和计划结果。停用的历史关联保留为只读。 |
+| `POST /api/seo/v1/sites/{site}/tasks/{id}/control` | 在请求体的 `action` 传入 `pause`、`resume` 或 `cancel`。暂停仍占用同站名额，取消释放名额。 |
+
+Worker 只领取任务受理时关联的计划阶段。计划限定在已登记页面，调用一次模型并校验结构化输出。调用前遇到撤销或不可用的 Profile 时按快照顺序选择备选。调用发出后若结果未知，恢复时记录 `model_delivery_unknown`，避免重复计费。停用试跑时移除开关并重启，已受理任务保留原持久化状态以便重新核对。

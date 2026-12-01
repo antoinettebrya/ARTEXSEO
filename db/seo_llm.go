@@ -285,6 +285,20 @@ FROM llm_profiles WHERE id=$1 FOR SHARE`, id), &profile.APIKey, &profile, &revis
 }
 
 func (d *DB) FreezeSEOModelBinding(ctx context.Context, role string, budget SEOModelBudget) (SEOModelSnapshot, error) {
+	policy := d.LLMRetryPolicy()
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return SEOModelSnapshot{}, err
+	}
+	defer tx.Rollback()
+	snapshot, err := freezeSEOModelBinding(ctx, tx, role, budget, policy)
+	if err != nil {
+		return SEOModelSnapshot{}, err
+	}
+	return snapshot, tx.Commit()
+}
+
+func freezeSEOModelBinding(ctx context.Context, tx *sql.Tx, role string, budget SEOModelBudget, policy LLMRetryPolicy) (SEOModelSnapshot, error) {
 	if !seoModelRoleKey.MatchString(role) {
 		return SEOModelSnapshot{}, ErrSEOModelBindingInvalid
 	}
@@ -292,12 +306,6 @@ func (d *DB) FreezeSEOModelBinding(ctx context.Context, role string, budget SEOM
 		budget.MaxOutputTokens > budget.StageTokens || budget.StageTokens > budget.TaskTokens {
 		return SEOModelSnapshot{}, ErrSEOModelBudget
 	}
-	policy := d.LLMRetryPolicy()
-	tx, err := d.BeginTx(ctx, nil)
-	if err != nil {
-		return SEOModelSnapshot{}, err
-	}
-	defer tx.Rollback()
 	binding, err := scanSEOModelBinding(tx.QueryRowContext(ctx, `SELECT `+seoBindingColumns+` FROM seo.llm_role_bindings WHERE role_key=$1 FOR SHARE`, role))
 	if errors.Is(err, sql.ErrNoRows) {
 		return SEOModelSnapshot{}, ErrSEOModelBindingMissing
@@ -354,7 +362,7 @@ VALUES($1,$2,$3) ON CONFLICT (profile_id,config_revision) DO NOTHING`, id, froze
 				CacheReadPerM: p.PriceCacheReadPerM, CacheWritePerM: p.PriceCacheWritePerM},
 		})
 	}
-	return snapshot, tx.Commit()
+	return snapshot, nil
 }
 
 // ResolveSEOProfile is for the execution boundary. Resolve again before each
