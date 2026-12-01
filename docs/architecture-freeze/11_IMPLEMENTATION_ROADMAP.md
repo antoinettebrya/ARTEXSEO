@@ -1,0 +1,17 @@
+# 11 分阶段实施路线图
+
+| 阶段 | 入口与出件 | 放行证据 | 失败后的处理 |
+| --- | --- | --- | --- |
+| **AF · Architecture Freeze** | 核实两端提交，静态阅读核心、SEO、P3-01、Migration 和测试。交付 12 份规划文档 | 文件映射、依赖图、兼容与回退、18 项验收索引完整。现有实现、历史验证与未验证内容均有出处 | 对缺少证据的条目标记待核对。用户确认后才进入 R1 |
+| **R1 · LLM Unification** | 复用 `db/config.go`、`server/server_mgmt.go`、`agent/provider.go`、`llmpool`。迁移 `seo.platform_connections(kind='model')` 的配置引用和 `Role` 绑定，固定配置与撤销 | Profile 配置唯一，原协议、目录、隐藏密钥、RPS/RPM、回退、用量和历史回归。SEO 同用例核对快照、紧急撤销和价格。 [05 模型统一](05_LLM_UNIFICATION.md) | 停止新模型分流，按任务版本对账，恢复配套应用、配置和数据库。数据源类型保留 |
+| **R2 · Runtime Unification** | 接入 `server.Engine`、`Manager.CreateTaskWithOptions`、原主控/规划/Worker，建立 `seo.tasks` → `public.tasks` 的映射。先隔离试跑只读 SEO 合同 | 同站并发、排队和锁、暂停、重启、跨站拒绝、旧请求幂等、预算与角色范围验收。P2/P3 的关系和只读历史一致。 [06 Runtime 统一](06_RUNTIME_UNIFICATION.md) | 暂停统一入口，按所有者和 claim token 对账，恢复原拥有者到可恢复任务。保持旧业务执行关闭 |
+| **R3 · SEO Registry Integration** | 通过原 `loadSkillsConfined`、`SetToolResolve`、MCP 发现接 SEO。认证业务类型，完成旧业务注册、导航和可运行 API 退出 | 22 项槽位、路径权限、启动/恢复和历史导入测试。确认目录和调用都只有允许的 SEO 项。通过后才开放 R2 的新生产任务入口。 [02 退出](02_PENTEST_REMOVAL.md) · [03 替换矩阵](03_SEO_REPLACEMENT_MAP.md) | 关闭受影响路由或分派，切回已隔离的 SEO 发布，恢复历史读取与日志 |
+| **R4 · WordPress Bridge Standardization** | 以 P3-01 现有 Connector、审批版本、CAS、回读为出发点，版本化对接 WP-001 | 隔离环境重验 WRT-01～29，批准的真实专用站完成 WRT-30。验证权限、逐动作绑定、编辑者并发、未知结果、条件撤回。 [07 Bridge 标准](07_WORDPRESS_BRIDGE_STANDARD.md) | 停止外部写派发，查远端回执及独立读回。按适用版本逐项对账，满足批准后再撤回 |
+| **R5 · SEO Full Workflow** | 用同一顶层 Task 承载目标、计划、专业 Agent、独立 QA、审批、执行和监控。保留领域证据链 | 一站一任务端到端，静态站/GSC/DataForSEO 或可用 CMS 数据按权限选用。断言预算、任务版本、R4 写入资格与读回 | 退回已验证的阶段接线，保留版本和审批记录。写入停发并按回执对账 |
+| **R6 · Production Operations** | 多站调度、预算、暂停恢复、错误告警和容量。测量成功请求、延迟、错误率、模型与数据源额度、数据库和 Worker 资源 | 与对应业务基线比较，验证集中资源边界与可操作回退。并发、池或新增组件以测得的需求和瓶颈为依据 | 降低已确定的并发、暂停受影响站点或切回上个已验收阶段，保护活动任务及远端回执 |
+
+## 顺序和交接
+
+R1 先完成模型来源与固定合同，R2 才接统一运行。R3 的可执行资源和任务准入验收是统一生产入口的放行条件。R4 完成后才在 R5 使用新 Bridge 写入能力。跨批次的映射、Schema 变更、回退版本和操作授权分别由对应实施阶段确认。
+
+阶段验收应提交源码、现有及新增测试、版本/对象、运行结果和失败回退证据。以 [09 风险矩阵](09_DEPENDENCY_AND_RISK_MATRIX.md) 和 [12 验收规则](12_ARCHITECTURE_VALIDATION.md) 作为交接依据。
