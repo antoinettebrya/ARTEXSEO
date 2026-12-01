@@ -27,6 +27,7 @@ export function NavUser({
     readonly name: string;
     readonly email: string;
     readonly avatar: string;
+    readonly role: string;
   };
 }) {
   const { isMobile } = useSidebar();
@@ -78,11 +79,15 @@ export function NavUser({
               </div>
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={() => setPwOpen(true)}>
-              <KeyRound />
-              {t("Change password")}
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
+            {user.role === "operator" && (
+              <>
+                <DropdownMenuItem onClick={() => setPwOpen(true)}>
+                  <KeyRound />
+                  {t("Change password")}
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+              </>
+            )}
             <DropdownMenuItem onClick={handleLogout} className="text-destructive focus:text-destructive">
               <LogOut />
               {t("Sign out")}
@@ -90,7 +95,7 @@ export function NavUser({
           </DropdownMenuContent>
         </DropdownMenu>
       </SidebarMenuItem>
-      <ChangePasswordDialog open={pwOpen} onOpenChange={setPwOpen} />
+      {user.role === "operator" && <ChangePasswordDialog open={pwOpen} onOpenChange={setPwOpen} />}
     </SidebarMenu>
   );
 }

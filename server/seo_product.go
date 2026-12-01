@@ -13,6 +13,10 @@ var errLegacyTaskReadOnly = errors.New("legacy tasks are read-only")
 func seoProductAPI(mux *http.ServeMux) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, pattern := mux.Handler(r)
+		if seoMemberFrom(r).ID != "" && !seoMemberRoute(pattern) {
+			writeErr(w, http.StatusForbidden, "this route requires the workspace operator")
+			return
+		}
 		if pattern != "" && !seoProductRoute(pattern) {
 			writeErr(w, http.StatusGone, "this endpoint is retired in the SEO product")
 			return
@@ -21,11 +25,23 @@ func seoProductAPI(mux *http.ServeMux) http.Handler {
 	})
 }
 
+func seoMemberRoute(pattern string) bool {
+	switch pattern {
+	case "GET /api/seo/v1/sites",
+		"GET /api/seo/v1/sites/{site}/collections/{kind}",
+		"GET /api/seo/v1/sites/{site}/tasks/{id}":
+		return true
+	default:
+		return false
+	}
+}
+
 func seoProductRoute(pattern string) bool {
 	switch pattern {
 	// Shared infrastructure.
 	case "GET /api/auth/status", "POST /api/auth/init",
 		"POST /api/auth/login", "POST /api/auth/change-password",
+		"POST /api/auth/seo-login", "POST /api/auth/seo-logout",
 		"GET /api/health", "GET /api/ready", "GET /api/stats",
 		"GET /api/logs", "GET /api/logs/history", "GET /api/logs/stream",
 		"GET /api/settings", "PUT /api/settings":
@@ -43,8 +59,10 @@ func seoProductRoute(pattern string) bool {
 	// SEO role bindings and site-scoped tasks. Their registration and per-site checks still apply.
 	case "GET /api/seo/v1/model-bindings", "PUT /api/seo/v1/model-bindings/{role}",
 		"POST /api/seo/v1/model-bindings/{role}/snapshot",
-		"POST /api/seo/v1/sites", "POST /api/seo/v1/tasks",
-		"GET /api/seo/v1/sites/{site}/tasks/{id}", "POST /api/seo/v1/sites/{site}/tasks/{id}/control":
+		"GET /api/seo/v1/sites", "POST /api/seo/v1/sites", "POST /api/seo/v1/tasks",
+		"GET /api/seo/v1/sites/{site}/tasks/{id}", "POST /api/seo/v1/sites/{site}/tasks/{id}/control",
+		"GET /api/seo/v1/sites/{site}/collections/{kind}", "GET /api/seo/v1/registry",
+		"GET /api/seo/v1/sites/{site}/mcp", "PUT /api/seo/v1/sites/{site}/mcp", "POST /api/seo/v1/sites/{site}/mcp/discover":
 		return true
 	// Read-only task and audit history, behind the shared authentication middleware.
 	case "GET /api/tasks", "GET /api/tasks/{id}", "GET /api/task-categories", "GET /api/task-templates",

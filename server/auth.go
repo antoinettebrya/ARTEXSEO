@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -351,15 +352,21 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			return
 		}
 		tok := extractToken(r)
+		if tok != "" && s.sessionOK(tok) {
+			h.ServeHTTP(w, r)
+			return
+		}
+		member, err := s.resolveSEOMember(r)
+		if err == nil {
+			w.Header().Set("Cache-Control", "no-store")
+			h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), seoMemberKey{}, member)))
+			return
+		}
 		if tok == "" {
 			writeErr(w, 401, "Unauthorized")
 			return
 		}
-		if !s.sessionOK(tok) {
-			writeErr(w, 401, "token is invalid or expired")
-			return
-		}
-		h.ServeHTTP(w, r)
+		writeErr(w, 401, "token is invalid or expired")
 	})
 }
 

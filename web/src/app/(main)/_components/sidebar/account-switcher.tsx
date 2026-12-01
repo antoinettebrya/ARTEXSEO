@@ -29,7 +29,8 @@ export function AccountSwitcher({
     readonly role: string;
   }>;
 }) {
-  const [activeUser, setActiveUser] = useState(users[0]);
+  const [activeUserId, setActiveUserId] = useState(users[0]?.id);
+  const activeUser = users.find((user) => user.id === activeUserId) ?? users[0];
   const [pwOpen, setPwOpen] = useState(false);
 
   function handleLogout() {
@@ -56,7 +57,7 @@ export function AccountSwitcher({
               key={user.email}
               className={cn("p-0", user.id === activeUser.id && "bg-accent/50")}
               aria-current={user.id === activeUser.id ? "true" : undefined}
-              onClick={() => setActiveUser(user)}
+              onClick={() => setActiveUserId(user.id)}
             >
               <div className="flex w-full items-center gap-2 px-1 py-1.5">
                 <Avatar className="size-9 rounded-lg">
@@ -79,17 +80,19 @@ export function AccountSwitcher({
             </DropdownMenuItem>
           ))}
           <DropdownMenuSeparator />
-          <DropdownMenuItem onClick={() => setPwOpen(true)}>
-            <KeyRound />
-            {t("Change password")}
-          </DropdownMenuItem>
+          {activeUser.role === "operator" && (
+            <DropdownMenuItem onClick={() => setPwOpen(true)}>
+              <KeyRound />
+              {t("Change password")}
+            </DropdownMenuItem>
+          )}
           <DropdownMenuItem onClick={handleLogout} className="text-destructive focus:text-destructive">
             <LogOut />
             {t("Sign out")}
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
-      <ChangePasswordDialog open={pwOpen} onOpenChange={setPwOpen} />
+      {activeUser.role === "operator" && <ChangePasswordDialog open={pwOpen} onOpenChange={setPwOpen} />}
     </>
   );
 }

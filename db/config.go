@@ -1013,16 +1013,23 @@ func (d *DB) SaveMCPTools(serverID int64, tools []MCPTool) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM mcp_tools_cache WHERE server_id=$1`, serverID); err != nil {
+	if err := replaceMCPTools(context.Background(), tx, serverID, tools); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func replaceMCPTools(ctx context.Context, tx *sql.Tx, serverID int64, tools []MCPTool) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM mcp_tools_cache WHERE server_id=$1`, serverID); err != nil {
 		return err
 	}
 	for _, t := range tools {
-		if _, err := tx.Exec(`INSERT INTO mcp_tools_cache(server_id, tool_name, description) VALUES ($1,$2,$3)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO mcp_tools_cache(server_id, tool_name, description) VALUES ($1,$2,$3)
 ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.description`, serverID, t.Name, t.Description); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // UpdateMCPHealth records the outcome of one connect attempt. The WHERE clause

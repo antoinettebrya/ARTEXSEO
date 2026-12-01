@@ -60,13 +60,20 @@ func ToolAugment() ToolAugmentFunc {
 // DeferredInfo, and a cleanup func the caller must defer (closes MCP clients).
 // Built-in base tools are kept as-is — never filtered (built-in tools stay at the code layer, no visibility filtering).
 func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) ([]actool.CoreTool, DeferredInfo, func()) {
+	return AssembleTools(ctx, agentKey, base, ToolAugment(), ToolResolve())
+}
+
+// AssembleTools applies the same tool assembly pipeline with the hooks of the
+// current runtime. A domain can supply a scoped resolver without replacing the
+// process-wide hooks used by existing agents.
+func AssembleTools(ctx context.Context, agentKey string, base []actool.CoreTool, augment ToolAugmentFunc, resolve ToolResolveFunc) ([]actool.CoreTool, DeferredInfo, func()) {
 	var (
 		def     DeferredInfo
 		cleanup = func() {}
 		out     = base
 	)
 	// Copy each hook once under its lock, then call it outside the lock.
-	if augment := ToolAugment(); augment != nil {
+	if augment != nil {
 		var extra []actool.CoreTool
 		var cl func()
 		extra, def, cl = augment(ctx, agentKey)
@@ -81,7 +88,7 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// agent isn't bound to (or that are disabled) and swap in overridden
 	// descriptions/schemas + default injection. MCP/skill/host tools have no row
 	// and pass through untouched, so deferred/unlock wiring stays consistent.
-	if resolve := ToolResolve(); resolve != nil {
+	if resolve != nil {
 		out = resolve(ctx, agentKey, out)
 	}
 	// Tool RAG (off by default): lexical projection of the bound list; only removes.

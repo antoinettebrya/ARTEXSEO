@@ -81,7 +81,8 @@ func testSEOSharedWorkerThroughAuthenticatedQueueAndRestart(t *testing.T, produc
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"messages"`
-		Details db.SEOTaskDetails `json:"-"`
+		Details  db.SEOTaskDetails `json:"-"`
+		Evidence seoPlanningInputs `json:"-"`
 	}
 	calls := make(chan modelCall, 8)
 	firstCancelled := make(chan struct{})
@@ -94,6 +95,11 @@ func testSEOSharedWorkerThroughAuthenticatedQueueAndRestart(t *testing.T, produc
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		var input struct{ Evidence seoPlanningInputs }
+		if err := json.Unmarshal([]byte(call.Messages[1].Content), &input); err != nil {
+			t.Errorf("decode planner evidence: %v", err)
+		}
+		call.Evidence = input.Evidence
 		calls <- call
 		if call.Details.Scope.Origin == "https://alpha.example" {
 			<-r.Context().Done()
@@ -117,7 +123,13 @@ func testSEOSharedWorkerThroughAuthenticatedQueueAndRestart(t *testing.T, produc
 		m := &Manager{pg: pg, tasks: map[string]*Task{}, legacyHistoryOnly: product}
 		ctx, cancel := context.WithCancel(context.Background())
 		e := NewEngine(m)
-		s := &Server{m: m, engine: e, ctx: ctx, jwtKey: key}
+		s := &Server{m: m, engine: e, ctx: ctx, jwtKey: key, skillDir: "../skills"}
+		if product {
+			if err := s.prepareSEORegistry(); err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+		}
 		e.SetAuthoritativeAgentResolver(func(task *Task) (*agent.Planner, *agent.Worker) {
 			if task != nil && task.Domain == db.TaskDomainSEO {
 				t.Error("shared SEO task reached the legacy agent resolver")
@@ -200,7 +212,7 @@ func testSEOSharedWorkerThroughAuthenticatedQueueAndRestart(t *testing.T, produc
 		body := fmt.Sprintf(`{"site_id":%q,"goal":"Improve on-page SEO","paths":["/news"]}`, site)
 		return decodeTask(request(handler, http.MethodPost, taskRoute, body, key, true, http.StatusAccepted))
 	}
-	waitCall := func(origin, model string, maxTokens int) {
+	waitCall := func(origin, model string, maxTokens int) modelCall {
 		t.Helper()
 		select {
 		case call := <-calls:
@@ -208,9 +220,11 @@ func testSEOSharedWorkerThroughAuthenticatedQueueAndRestart(t *testing.T, produc
 				len(call.Tools) != 0 || len(call.Details.Scope.Paths) != 1 || call.Details.Scope.Paths[0] != "/news" {
 				t.Fatalf("unexpected scoped model call: %+v", call)
 			}
+			return call
 		case <-time.After(5 * time.Second):
 			t.Fatalf("no model call for %s", origin)
 		}
+		return modelCall{}
 	}
 	finished := func(siteID, id string) db.SEOSharedTask {
 		t.Helper()
@@ -284,6 +298,19 @@ func testSEOSharedWorkerThroughAuthenticatedQueueAndRestart(t *testing.T, produc
 
 	// Simulate a process stop after the database commit and before the manager
 	// saw the task. The restored queue is the only source of admission.
+	if product {
+		if _, err := pg.Exec(`INSERT INTO seo.pages(id,site_id,url_key,created_at,captured_at,record) VALUES
+('gamma-approved','gamma','https://gamma.example/news',now(),now(),'{}'),
+('gamma-other','gamma','https://gamma.example/other',now(),now(),'{}'),
+('other-site','beta','https://gamma.example/news',now(),now(),'{}');
+INSERT INTO seo.page_versions(id,site_id,page_id,created_at,record) VALUES
+('frozen-version','gamma','gamma-approved',now()-interval '1 minute','{}'),
+('later-version','gamma','gamma-approved',now()+interval '1 day','{}'),
+('other-path-version','gamma','gamma-other',now()-interval '1 minute','{}'),
+('other-site-version','beta','other-site',now()-interval '1 minute','{}');`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	gamma, pending, err := pg.CreateSEOSharedTask(t.Context(),
 		db.SEOTaskRequest{SiteID: "gamma", Goal: "Improve on-page SEO", Paths: []string{"/news"}}, "gamma-1")
 	if err != nil || pending == nil {
@@ -298,19 +325,63 @@ func testSEOSharedWorkerThroughAuthenticatedQueueAndRestart(t *testing.T, produc
 	defer stopDisabled()
 	disabled.restoreTaskRuntimes()
 	disabled.reconcileConcurrency()
-	request(disabled.Handler(), http.MethodGet, sitesRoute+"/gamma/tasks/"+gamma, "", "", true, http.StatusNotFound)
+	disabledReadStatus := http.StatusNotFound
+	if product {
+		disabledReadStatus = http.StatusOK
+	}
+	inactive := request(disabled.Handler(), http.MethodGet, sitesRoute+"/gamma/tasks/"+gamma, "", "", true, disabledReadStatus)
+	if product && !decodeTask(inactive).ReadOnly {
+		t.Fatal("a stopped runtime exposed a writable task")
+	}
 	if stored, err := pg.GetTask(pending.ID); err != nil || stored == nil || !stored.Queued || disabled.engine.Started(i64s(pending.ID)) {
 		t.Fatalf("disabled runtime advanced a queued task: %+v, %v", stored, err)
 	}
 
 	reloaded, stopReloaded := newServer(true)
 	defer stopReloaded()
+	if product {
+		if err := pg.SaveSEOMCP(t.Context(), "gamma", "https://gamma.example", "seo_fixture_gamma",
+			"https://gamma.example/mcp", seoMCPSummaryTool, true, nil); err != nil {
+			t.Fatal(err)
+		}
+		connection, err := pg.SEOMCP(t.Context(), "gamma", seoMCPSummaryTool, false)
+		if err != nil || connection == nil {
+			t.Fatalf("load scoped MCP fixture: %v", err)
+		}
+		if err := pg.SaveSEOMCPDiscovery(t.Context(), connection, []db.MCPTool{{Name: seoMCPToolName(connection.Name)}}, ""); err != nil {
+			t.Fatal(err)
+		}
+		reloaded.engine.seoRegistry.connect = func(_ context.Context, m *db.MCPServer) (mcpClient, error) {
+			if m.ID != connection.ID {
+				return nil, fmt.Errorf("shared worker used a different site's MCP")
+			}
+			return &seoMCPFixture{name: m.Name, site: "gamma"}, nil
+		}
+	}
 	reloaded.restoreTaskRuntimes()
 	reloaded.reconcileConcurrency()
-	waitCall("https://gamma.example", "fallback", 160)
+	call := waitCall("https://gamma.example", "fallback", 160)
 	restored := finished("gamma", gamma)
 	if restored.DispatchedProfile == nil || restored.DispatchedProfile.ProfileID != backup {
 		t.Fatalf("restored task did not use the frozen backup: %+v", restored)
+	}
+	if product {
+		var tools, skills int
+		err := pg.QueryRow(`SELECT (SELECT count(*) FROM tool_usage WHERE task_id=$1 AND agent_key=$2),
+(SELECT count(*) FROM skill_usage WHERE task_id=$1 AND agent_key=$2 AND skill=$3 AND found)`,
+			pending.ID, db.SEOPlanningRole, seoPlanningSkill).Scan(&tools, &skills)
+		if err != nil || tools != 3 || skills != 1 {
+			t.Fatalf("planner did not invoke its shared registry resources: tools=%d skills=%d (%v)", tools, skills, err)
+		}
+		var pages []db.SEOPageEvidence
+		var summary seoMCPSummary
+		if err := json.Unmarshal(call.Evidence.Pages, &pages); err != nil || len(pages) != 1 || pages[0].VersionID != "frozen-version" {
+			t.Fatalf("unexpected page evidence in planner request: %+v (%v)", pages, err)
+		}
+		if err := json.Unmarshal(call.Evidence.MCP, &summary); err != nil || summary.SiteID != "gamma" ||
+			len(summary.Pages) != 1 || summary.Pages[0].Path != "/news" {
+			t.Fatalf("approved MCP evidence did not reach the shared planner: %+v (%v)", summary, err)
+		}
 	}
 	select {
 	case extra := <-calls:

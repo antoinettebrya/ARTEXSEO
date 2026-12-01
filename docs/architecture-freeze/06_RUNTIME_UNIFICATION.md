@@ -54,3 +54,25 @@ R2 在隔离环境以受限 SEO 相同输入验证新路径，原运行器在过
 | `POST /api/seo/v1/sites/{site}/tasks/{id}/control` | 在请求体的 `action` 传入 `pause`、`resume` 或 `cancel`。暂停仍占用同站名额，取消释放名额。 |
 
 Worker 只领取任务受理时关联的计划阶段。计划限定在已登记页面，调用一次模型并校验结构化输出。调用前遇到撤销或不可用的 Profile 时按快照顺序选择备选。调用发出后若结果未知，恢复时记录 `model_delivery_unknown`，避免重复计费。停用试跑时移除开关并重启，已受理任务保留原持久化状态以便重新核对。
+
+## R3 共享注册与模型调用
+
+本轮开发基线为 `ea5351ccfedf515d51818b36d2ca9b52b1a36d3e`。产品启动按原 SEO 迁移账本核对并追加 `0029_shared_registry.sql`。该迁移在 `public.agents` 上区分业务类型，在 `public.mcp_servers` 上加入站点关联与配置修订。已有注册行保留其历史类型和配置，角色 ID 与历史修订继续留档。
+
+SEO 通过 `public.agents`、`agent_skill_visibility`、`public.tools` 和 `agent_visibility` 登记。登记目录含 12 个角色、13 个 Skills 和 3 个只读 Tools。现有执行链只受理 `seo_planner`，其余角色等待各自的执行、模型和验收合同。角色的模型配置和备用策略通过原 LLM Profile 页面绑定。
+
+R2 Worker 用共享任务和阶段 ID 读取已有不可变模型快照及站点路径。Planner 装配经过路径约束的 Skill 和已绑定的 CoreTool，读取受理版本的站点配置以及已授权路径的历史版本引用。每次调用记录在共享用量与 SEO 工具回执。固定范围、预算、超时、租约和模型派发标记继续约束最终调用。
+
+站点 MCP 沿用共享连接器、工具发现缓存和密钥存储。工作空间管理员可登记已授权站点同源的 HTTPS 端点，并发起发现。只缓存与 `seo_read_site_summary` 合同匹配的工具，运行时以已冻结站点和路径组装请求并校验响应。更换端点时重新发现并清除前一端点的凭据。MCP 的远程结果仅提供只读页面状态证据，现有 GSC、DataForSEO 与 WordPress 领域合同沿各自阶段验收。
+
+产品按原试跑开关决定是否接收新 SEO 任务。目录、现有数据读取和站点设置可在试跑关闭时使用。已有个人账户沿用原 Argon2id 凭据、HTTPS 会话和站点成员记录，在 ARTEX 认证中获得本阶段只读权限。反向代理可配置 `ARTEX_SEO_PUBLIC_ORIGIN` 为对外 HTTPS 来源，成员会话和每次站点读取均核对现有授权。
+
+使用 `ea5351c` 二进制建立隔离数据库后，验证了从 28 条已发布迁移升级到 29 条并再次启动。前 28 条迁移校验值一致，历史任务、同名旧 Agent、旧 MCP 和已有管理员会话可继续核对。共享 Worker 回归确认任务恢复后只读取受理前的页面版本和获准的 MCP 摘要，原备用 Profile 继续按快照接续。
+
+## R3 修改文件
+
+- 共享任务与数据库 `agent/assembly.go`、`db/config.go`、`db/seo_accounts.go`、`db/seo_console.go`、`db/seo_migrate.go`、`db/seo_migrations/0029_shared_registry.sql`、`db/seo_registry.go`、`db/seo_sites.go`、`db/seo_tasks.go`
+- 服务端与回归 `server/auth.go`、`server/engine.go`、`server/seo_auth.go`、`server/seo_console.go`、`server/seo_mcp.go`、`server/seo_product.go`、`server/seo_registry.go`、`server/seo_registry_test.go`、`server/seo_tasks.go`、`server/seo_tasks_test.go`、`server/seo_worker.go`、`server/server.go`
+- SEO Skills `skills/content-brief/SKILL.md`、`skills/content-refresh/SKILL.md`、`skills/content-writing/SKILL.md`、`skills/image-brief/SKILL.md`、`skills/internal-link-analysis/SKILL.md`、`skills/keyword-research/SKILL.md`、`skills/schema-analysis/SKILL.md`、`skills/search-intent-analysis/SKILL.md`、`skills/seo-quality-assurance/SKILL.md`、`skills/seo-task-planning/SKILL.md`、`skills/serp-analysis/SKILL.md`、`skills/technical-seo-audit/SKILL.md`、`skills/wordpress-content-operations/SKILL.md`
+- App Shell、页面与前端验收 `web/package.json`、`web/scripts/seo-navigation.test.mjs`、`web/src/app/(auth)/login/page.tsx`、`web/src/app/(main)/layout.tsx`、`web/src/app/(main)/_components/main-content.tsx`、`web/src/app/(main)/_components/sidebar/account-switcher.tsx`、`web/src/app/(main)/_components/sidebar/app-sidebar.tsx`、`web/src/app/(main)/_components/sidebar/nav-main.tsx`、`web/src/app/(main)/_components/sidebar/nav-user.tsx`、`web/src/features/seo/console.tsx`、`web/src/features/seo/records.tsx`、`web/src/features/seo/registry.tsx`、`web/src/features/seo/session.tsx`、`web/src/features/seo/tasks.tsx`、`web/src/i18n/locales/tr.json`、`web/src/i18n/locales/zh-CN.json`、`web/src/lib/auth.ts`、`web/src/navigation/sidebar/sidebar-items.ts`
+- 架构记录 `docs/architecture-freeze/03_SEO_REPLACEMENT_MAP.md`、`docs/architecture-freeze/06_RUNTIME_UNIFICATION.md`

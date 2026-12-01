@@ -2,8 +2,6 @@
 
 import { type ReactNode, useEffect, useState } from "react";
 
-import { usePathname } from "next/navigation";
-
 import { X } from "lucide-react";
 
 import { Separator } from "@/components/ui/separator";
@@ -19,27 +17,11 @@ import { LayoutControls } from "./sidebar/layout-controls";
 import { SearchDialog } from "./sidebar/search-dialog";
 import { ThemeSwitcher } from "./sidebar/theme-switcher";
 
-// Task detail pages stay as-is: they bring their own header/Tabs and padding, so no extra global header or padding is stacked here.
-function isFullBleed(pathname: string) {
-  const p = (() => {
-    try {
-      return decodeURIComponent(pathname);
-    } catch {
-      return pathname;
-    }
-  })();
-  // Static export enables trailingSlash, so the list page's own pathname is "/function/tasks/",
-  // strip the trailing slash before the prefix test, or the list page would be mistaken for a detail page and lose the global header.
-  const normalized = p.replace(/\/+$/, "");
-  return normalized.startsWith("/function/tasks/");
-}
-
 const RELEASES_URL = "https://github.com/BaaRai/ARTEX/releases";
 const UPDATE_DISMISSED_KEY = "artex-update-dismissed";
 
 export function MainContent({ children }: { children: ReactNode }) {
   const currentUser = useCurrentUser();
-  const pathname = usePathname();
   const [version, setVersion] = useState("");
   // Only set when the backend has the opt-in update check on (ARTEX_UPDATE_CHECK) and found a newer release.
   const [latest, setLatest] = useState("");
@@ -90,16 +72,6 @@ export function MainContent({ children }: { children: ReactNode }) {
       </button>
     </div>
   ) : null;
-
-  if (isFullBleed(pathname)) {
-    return (
-      <>
-        {isolationBanner}
-        {updateBanner}
-        {children}
-      </>
-    );
-  }
 
   return (
     <>

@@ -13,18 +13,26 @@ import (
 )
 
 func (s *Server) enableSEOSharedTasks(provider seoPlanProvider) error {
-	if err := s.m.pg.MigrateSEOSharedTasks(s.ctx); err != nil {
-		return err
+	if s.m.legacyHistoryOnly {
+		if s.engine.seoRegistry == nil {
+			return errSEOPlanningRegistry
+		}
+	} else {
+		if err := s.m.pg.MigrateSEOSharedTasks(s.ctx); err != nil {
+			return err
+		}
 	}
 	s.engine.seoPlanProvider = provider
 	s.engine.onSEOTerminal = s.reconcileConcurrency
 	return nil
 }
 
-func (s *Server) registerSEOSharedTaskRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("POST /api/seo/v1/sites", s.registerSEOSite)
+func (s *Server) registerSEOSharedTaskRoutes(mux *http.ServeMux, product bool) {
+	if !product {
+		mux.HandleFunc("POST /api/seo/v1/sites", s.registerSEOSite)
+		mux.HandleFunc("GET /api/seo/v1/sites/{site}/tasks/{id}", s.getSEOSharedTask)
+	}
 	mux.HandleFunc("POST /api/seo/v1/tasks", s.createSEOSharedTask)
-	mux.HandleFunc("GET /api/seo/v1/sites/{site}/tasks/{id}", s.getSEOSharedTask)
 	mux.HandleFunc("POST /api/seo/v1/sites/{site}/tasks/{id}/control", s.controlSEOSharedTask)
 }
 
@@ -84,10 +92,33 @@ func (s *Server) createSEOSharedTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getSEOSharedTask(w http.ResponseWriter, r *http.Request) {
+	if s.m.legacyHistoryOnly && s.requireSEORegistry(w) == nil {
+		return
+	}
+	member := seoMemberFrom(r)
+	if member.ID != "" {
+		if _, err := s.m.pg.SEOConsoleSite(r.Context(), r.PathValue("site"), member.ID); err != nil {
+			writeSEOTaskError(w, err)
+			return
+		}
+	}
 	task, err := s.readSEOSharedTask(r)
 	if err != nil {
 		writeSEOTaskError(w, err)
 		return
+	}
+	if s.engine.seoPlanProvider == nil {
+		task.ReadOnly = true
+	}
+	if member.ID != "" {
+		var public struct {
+			db.SEOTaskDetails
+			Plan db.SEOPlanResult `json:"plan_result"`
+		}
+		_ = json.Unmarshal(task.Record, &public)
+		task.Record, _ = json.Marshal(public)
+		task.ReadOnly = true
+		task.ModelSnapshot, task.DispatchedProfile = nil, nil
 	}
 	writeJSON(w, http.StatusOK, task)
 }

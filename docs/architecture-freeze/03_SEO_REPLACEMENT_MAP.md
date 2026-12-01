@@ -20,7 +20,7 @@ SEO 源码证据 [HTTP 入口](https://github.com/antoinettebrya/ARTEXSEO/blob/8
 
 ## 22 个导航槽位
 
-固定清单源于 `sidebar-items.ts`。冻结前开发提交仍由 `AppSidebar` 使用同一清单，`SEOFoundation` 按路径派发。下表顺序与组别以基线为准，内容是 AF 目标映射。功能缺少成熟合同的槽位使用权限明确的状态页，避免引入第二套业务运行器。
+固定清单源于 `sidebar-items.ts`。R3 继续使用原 `AppSidebar`，由 `web/src/features/seo/console.tsx` 在同一 App Shell 内按固定路径显示 SEO 内容。下表顺序与组别按冻结基线保留。功能缺少成熟合同的槽位显示权限和接入状态。
 
 | 组 | 原 ID | 固定路径 | SEO 内容与入口 |
 | --- | --- | --- | --- |
@@ -47,4 +47,8 @@ SEO 源码证据 [HTTP 入口](https://github.com/antoinettebrya/ARTEXSEO/blob/8
 | 2 | `logs` | `/system/logs` | 共用日志和按站点范围过滤的审计 |
 | 2 | `settings` | `/system/settings` | 运行健康、身份权限、默认预算及接入状态 |
 
-导航验收应检查 22 项及排序、每项直达和刷新、两种身份、键盘和移动端。现有 `web/scripts/i18n.test.mjs` 仅提供翻译证据，先前 LLM-R01 有浏览器顺序记录。R3 的新接线需要用同一份基线重新核验。 [基线导航定义](https://github.com/antoinettebrya/ARTEXSEO/blob/e5c7bfcbdd893db26c08f0b004e0169b4ab6ca85/web/src/navigation/sidebar/sidebar-items.ts#L67) · [当前页面派发](https://github.com/antoinettebrya/ARTEXSEO/blob/86c605161dce6b2886070d60a905edb3b40d662a/web/src/components/seo-foundation.tsx#L132)
+启动隔离 PostgreSQL、ARTEX 服务和静态前端后，使用 Chrome 逐一验证了管理员和站点成员各 22 项的直达、刷新、顺序和高亮。键盘导航、移动端菜单和访客登录跳转通过。验收时成员只能列出获准的站点，访问其他站点返回 HTTP 404，访问管理员接口返回 HTTP 403。 [冻结导航定义](https://github.com/antoinettebrya/ARTEXSEO/blob/e5c7bfcbdd893db26c08f0b004e0169b4ab6ca85/web/src/navigation/sidebar/sidebar-items.ts#L67)
+
+R3 的导航顺序和路径由 `web/scripts/seo-navigation.test.mjs` 纳入原前端检查。管理员使用原 LLM 管理和日志页面。站点成员可从同一导航读取其会员资格允许的记录，进入管理员专用槽位时显示权限状态。站点数据列表展示最近 50 条记录。
+
+搜索表现显示已保存的 GSC 版本和日期窗口。同步与工作空间显示历史同步、报告和提案。通知和聊天渠道显示接入状态。审批与站点能力显示已有记录，WordPress 写入仍由后续经批准的 Bridge 执行合同处理。

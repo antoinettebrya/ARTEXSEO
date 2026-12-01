@@ -8,7 +8,7 @@ import (
 )
 
 // These are the published SEO migrations, including their original ledger
-// identifiers and byte checksums. Only the isolated shared runtime applies them.
+// identifiers and byte checksums. The SEO product and the shared task runtime use the same ledger.
 //
 //go:embed seo_migrations/*.sql
 var embeddedSEOMigrations embed.FS

@@ -70,9 +70,12 @@ type SEOSharedTask struct {
 
 type SEOTaskStage struct {
 	SEOTaskDetails
-	Snapshot   SEOModelSnapshot
-	SiteActive bool
-	Dispatched bool
+	SiteID             string
+	SiteProfileVersion int
+	CreatedAt          time.Time
+	Snapshot           SEOModelSnapshot
+	SiteActive         bool
+	Dispatched         bool
 }
 
 type SEOPlanStep struct {
@@ -269,10 +272,11 @@ AND task.deleted_at IS NULL AND task.archived_at IS NULL AND node.kind='intent' 
 func (d *DB) LoadSEOTaskStage(ctx context.Context, taskID, intentID int64) (SEOTaskStage, error) {
 	var stage SEOTaskStage
 	var record, snapshot []byte
-	err := d.QueryRowContext(ctx, `SELECT seo.record, seo.model_snapshot, site.status='active', seo.dispatched_at IS NOT NULL
+	err := d.QueryRowContext(ctx, `SELECT seo.record, seo.model_snapshot, site.status='active', seo.dispatched_at IS NOT NULL,
+seo.site_id, seo.site_profile_version, seo.created_at
 FROM seo.tasks seo JOIN seo.sites site ON site.id=seo.site_id
 WHERE seo.shared_task_id=$1 AND seo.shared_intent_id=$2`, taskID, intentID).
-		Scan(&record, &snapshot, &stage.SiteActive, &stage.Dispatched)
+		Scan(&record, &snapshot, &stage.SiteActive, &stage.Dispatched, &stage.SiteID, &stage.SiteProfileVersion, &stage.CreatedAt)
 	if err != nil {
 		return stage, err
 	}

@@ -115,3 +115,12 @@ VALUES($1,1,$2,$3,$4)`, site.ID, profile.ConfigHash, profile.CreatedAt, record)
 	}
 	return profile, tx.Commit()
 }
+
+func (d *DB) SEOPlanningProfile(ctx context.Context, site, origin string, version int) (map[string]any, error) {
+	var market, language string
+	err := d.QueryRowContext(ctx, `SELECT COALESCE(left(v.record->>'market',32),''), COALESCE(left(v.record->>'language',32),'')
+FROM seo.site_profile_versions v JOIN seo.sites s ON s.id=v.site_id
+WHERE v.site_id=$1 AND s.origin=$2 AND v.version=$3 AND s.status='active'`,
+		site, origin, version).Scan(&market, &language)
+	return map[string]any{"profile_version": version, "market": market, "language": language}, err
+}

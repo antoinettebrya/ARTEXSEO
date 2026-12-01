@@ -93,8 +93,9 @@ func retryableWorkerModelError(reason harness.TerminalReason, err error) bool {
 // (re)installed at runtime (LLM configured from the UI); the loops always run
 // but idle until an LLM is set.
 type Engine struct {
-	m        *Manager
-	debounce time.Duration
+	seoRegistry *seoRegistry
+	m           *Manager
+	debounce    time.Duration
 
 	bc *Broadcaster // live activity pub/sub (SSE)
 

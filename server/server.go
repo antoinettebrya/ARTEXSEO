@@ -319,6 +319,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	if !m.legacyHistoryOnly {
 		s.initTaskArchiveStore()
+	} else if m.pg != nil {
+		if err := s.prepareSEORegistry(); err != nil {
+			log.Printf("[seo] shared registry startup: %v", err)
+		}
 	}
 	if m.pg != nil && os.Getenv("ARTEX_SEO_SHARED_TASKS") == "1" {
 		if err := s.enableSEOSharedTasks(newSEOPlanProvider()); err != nil {
@@ -793,8 +797,12 @@ func (s *Server) chatAgentRef() *agent.ChatAgent {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerSideRoutes(mux)
+	product := s.m != nil && s.m.legacyHistoryOnly
+	if product {
+		s.registerSEOConsoleRoutes(mux)
+	}
 	if s.engine != nil && s.engine.seoPlanProvider != nil {
-		s.registerSEOSharedTaskRoutes(mux)
+		s.registerSEOSharedTaskRoutes(mux, product)
 	}
 
 	// Auth routes — exempt from JWT check (handled in requireAuth)

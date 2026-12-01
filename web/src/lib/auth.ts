@@ -1,5 +1,6 @@
 const TOKEN_KEY = "artex_token";
 const COOKIE_MAX_AGE = 7 * 24 * 60 * 60; // 7 days (seconds)
+export const SEO_MEMBER_MARKER = "seo-site-member";
 
 export interface CurrentUser {
   id: string;
@@ -28,6 +29,14 @@ export const auth = {
   },
 
   clearToken(): void {
+    if (localStorage.getItem(TOKEN_KEY) === SEO_MEMBER_MARKER) {
+      void fetch("/api/auth/seo-logout", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: "{}",
+        keepalive: true,
+      }).catch(() => {});
+    }
     localStorage.removeItem(TOKEN_KEY);
     document.cookie = `${TOKEN_KEY}=; path=/; max-age=0`;
   },
@@ -37,6 +46,9 @@ export const auth = {
     const token = this.getToken();
     if (!token) return null;
     try {
+      if (token === SEO_MEMBER_MARKER) {
+        return { id: "seo-member", name: "Site member", username: "Site member", email: "", avatar: "", role: "member" };
+      }
       const parts = token.split(".");
       if (parts.length !== 3) return null;
       // base64url → base64

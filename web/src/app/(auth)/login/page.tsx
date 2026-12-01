@@ -13,11 +13,13 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
-import { auth } from "@/lib/auth";
+import { auth, SEO_MEMBER_MARKER } from "@/lib/auth";
 
 export default function LoginPage() {
   const router = useRouter();
   const [password, setPassword] = useState("");
+  const [member, setMember] = useState(false);
+  const [username, setUsername] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [checking, setChecking] = useState(true);
@@ -69,11 +71,24 @@ export default function LoginPage() {
     setLoading(true);
     setError("");
     try {
-      const { token } = await api.login("ARTEX", password);
-      auth.setToken(token);
+      if (member) {
+        const response = await fetch("/api/auth/seo-login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password }),
+        });
+        if (!response.ok) {
+          const problem = (await response.json().catch(() => ({}))) as { error?: string };
+          throw new Error(problem.error || t("Incorrect username or password"));
+        }
+        auth.setToken(SEO_MEMBER_MARKER);
+      } else {
+        const { token } = await api.login("ARTEX", password);
+        auth.setToken(token);
+      }
       window.location.replace("/function/tasks");
-    } catch {
-      setError(t("Incorrect username or password"));
+    } catch (error) {
+      setError(member && error instanceof Error ? error.message : t("Incorrect username or password"));
     } finally {
       setLoading(false);
     }
@@ -117,9 +132,14 @@ export default function LoginPage() {
             </p>
           </div>
           <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={member} onChange={(event) => setMember(event.target.checked)} />
+              {t("Sign in as a site member")}
+            </label>
             <div className="space-y-1.5">
               <Label htmlFor="username">{t("Username")}</Label>
-              <Input id="username" value="ARTEX" readOnly className="bg-muted text-muted-foreground" />
+              <Input id="username" value={member ? username : "ARTEX"} readOnly={!member}
+                onChange={(event) => setUsername(event.target.value)} autoComplete="username" required />
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="password">{t("Password")}</Label>
