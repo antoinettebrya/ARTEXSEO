@@ -62,6 +62,8 @@ import type {
   JudgeUsage,
   LLMPoolStatus,
   LLMProfile,
+  SEOModelBinding,
+  SEOModelSettings,
   LLMRecordDetail,
   LLMRecordItem,
   LLMRetryOverride,
@@ -1177,6 +1179,11 @@ export const api = {
       custom_headers,
       max_tokens_field,
     }),
+  seoModelSettings: () => get<SEOModelSettings>("/seo/v1/model-bindings"),
+  saveSEOModelBinding: (binding: SEOModelBinding) =>
+    put<SEOModelBinding>(`/seo/v1/model-bindings/${encodeURIComponent(binding.role)}`, binding),
+  revokeSEOModelProfile: (id: string) =>
+    post<{ ok: boolean }>(`/llm/profiles/${encodeURIComponent(id)}/seo-revoke`),
   llmProfiles: () => get<{ profiles: LLMProfile[] }>("/llm/profiles").then((r) => arr(r.profiles)),
   saveLLMProfile: (p: {
     id?: number; // omit/0 = create; set = update that profile

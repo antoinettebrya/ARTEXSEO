@@ -1157,6 +1157,20 @@ export interface NotificationDelivery {
 }
 
 // ---- LLM config ----
+export interface SEOModelBinding {
+  role: string;
+  revision: number;
+  primary_profile_id: string;
+  backup_profile_ids: string[];
+  legacy_role_revision?: number;
+}
+
+export interface SEOModelSettings {
+  bindings: SEOModelBinding[];
+  legacy_roles: { role: string; revision: number; legacy_connection_id?: string; provider?: string; model?: string }[];
+  profiles: { profile_id: string; profile_revision: number; usable: boolean; revoked: boolean }[];
+}
+
 export interface LLMProfile {
   id: string;
   name: string;

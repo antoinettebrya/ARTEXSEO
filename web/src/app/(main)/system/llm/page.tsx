@@ -32,6 +32,7 @@ import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from 
 import { cn } from "@/lib/utils";
 
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
+import { SEOModelBindings } from "./_components/seo-model-bindings";
 import { setVisibleInterval } from "@/lib/polling";
 
 // Renders a translated string, turning <b>…</b> spans into bold elements, so a sentence with emphasis stays one key.
@@ -1063,6 +1064,7 @@ export default function LLMPage() {
         <TabsList>
           <TabsTrigger value="profiles">{t("Model profiles")}</TabsTrigger>
           <TabsTrigger value="retry">{t("Retry & backoff")}</TabsTrigger>
+          <TabsTrigger value="seo-bindings">{t("SEO model bindings")}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="profiles" className="mt-4">
@@ -1171,6 +1173,10 @@ export default function LLMPage() {
 
         <TabsContent value="retry" className="mt-4">
           <RetryPolicyPanel />
+        </TabsContent>
+
+        <TabsContent value="seo-bindings" className="mt-4">
+          <SEOModelBindings profiles={profiles} />
         </TabsContent>
       </Tabs>
 
