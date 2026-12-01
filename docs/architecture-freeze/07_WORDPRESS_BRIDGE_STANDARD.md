@@ -1,34 +1,53 @@
 # 07 WordPress Bridge 标准 · WP-001
 
-**正式名称**　ARTEXSEO Bridge。适用于所有由 ARTEXSEO 管理 CMS 对象或执行写入的 WordPress 站点。公开网页采集使用站点级只读工具。
+ARTEXSEO Controlled Execution Bridge 是 ARTEXSEO 管理 WordPress 对象和执行已批准操作的连接组件。每个独立 WordPress 安装登记自己的站点 ID、安装 UUID、凭据、能力档案和连接修订。单站安装通过授权后可使用相同组件。Multisite 等待专项验证。
 
-## 冻结前 P3-01 和目标边界
+## P3-01 历史来源
 
-| 环节 | 已核验的代码和接口 | 数据及测试 | 标准要求与差项 |
-| --- | --- | --- | --- |
-| 连接、健康、站点身份 | `internal/seo/wordpress_connector.go` 的 `HealthCheck`、`GetSiteIdentity`、`DiscoverCapabilities`。插件 `integrations/wordpress/artexseo-bridge/artexseo-bridge.php` 的 `GET /wp-json/artexseo/v1/identity` 返回独立远端身份、协议和部分能力 | `seo.cms_connections`、`seo.cms_capabilities`。`internal/seo/wordpress_test.go` 的 `TestWordPressConnectorBoundary`、`TestWordPressContainer` | 每站通过 HTTPS 和专用 Application Password 使用最小权限账户。绑定 Origin、远端身份、用户、Bridge 合同版本和能力修订。现有插件明确限定单站试点用户，新增部署形态需独立验证。 |
-| CMS 读取 | 同一 Connector 的 `ReadPost`、`ReadPage`、`ReadMedia`、`ReadRevisions`、`ReadBack` 使用受限的 WordPress REST 读取 | `seo.cms_objects`、`seo.cms_object_versions`。现有 WordPress 容器验收 | 站点对象管理建立可审计的能力档案。标准能力包含读取 Post、Page、Media、Revision，回读走独立请求。公开页面采集仍可去掉 CMS 凭据。 |
-| 审批、预检、派发 | `internal/seo/wordpress_http.go` 在站点审批路由的 `/wordpress` 子路径暴露工作台、`preflight`、执行及恢复。`wordpress_execution.go`、`wordpress_worker.go` 校验操作者、批准版本、能力、租约和 fence | `seo.approval_events`、`seo.cms_executions`、`seo.cms_execution_events`、`seo.cms_execution_dispatches`。`internal/seo/approval_workflow_test.go`、`wordpress_test.go` | Master 交付计划，只有 Execution Engine 经 Connector 获取写入能力。现有白名单支持限定的草稿和条件字段更新。内链写入须绑定通过审批的具体位置及目的页版本。 |
-| 远端 Apply 和回执 | 当前插件有 `POST /wp-json/artexseo/v1/executions` 和 `GET /wp-json/artexseo/v1/executions/{id}`。现有 `wpMutation` 携带版本及 before/after，远端校验签名、请求身份、payload hash 与版本 | 远端带表前缀的 `artexseo_executions`，保存执行 ID、所有者、payload hash 和结果。P3-01 容器测试覆盖重复提交和版本冲突 | 标准按操作绑定 `action_id` 及 approved before/after hash。现有结构的动作和字段映射在主端 `wpPlan`，完整逐动作的远端验证需要版本化扩展。 |
-| 对账与撤回 | `internal/seo/wordpress_readback.go` 的独立回读与 `reconcileExecution`，`wordpress_http.go` 的 `wpReconcile`、`wpRestore` | `seo.cms_execution_receipts`、远端回执、对象版本和关联父执行。历史 WRT-21 验证编辑后拒绝覆盖 | 回执和独立回读一致后确认写入。丢失响应先查执行状态和对象证据。撤回时比较现值与批准后指纹，其他编辑已发生时记录冲突并保留编辑。 |
+`b6ab32ab939bb2cfe9650f478cf5ef596ba2138a` 的 `wordpress_connector.go` 提供固定 HTTPS 入口、应用密码、能力探测和独立回读。 `wordpress_http.go`、`wordpress_execution.go`、`wordpress_worker.go` 与 `wordpress_readback.go` 提供审批、CAS、租约、围栏、派发、回执和对账合同。R4-01 将这些能力接入当前服务、站点成员和 PostgreSQL 账本。插件恢复 P3-01 安装 UUID、原 V1 路由、应用密码、受限字段 SQL 与事务回执。V1 Schema 按历史文件恢复。 [P3-01 指定提交](https://github.com/antoinettebrya/ARTEXSEO/commit/b6ab32ab939bb2cfe9650f478cf5ef596ba2138a)
 
-应用密码用于通过 HTTPS 认证。自定义 REST 端点应同时校验用户权限、站点绑定与作用域，原生 WordPress 权限仍适用。 [WordPress REST 认证](https://developer.wordpress.org/rest-api/using-the-rest-api/authentication/#basic-authentication-with-application-passwords) · [自定义端点和权限回调](https://developer.wordpress.org/rest-api/extending-the-rest-api/adding-custom-endpoints/#permissions-callback)
+历史 WRT-01～29 是原 P3-01 版本的验收证据。历史 WRT-30 等待外部专用站，外部写入 0 次。 [P3-01 验收](https://github.com/antoinettebrya/ARTEXSEO/blob/b6ab32ab939bb2cfe9650f478cf5ef596ba2138a/docs/seo-os-rebuild/P3_01_VALIDATION.md) · [历史外部试点](https://github.com/antoinettebrya/ARTEXSEO/blob/b6ab32ab939bb2cfe9650f478cf5ef596ba2138a/docs/seo-os-rebuild/REAL_WORDPRESS_ACCEPTANCE.md)
 
-现有插件在 `artexseo_bridge_apply` 内通过固定 SQL 和事务进行对象更新与回执保存。目标标准中 CMS 对象操作使用 WordPress Core/已验证的官方 REST 能力，运行时始终保持条件比较、并发安全和独立回读。同一 Bridge 协议下扩大能力前，要证明等价的对象检查、持久回执和与编辑者并发时的行为。达不到这一保证的操作报告为 `unsupported`。插件自己的回执存储与 CMS 对象操作按各自合同处理。
+## R4-01 调用链
 
-## 目标合同
+已有提案和独立 QA → `Approval@1` 个人批准 → 同站预检 → Execution Engine 认领与派发 → WordPress Connector → HTTPS Bridge V2 → 事务内比较、写入和远端回执 → 独立 REST 回读 → PostgreSQL 执行结论。
 
-- 路径为 Master → SEO Execution Engine → WordPress Connector → HTTPS → ARTEXSEO Bridge → WordPress REST/Core。Bridge 是受限执行组件，允许的能力为健康、站点身份、能力发现、读对象与修订、草稿、批准字段/内链、执行、独立回读、对账和条件撤回。Bridge 能力面只包括已验证的操作。
-- 每次写入固定 `execution_id`、`approval_id`、`approval_version`、`action_id`、目标对象身份、`expected_before_hash`、`approved_after_hash` 和 `payload_hash`，并保留站点、连接/能力修订、租约/fence 及已有版本条件。新建草稿使用审批绑定的创建语义和幂等键，回执记录实际对象 ID。哈希基于版本化的字段规范与稳定序列化。
-- 服务端审核批准状态、有效期、操作人、作用域、远端站点与对象权限。远端按批准范围执行。同一执行和同一 payload 可取回既有结果，变更 payload 或超龄执行返回冲突或失效。签名、App Password 和密钥从日志、快照和回执中脱敏。
-- WordPress Core、Gutenberg、Yoast SEO、Rank Math、AIOSEO 及其他插件按 REST Schema、字段权限和实际回读发现能力。插件未注册字段、无法条件更新或无法独立回读时返回 `unsupported`。只读状态、预检和执行权限分别存在。
-- 通用 Shell、SQL、文件操作和 PHP 执行不进入 Bridge API。发布、删除等额外 CMS 操作只能凭专门授权和经过验证的新合同进入能力表。WP-001 的具体新增路由和 Schema 在 R4 定稿。
+- 运营管理员在 `/function/assets` 登记、验证、轮换凭据、刷新能力或停用连接。站点成员按现有站点权限查看身份、健康、对象及修订。密钥只用于提交和已绑定的 HTTPS 客户端。
+- 运营管理员使用配置的 ARTEX 认证。审批人与执行者使用已有个人 Cookie、同源校验、成员角色和会话。站点 Owner 具备执行资格，审核人必须与申请人不同。执行派发前核验批准版本、有效期、独立 QA、站点任务、连接档案和操作者权限。
+- `/function/workspace` 与原审批槽位展示提案、当前审批版本和预检，可发起个人决策。 `/function/commands` 展示执行、远端修订、回执、回读、对账和撤回。22 个导航槽位沿用原路径和顺序。
+- 密钥留在 ARTEX 加密存储中。连接仅使用登记的 HTTPS Origin，固定 REST 路径，拒绝重定向。连接从已核验的公网 DNS 地址中拨号，限制请求时长和响应大小。
+- 能力档案来自 Bridge 对安装、事务存储和专用用户的检测，以及实际 WordPress REST 探测。无可验证样本的能力显示为不支持。编辑者改变对象版本后，预检、执行或撤回记录冲突。
 
-## P3-01 迁移与验证
+## 执行协议
 
-1. 锁定现有 P3-01 的 Go 处理器、`integrations/wordpress/wordpress-write.schema.json`、插件版本、回执 Schema 与历史数据。用现有 Connector 的身份和能力发现建立兼容表。旧 v1 回执和历史审批继续读原结构。
-2. 在隔离站点以新旧协议并行验证只读能力和预检。一份审批只由选定协议派发。旧版本写入切换前处置 `dispatching` 和 `unknown`，核对远端回执。
-3. 在批准的试点上依序验证草稿、字段、内链、独立回读、版本冲突、丢失响应、复用执行 ID、撤回和与编辑者并发。权限、签名、错站、失效审批及不支持字段的用例保持外部写入次数为零。
-4. 在 R4 完成版本协商、业务回归、真实专用站授权和 WRT-30，再开放更多站点。回退先暂停派发并保留两侧回执，按原协议对未知结果进行对账。只有版本仍匹配时经审批进行条件撤回。
+| 协议 | 当前用途 |
+| --- | --- |
+| `WordPressWrite@1`、`artexseo-bridge/1` | 保留历史端点及已有回执。登记 V2 站点后默认关闭旧协议派发 |
+| `WordPressWrite@2`、`artexseo-bridge/2` | 当前执行。每个动作固定任务审批、动作、站点、远端对象、版本、前后字段哈希、Payload 哈希和幂等键 |
 
-历史记录显示 WRT-01～29 通过，WRT-30 外部站受阻，外部写入 0 次。GitHub Actions 的 `wordpress` job 状态另行核实为 `success`。该证据属于历史版本，AF 未安装 Bridge 或重放写请求。 [P3-01 验收](https://github.com/antoinettebrya/ARTEXSEO/blob/86c605161dce6b2886070d60a905edb3b40d662a/docs/seo-os-rebuild/P3_01_VALIDATION.md) · [历史 CI](https://github.com/antoinettebrya/ARTEXSEO/actions/runs/46391430010)
+V2 的 HMAC-SHA256 绑定执行 ID、fence、签发时间、过期时间和原始 Payload 摘要。Bridge 在相同 MySQL 事务内锁定对象、比较原字段与版本、写入允许字段、确认结果及保存回执。两次独立 HTTPS GET 用于查询回执和读取当前 WordPress 对象，存在修订时再查修订。WordPress 使用原生 REST 提供独立读回。固定 SQL 保留 P3-01 的原子 CAS，仅操作指定的本人草稿、媒体 Alt 与事务回执。
+
+支持经验证的草稿创建、标题、正文、图片 Alt 和同站内部链接。V2 内链锁定目的对象版本，源编辑限定在批准的文字区间。条件撤回反向比较原回执与当前对象，只撤回原批准字段。已创建的草稿保留，删除和发布没有执行入口。Yoast、Rank Math、AIOSEO 以及未验证的字段没有 V2 写入能力。
+
+派发、丢失响应或进程中断后，先按同一执行 ID 查远端账本并独立读对象。未知结果保留待对账。回执、派发和旧执行记录按原迁移保护。旧 V1 未知执行使用原协议核验。
+
+## 配置与验收
+
+隔离试点运行 `integrations/wordpress/test/isolated.sh`，使用 PostgreSQL 16、WordPress、MariaDB、PHP 和本地 TLS。设置 `ARTEX_WP_FIXTURE_WEB` 为静态构建路径并提供 Chromium 时，验收执行和刷新后的回执。Schema 验证检查 V1 和 V2，并校验实际生成的 V2 命令。当前验证入口是 `TestWordPressR401`、`TestWordPressConnectorBoundary`和 `TestWordPressLedgerUpgradeRetainsConnectionAndHistory`。GitHub 的常规 Go CI 执行连接边界和迁移测试，隔离 WordPress 与 Chromium 使用单独的验收脚本。
+
+WordPress 测试安装需设置 `ARTEXSEO_PILOT_USER_ID`、`ARTEXSEO_BRIDGE_SITE_ID` 和专用 32 字节 Base64 `ARTEXSEO_BRIDGE_KEY`。使用获准专用用户的 Application Password 进行登记，安装以共享时钟和 InnoDB 保证验收条件。默认配置关闭 ARTEX 派发。授权试点需同时设置 `ARTEX_SEO_WORDPRESS_WRITE_PILOT=1` 与绑定连接 ID、远端身份、能力摘要、动作和额度的 `ARTEX_SEO_WORDPRESS_PILOT_FILE`，并在 `seo.cms_write_pilot` 绑定同一连接身份。沿用原按动作计数的每日额度。
+
+### R4-01 隔离验证
+
+使用 WordPress 7.1.5、PHP 8.3.37、MariaDB 11.4.13 和 PostgreSQL 16.16。Chromium 在 1440px 和 412px 经真实 API 执行预检、确认、派发、回读并刷新回执。两版 Schema 校验、实际 V2 命令校验及 PHP 语法检查通过。
+
+| 验收项 | 当前验证 |
+| --- | --- |
+| WRT-01～07 | HTTPS、身份和专用用户、错误凭据、非公网地址、重定向、站点和个人权限、未知字段拒绝 |
+| WRT-08～11 | 在隔离 WordPress 创建草稿，重放返回原回执，负载篡改拒绝，丢失响应经对账恢复 |
+| WRT-12～17 | 真实标题和修订、原 Gutenberg 字节保留、未支持描述、Alt、同站内链、远端版本冲突 |
+| WRT-18～23 | 租约后撤销、超时和旧执行者拒绝、只读恢复、条件撤回、站点隔离、其他编辑者草稿拒绝 |
+| WRT-24～26 | 默认关闭写入、隔离站点试点边界、桌面和移动浏览器执行 |
+| WRT-27～29 | 不可改回执、P2 模拟和 P3 对象历史迁移、Bridge 与实际 REST 能力确认 |
+
+WRT-30 保持 **BLOCKED**，待获得专用测试站和明确授权。R4-01 的外部站点写入次数为 **0**。

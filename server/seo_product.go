@@ -26,6 +26,9 @@ func seoProductAPI(mux *http.ServeMux) http.Handler {
 }
 
 func seoMemberRoute(pattern string) bool {
+	if wpMemberRoute(pattern) {
+		return true
+	}
 	switch pattern {
 	case "GET /api/seo/v1/sites",
 		"GET /api/seo/v1/sites/{site}/collections/{kind}",
@@ -37,6 +40,9 @@ func seoMemberRoute(pattern string) bool {
 }
 
 func seoProductRoute(pattern string) bool {
+	if wpMemberRoute(pattern) || pattern == "PUT "+wpRoute || pattern == "POST "+wpRoute+"/disable" || pattern == "POST "+wpRoute+"/discover" {
+		return true
+	}
 	switch pattern {
 	// Shared infrastructure.
 	case "GET /api/auth/status", "POST /api/auth/init",

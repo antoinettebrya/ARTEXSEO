@@ -43,3 +43,12 @@ R2 目标优先使用同一 PostgreSQL 数据库的 `public` 和 `seo` Schema，
 6. **回退**　遇到外键断裂、授权异常、用量偏差、重复派发、备份恢复失败或核心回归时停止新任务和写入派发，保留升级库和期间增量。切回配套应用、反代配置、密钥引用和已验证的兼容库。对已发出的远端操作先获取回执和独立回读，再按审批做条件撤回。数据库回退与远端对账分别核验。
 
 数据库证据 [原迁移框架](https://github.com/antoinettebrya/ARTEXSEO/blob/e5c7bfcbdd893db26c08f0b004e0169b4ab6ca85/db/migrate.go) · [SEO Migration 校验](https://github.com/antoinettebrya/ARTEXSEO/blob/86c605161dce6b2886070d60a905edb3b40d662a/internal/seo/postgres.go#L39) · [SEO SQL 历史](https://github.com/antoinettebrya/ARTEXSEO/tree/86c605161dce6b2886070d60a905edb3b40d662a/internal/seo/migrations)
+
+
+## R4-01 WordPress 协议与连接迁移
+
+`0023–0029` 迁移及校验值保持原发布版本。追加 `db/seo_migrations/0030_wordpress_bridge_v2.sql`，使用原有连接、能力和执行表。旧连接成为本站当前连接，使用最早能力验证时间补齐登记时间。新安装身份登记时另建连接 ID，旧连接停用并保留历史引用。旧连接凭据需重新验证，V2 凭据使用 ARTEX 密钥并绑定站点、连接及远端身份。
+
+V1 与 V2 使用原 WordPress 事务回执表。两版命令由契约版本区分，R4 派发使用 `WordPressWrite@2`。历史 `Approval@1`、V1 执行记录及回执沿原表读取，历史未知状态保留供原协议对账。新安装只能接收其登记后获得有效批准的动作。
+
+在 PostgreSQL 16 的历史样本中，验证了迁移失败原子回退、恢复后重复迁移、旧能力、对象版本和 P2 模拟回执可读，以及更换安装身份后的历史关联。回退应用前先确认旧版本可读升级后账本。需要回退数据库时，配对恢复经验证的备份并保留 R4 增量回执；已派发的远端效果独立对账。

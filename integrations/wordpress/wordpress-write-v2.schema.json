@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WordPressWrite@2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_version", "actions", "remote_parent", "remote_parent_version"],
+  "properties": {
+    "contract_version": { "const": "WordPressWrite@2" },
+    "restore_of": { "$ref": "#/$defs/uuid" },
+    "remote_parent": { "type": "integer", "minimum": 0 },
+    "remote_parent_version": { "$ref": "#/$defs/version" },
+    "actions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 6,
+      "items": { "$ref": "#/$defs/action" }
+    }
+  },
+  "$defs": {
+    "uuid": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+    "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "version": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/hash" }] },
+    "action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "execution_id", "approval_id", "approval_version", "action_id", "site_id", "remote_site_identity",
+        "remote_object_type", "remote_object_id", "expected_before_hash", "approved_after_hash",
+        "expected_remote_version", "payload_hash", "idempotency_key", "action_type", "payload"
+      ],
+      "properties": {
+        "execution_id": { "$ref": "#/$defs/uuid" },
+        "approval_id": { "$ref": "#/$defs/uuid" },
+        "approval_version": { "type": "integer", "minimum": 2 },
+        "action_id": { "$ref": "#/$defs/uuid" },
+        "site_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+        "remote_site_identity": { "$ref": "#/$defs/uuid" },
+        "remote_object_type": { "enum": ["post", "page", "media"] },
+        "remote_object_id": { "type": "integer", "minimum": 0 },
+        "expected_before_hash": { "$ref": "#/$defs/hash" },
+        "approved_after_hash": { "$ref": "#/$defs/hash" },
+        "expected_remote_version": { "$ref": "#/$defs/version" },
+        "payload_hash": { "$ref": "#/$defs/hash" },
+        "idempotency_key": { "$ref": "#/$defs/hash" },
+        "action_type": {
+          "enum": ["create_body_draft", "update_title", "update_body_blocks", "update_image_alt", "add_internal_links"]
+        },
+        "payload": { "type": "string", "contentMediaType": "application/json", "minLength": 1, "maxLength": 750000 }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "action_type": { "const": "create_body_draft" } } },
+          "then": {
+            "properties": {
+              "remote_object_id": { "const": 0 },
+              "expected_remote_version": { "const": "" },
+              "remote_object_type": { "const": "post" }
+            }
+          },
+          "else": {
+            "properties": { "remote_object_id": { "minimum": 1 }, "expected_remote_version": { "$ref": "#/$defs/hash" } }
+          }
+        },
+        {
+          "if": { "properties": { "action_type": { "const": "update_image_alt" } } },
+          "then": { "properties": { "remote_object_type": { "const": "media" } } },
+          "else": { "properties": { "remote_object_type": { "enum": ["post", "page"] } } }
+        }
+      ]
+    }
+  }
+}

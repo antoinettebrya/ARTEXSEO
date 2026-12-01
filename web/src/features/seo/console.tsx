@@ -14,6 +14,7 @@ import { type ConsoleRow, Notice, SEOCollection } from "./records";
 import { MCPPanel, RegistryPanel } from "./registry";
 import { useSEO, useSEORequest, sitePath } from "./session";
 import { GoalForm, SEOSitesPanel, SEOTasksPanel } from "./tasks";
+import { WordPressApprovals, WordPressAssetsSlot, WordPressExecutions } from "./wordpress";
 
 const siteCollections: Record<string, string> = {
   findings: "findings",
@@ -52,7 +53,7 @@ export function SEOPage({ children }: { children: ReactNode }) {
     if (data.member && operatorOnly) return <Notice>{t("This page requires the workspace operator.")}</Notice>;
     if (id === "agents" || id === "skills" || id === "tools") return <RegistryPanel view={id} />;
     if (id === "settings") return <WorkspaceSettings runtimeEnabled={data.shared_tasks_enabled} />;
-    if (id === "assets") return <SEOSitesPanel />;
+    if (id === "assets") return <><SEOSitesPanel /><WordPressAssetsSlot /></>;
     if (id === "notify") return <Notice>{t("SEO event subscriptions are awaiting integration.")}</Notice>;
     if (id === "chat-bridge") return <Notice>{t("SEO conversation channels are awaiting integration.")}</Notice>;
     if (!site) {
@@ -73,6 +74,9 @@ export function SEOPage({ children }: { children: ReactNode }) {
     if (id === "tasks") return <SEOTasksPanel key={site.id} site={site} detail={root !== path} />;
     if (id === "mcp") return <MCPPanel key={site.id} site={site} />;
     if (id === "intercept") return <SitePolicy />;
+    if (id === "workspace") return <><SEOCollection kind="workspace" /><WordPressApprovals key={site.id} site={site.id} /></>;
+    if (id === "approvals") return <WordPressApprovals key={site.id} site={site.id} />;
+    if (id === "commands") return <><SEOCollection kind="commands" /><WordPressExecutions key={site.id} site={site.id} /></>;
     const collection = siteCollections[id];
     return collection ? (
       <SEOCollection kind={collection} />

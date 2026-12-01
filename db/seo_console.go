@@ -106,7 +106,8 @@ FROM seo.tasks WHERE site_id=$1 AND dispatched_profile_id IS NOT NULL AND record
 	"commands": `SELECT id, COALESCE(record->>'tool_key',record->>'tool','SEO tool'),
 COALESCE(record->>'status','recorded'),task_id,started_at FROM seo.tool_invocations WHERE site_id=$1
 UNION ALL SELECT id::text,'WordPress ' || operation,status,source_path,created_at FROM seo.cms_executions WHERE site_id=$1`,
-	"assets": `SELECT id, url_key, 'captured', COALESCE(latest_version_id,''),captured_at FROM seo.pages WHERE site_id=$1`,
+	"wordpress-executions": `SELECT id::text, 'WordPress ' || operation,status,source_path,created_at FROM seo.cms_executions WHERE site_id=$1`,
+	"assets":               `SELECT id, url_key, 'captured', COALESCE(latest_version_id,''),captured_at FROM seo.pages WHERE site_id=$1`,
 	"sync": `SELECT t.id, t.kind, t.state, '', t.updated_at
 FROM seo.tasks t WHERE t.site_id=$1 AND t.kind IN ('page_sync','gsc_sync','market_sync')`,
 	"workspace": `SELECT id, 'SEO report', 'saved', latest_version::text,created_at FROM seo.reports WHERE site_id=$1
@@ -116,7 +117,7 @@ UNION ALL SELECT id, 'On-page proposal', 'saved', latest_revision::text,created_
 FROM seo.approvals WHERE site_id=$1`,
 	"cms": `SELECT c.id::text, c.canonical_origin, c.status, c.revision::text, p.verified_at
 FROM seo.cms_connections c JOIN seo.cms_capabilities p
-ON p.site_id=c.site_id AND p.connection_id=c.id AND p.revision=c.revision WHERE c.site_id=$1`,
+ON p.site_id=c.site_id AND p.connection_id=c.id AND p.revision=c.revision WHERE c.site_id=$1 AND c.is_current`,
 }
 
 func (d *DB) SEOConsoleRows(ctx context.Context, site, accountID, kind string) ([]SEOConsoleRow, error) {

@@ -76,3 +76,8 @@ R2 Worker 用共享任务和阶段 ID 读取已有不可变模型快照及站点
 - SEO Skills `skills/content-brief/SKILL.md`、`skills/content-refresh/SKILL.md`、`skills/content-writing/SKILL.md`、`skills/image-brief/SKILL.md`、`skills/internal-link-analysis/SKILL.md`、`skills/keyword-research/SKILL.md`、`skills/schema-analysis/SKILL.md`、`skills/search-intent-analysis/SKILL.md`、`skills/seo-quality-assurance/SKILL.md`、`skills/seo-task-planning/SKILL.md`、`skills/serp-analysis/SKILL.md`、`skills/technical-seo-audit/SKILL.md`、`skills/wordpress-content-operations/SKILL.md`
 - App Shell、页面与前端验收 `web/package.json`、`web/scripts/seo-navigation.test.mjs`、`web/src/app/(auth)/login/page.tsx`、`web/src/app/(main)/layout.tsx`、`web/src/app/(main)/_components/main-content.tsx`、`web/src/app/(main)/_components/sidebar/account-switcher.tsx`、`web/src/app/(main)/_components/sidebar/app-sidebar.tsx`、`web/src/app/(main)/_components/sidebar/nav-main.tsx`、`web/src/app/(main)/_components/sidebar/nav-user.tsx`、`web/src/features/seo/console.tsx`、`web/src/features/seo/records.tsx`、`web/src/features/seo/registry.tsx`、`web/src/features/seo/session.tsx`、`web/src/features/seo/tasks.tsx`、`web/src/i18n/locales/tr.json`、`web/src/i18n/locales/zh-CN.json`、`web/src/lib/auth.ts`、`web/src/navigation/sidebar/sidebar-items.ts`
 - 架构记录 `docs/architecture-freeze/03_SEO_REPLACEMENT_MAP.md`、`docs/architecture-freeze/06_RUNTIME_UNIFICATION.md`
+
+
+## R4-01 WordPress 执行
+
+R3 当前只开放 `seo_planning` 路径。SEO 站点任务仍关联 `public.tasks`，模型快照与现有租约继续由共享运行器维护。R4-01 从已有 `Approval@1` 数据执行经过独立 QA、个人批准和站点授权的操作。WordPress 执行以审批的 `qa_task_id` 绑定站点任务，有共享任务映射的记录在派发前锁定并核验 `public.tasks`。Execution Engine 使用原审批事件、成员会话、CMS 执行租约和 fence。执行结果不明时，由同一域 API 对账。 [WordPress 接口与验证](07_WORDPRESS_BRIDGE_STANDARD.md)

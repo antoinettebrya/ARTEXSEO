@@ -77,10 +77,11 @@ type Server struct {
 	// Test-only seams for the model URL guard (pgListModels, testLLM). All remain zero/nil in
 	// production (strict public-only default; only exact host:port entries in
 	// ARTEX_LLM_PRIVATE_ENDPOINTS may resolve to private addresses).
-	allowLoopbackModels bool
-	modelLookupIP       func(ctx context.Context, host string) ([]netip.Addr, error)
-	modelDialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
-	modelRootCAs        *x509.CertPool
+	allowLoopbackModels   bool
+	modelLookupIP         func(ctx context.Context, host string) ([]netip.Addr, error)
+	seoWordPressTransport http.RoundTripper // isolated integration tests
+	modelDialContext      func(ctx context.Context, network, addr string) (net.Conn, error)
+	modelRootCAs          *x509.CertPool
 
 	loginLimit     *loginLimiter  // per-IP attempt limit on POST /api/auth/login
 	pwdLimit       *loginLimiter  // attempt limit on POST /api/auth/change-password (IP + session token)
@@ -800,6 +801,7 @@ func (s *Server) Handler() http.Handler {
 	product := s.m != nil && s.m.legacyHistoryOnly
 	if product {
 		s.registerSEOConsoleRoutes(mux)
+		s.registerSEOWordPress(mux)
 	}
 	if s.engine != nil && s.engine.seoPlanProvider != nil {
 		s.registerSEOSharedTaskRoutes(mux, product)

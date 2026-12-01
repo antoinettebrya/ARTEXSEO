@@ -29,11 +29,11 @@ SEO 源码证据 [HTTP 入口](https://github.com/antoinettebrya/ARTEXSEO/blob/8
 | 1 | `tasks` | `/function/tasks` | 一站一活跃顶层任务，展开子任务、计划、预算及结果 |
 | 1 | `findings` | `/function/findings` | SEO 问题和机会，连接事实现有证据和建议 |
 | 1 | `traffic` | `/function/traffic` | 站点搜索表现，先使用已经授权的 GSC 版本 |
-| 1 | `commands` | `/function/commands` | SEO Tool 调用与执行回执，真实写入经审批态入口 |
+| 1 | `commands` | `/function/commands` | SEO Tool 调用、WordPress 派发、回执、对账和撤回状态 |
 | 1 | `llm-records` | `/function/llm-records` | 用量、固定模型版本和安全诊断 |
-| 1 | `assets` | `/function/assets` | 登记网站、页面、版本及 CMS 对象 |
+| 1 | `assets` | `/function/assets` | 登记网站、管理 Bridge 连接与凭据、查看能力、对象及修订 |
 | 1 | `sync` | `/function/sync` | 页面、GSC、DataForSEO 同步与结果 |
-| 1 | `workspace` | `/function/workspace` | 研究、正文、提案、素材与 QA |
+| 1 | `workspace` | `/function/workspace` | 查看研究和提案，进入 WordPress 审批及预检 |
 | 2 | `llm` | `/system/llm` | 原 ARTEX Profile 管理与 Model Pool |
 | 2 | `agents` | `/system/agents` | SEO 角色、模型绑定与能力限制 |
 | 2 | `mcp` | `/system/mcp` | 共用 MCP 连接管理和 SEO 数据 Adapter 状态 |
@@ -51,4 +51,4 @@ SEO 源码证据 [HTTP 入口](https://github.com/antoinettebrya/ARTEXSEO/blob/8
 
 R3 的导航顺序和路径由 `web/scripts/seo-navigation.test.mjs` 纳入原前端检查。管理员使用原 LLM 管理和日志页面。站点成员可从同一导航读取其会员资格允许的记录，进入管理员专用槽位时显示权限状态。站点数据列表展示最近 50 条记录。
 
-搜索表现显示已保存的 GSC 版本和日期窗口。同步与工作空间显示历史同步、报告和提案。通知和聊天渠道显示接入状态。审批与站点能力显示已有记录，WordPress 写入仍由后续经批准的 Bridge 执行合同处理。
+搜索表现显示已保存的 GSC 版本和日期窗口。同步与工作空间显示历史同步、报告和提案。通知和聊天渠道显示接入状态。R4-01 通过原站点成员权限接通 WordPress 审批、预检和执行记录。新站点目标仍由 Planner 处理。专业 Agent 编排、自动生成 WordPress 提案和独立 QA 的共享任务接线、通知和聊天渠道的 SEO 事件投递待后续实现。

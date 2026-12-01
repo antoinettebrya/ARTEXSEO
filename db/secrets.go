@@ -305,6 +305,9 @@ func (d *DB) InitSecrets(keyDir string) error {
 				return fmt.Errorf("secret key check: %w", err)
 			}
 		}
+		if _, err := checkWordPressSealedCredential(ctx, conn, box); err != nil {
+			return fmt.Errorf("secret key check: %w", err)
+		}
 		n, err := backfillSecrets(ctx, conn, box)
 		if err != nil {
 			return err
@@ -342,6 +345,11 @@ func loadSecretKey(ctx context.Context, conn *sql.Conn, keyDir string) ([]byte, 
 	var n int64
 	if err := conn.QueryRowContext(ctx, `SELECT `+strings.Join(parts, "+")).Scan(&n); err != nil {
 		return nil, err
+	}
+	if sealed, err := checkWordPressSealedCredential(ctx, conn, nil); err != nil {
+		return nil, err
+	} else if sealed {
+		n++
 	}
 	if n > 0 {
 		return nil, fmt.Errorf("the database holds %d encrypted secret(s) but no key is available: set %s or restore %s (refusing to generate a new key over encrypted data)", n, secretKeyEnv, path)
