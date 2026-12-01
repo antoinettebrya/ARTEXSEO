@@ -228,15 +228,22 @@ func (e *vm) callPkg(pkg, fn string, args []any) any {
 			need(3)
 			repl := e.str(args[2])
 			// Each match becomes at most the template with every $ reference
-			// expanded to the whole match, which bounds the result before it is built.
-			var n, matched int64
+			// expanded to the whole match. Reject as soon as known replacements
+			// alone exceed the budget, without scanning the rest of the input.
+			templateBytes := int64(len(repl))
+			refs := int64(strings.Count(repl, "$"))
+			var matched int64
 			re.ReplaceAllStringFunc(s, func(m string) string {
-				n++
-				matched += int64(len(m))
+				size := int64(len(m))
+				e.alloc(templateBytes)
+				if refs > 0 && size > (e.memLimit-e.memUsed)/refs {
+					e.fail(ErrMemoryLimit)
+				}
+				e.alloc(refs * size)
+				matched += size
 				return ""
 			})
-			refs := int64(strings.Count(repl, "$"))
-			e.alloc(int64(len(s)) - matched + n*int64(len(repl)) + refs*matched)
+			e.alloc(int64(len(s)) - matched)
 			return re.ReplaceAllString(s, repl)
 		}
 	case "crypto/sha256":

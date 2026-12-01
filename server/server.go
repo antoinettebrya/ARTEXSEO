@@ -74,7 +74,7 @@ type Server struct {
 	authHashKey    string
 	authVersionKey string
 
-	// Test-only seams for pgListModels SSRF checks. All remain zero/nil in
+	// Test-only seams for the model URL guard (pgListModels, testLLM). All remain zero/nil in
 	// production (strict public-only default; only exact host:port entries in
 	// ARTEX_LLM_PRIVATE_ENDPOINTS may resolve to private addresses).
 	allowLoopbackModels bool
@@ -481,8 +481,9 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 		for _, p := range profs {
 			if p.Name == "default" {
 				// A header saved for one gateway must not follow the legacy
-				// endpoint's default profile to another destination.
-				if !sameLLMEndpoint(format, cfg.BaseURL, p.Format, p.BaseURL) {
+				// endpoint's default profile to another destination or egress
+				// proxy.
+				if !sameLLMRoute(format, cfg.BaseURL, cfg.Proxy, p.Format, p.BaseURL, p.Proxy) {
 					clearCustomHeaders = true
 				}
 				id, priority, poolExclude, streaming = p.ID, p.Priority, p.PoolExclude, p.Streaming
@@ -1560,9 +1561,9 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		cfg.ContextWindowK = k
 	}
 	// A rotated token at the same gateway still uses that gateway's saved
-	// headers. Neither secret follows a changed endpoint.
+	// headers. Neither secret follows a changed endpoint or egress proxy.
 	s.cfgMu.Lock()
-	if sameLLMEndpoint(req.Provider, req.BaseURL, s.llmCfg.Provider(), s.llmCfg.BaseURL) {
+	if sameLLMRoute(req.Provider, req.BaseURL, cfg.Proxy, s.llmCfg.Provider(), s.llmCfg.BaseURL, s.llmCfg.Proxy) {
 		if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 			cfg.APIKey = s.llmCfg.APIKey
 		}
@@ -1710,7 +1711,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg.UserAgent = ua
 	cfg.CustomHeaders = req.CustomHeaders
-	if stored != nil && cfg.CustomHeaders == "" && sameLLMEndpoint(req.Provider, req.BaseURL, stored.Format, stored.BaseURL) {
+	if stored != nil && cfg.CustomHeaders == "" && sameLLMCredentialRoute(cfg, stored.Format, stored.BaseURL, stored.Proxy) {
 		cfg.CustomHeaders = stored.CustomHeaders
 	}
 	if _, err := agent.ParseBedrockGatewayHeaders(cfg.CustomHeaders); err != nil {
@@ -1721,12 +1722,11 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	if cfg.NeedsAPIKey() {
 		// API key resolution precedence: form input > the named profile's stored key > the global config's key.
 		// A stored profile's key is never sent back to the browser, so the form is empty when testing a stored profile and the key comes from the DB.
-		// A saved key is only sent to the endpoint it was saved for: base_url and
-		// provider come from the form, so without this check the test button sends
-		// the saved key to any host typed into the form.
+		// Saved credentials follow only their saved endpoint and proxy. An HTTP
+		// proxy can observe a plaintext gateway request even when its URL is unchanged.
 		withheld := false
 		if stored != nil && cfg.APIKey == "" {
-			if sameLLMEndpoint(req.Provider, req.BaseURL, stored.Format, stored.BaseURL) {
+			if sameLLMCredentialRoute(cfg, stored.Format, stored.BaseURL, stored.Proxy) {
 				// Trim like ConfigFrom does for form values: a key stored with
 				// surrounding whitespace runs fine in conversations (the runtime
 				// path re-trims) but would be sent raw here and fail auth.
@@ -1740,7 +1740,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			global := s.llmCfg
 			s.cfgMu.Unlock()
 			if global.APIKey != "" {
-				if sameLLMEndpoint(req.Provider, req.BaseURL, global.Provider(), global.BaseURL) {
+				if sameLLMCredentialRoute(cfg, global.Provider(), global.BaseURL, global.Proxy) {
 					cfg.APIKey = global.APIKey
 					if cfg.CustomHeaders == "" {
 						cfg.CustomHeaders = global.CustomHeaders
@@ -1753,12 +1753,38 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		if cfg.APIKey == "" {
 			msg := "no API key provided"
 			if withheld {
-				msg = "no API key provided: the saved key is only sent to the endpoint it was saved for; enter the key to test a different base URL or provider"
+				msg = "no API key provided: the saved key is only sent through its saved endpoint and proxy; enter the key to test a different base URL, provider, or proxy"
 			}
 			writeJSON(w, 200, map[string]any{"ok": false, "error": msg})
 			return
 		}
 	}
+	// The test sends a real request to the base URL and proxy the form names and
+	// returns the reply or the error text. Same guard as POST /api/llm/models:
+	// both URLs are validated before anything is sent (only public addresses,
+	// or an exact host:port listed in ARTEX_LLM_PRIVATE_ENDPOINTS), and every
+	// connection and redirect goes through it, so the button cannot reach
+	// loopback, private or instance-metadata addresses.
+	guard := newModelURLGuard(s)
+	var proxyURL *url.URL
+	if p := strings.TrimSpace(cfg.Proxy); p != "" {
+		if proxyURL, err = guard.validateURL(r.Context(), p, "proxy"); err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	}
+	if cfg.Format == agent.FormatOllama && strings.TrimSpace(req.BaseURL) == "" {
+		guard.allowDefaultOllama()
+	} else if strings.TrimSpace(cfg.BaseURL) != "" {
+		if _, err := guard.validateURL(r.Context(), cfg.BaseURL, "endpoint"); err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	}
+	transport := s.modelTransport(guard, proxyURL)
+	defer transport.CloseIdleConnections()
+	cfg.HTTPTransport = transport
+	cfg.RedirectPolicy = guard
 	// Retry params do [not] go into the connection test: the test has a 30s hard timeout, and stacking the configured retry counts/long intervals on top
 	// would only turn a perfectly usable endpoint into a "timeout failure". The test asks "does this endpoint work at all"; retry pacing
 	// is a runtime concern.
@@ -1899,7 +1925,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	log.Printf("[task] created task #%s «%s» goal: %s", t.ID, req.Description, req.Goal)
+	log.Printf("[task] created task #%s description=%q goal=%q", t.ID, req.Description, req.Goal)
 	// Task credentials (#3): rows land after the task row commits; a bad entry
 	// fails the whole request so the UI never shows a half-configured task.
 	if len(req.Credentials) > 0 {
@@ -4680,14 +4706,28 @@ func (s *Server) gc(w http.ResponseWriter, r *http.Request) {
 
 // --- utils ---
 
+// cors answers browser preflight only for the console's own origin, plus the
+// loopback console that `next dev` serves on another port. The API previously
+// sent Access-Control-Allow-Origin: * on every response; with no
+// Allow-Credentials and a Content-Type-only allow-list that could not grant a
+// cross-origin session, but it was still the wrong default for an authenticated
+// API. The loopback exception only reflects a loopback Origin against a
+// loopback target, so a remote page cannot read the API through it.
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(204)
-			return
+		origin := r.Header.Get("Origin")
+		allowed := origin != "" && (originMatchesRequest(r) || loopbackOrigin(r))
+		if origin != "" {
+			w.Header().Add("Vary", "Origin")
+		}
+		if allowed {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Last-Event-ID, Idempotency-Key")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(204)
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})

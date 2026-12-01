@@ -13,18 +13,7 @@ import (
 )
 
 func TestSEOModelSettingsUseOriginalProfileAndAuth(t *testing.T) {
-	dsn, _, err := db.DSN()
-	if err != nil {
-		db.SkipPGUnavailable(t, err)
-	}
-	pg, err := db.Open(dsn)
-	if err != nil {
-		db.SkipPGUnavailable(t, err)
-	}
-	defer pg.Close()
-	if err := pg.InitSecrets(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
+	pg := seoRuntimeTestDB(t)
 	name := fmt.Sprintf("seo-r1-test-%d", time.Now().UnixNano())
 	const secret = "r1-api-fixture-secret"
 	id, err := pg.SaveProfile(&db.LLMProfile{Name: name, Format: "openai-responses", Model: "fixture-model", APIKey: secret})
@@ -32,13 +21,6 @@ func TestSEOModelSettingsUseOriginalProfileAndAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	role := fmt.Sprintf("seo_api_%d", id)
-	defer func() {
-		pg.Exec(`DELETE FROM seo.llm_role_bindings WHERE role_key=$1`, role)
-		pg.Exec(`DELETE FROM llm_profile_versions WHERE profile_id=$1`, id)
-		if err := pg.DeleteProfile(id); err != nil {
-			t.Errorf("clean up test Profile: %v", err)
-		}
-	}()
 
 	key := []byte("seo-r1-jwt-fixture-not-a-real-key")
 	token, err := signJWT(key)

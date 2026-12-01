@@ -44,7 +44,7 @@ R2 在隔离环境以受限 SEO 相同输入验证新路径，原运行器在过
 
 在单实例测试环境使用独立数据库或历史数据库副本，启动时设置 `ARTEX_SEO_SHARED_TASKS=1`。默认关闭。启用时按原文件名和校验值核对 SEO 迁移账本，再追加 `0028_shared_task_runtime.sql`。历史任务沿用站点和原任务 ID，未映射的记录只读。历史活动任务仍占用其站点名额，由原任务所有者处理。R2 的共享任务保留站点、任务和快照记录，取消后可继续通过站点路径读取。
 
-用系统 LLM 页已有的 Profile 绑定 `seo_planner`。以下接口沿用 ARTEX 管理员会话认证。
+用系统 LLM 页已有的 Profile 绑定 `seo_planner`。以下接口使用 ARTEX 管理员 JWT，通过 `Authorization: Bearer <JWT>` 请求头传递。
 
 | 接口 | 输入或结果 |
 | --- | --- |

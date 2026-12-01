@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // ---------- LLM profiles ----------
@@ -17,7 +19,7 @@ type LLMProfile struct {
 	Name               string  `json:"name"`
 	Format             string  `json:"format"`
 	BaseURL            string  `json:"base_url,omitempty"`
-	Proxy              string  `json:"proxy,omitempty"` // LLM outbound proxy (http/https/socks5); empty = use environment variables
+	Proxy              string  `json:"proxy,omitempty"` // LLM outbound proxy (http/https/socks5); empty = direct
 	Model              string  `json:"model"`
 	APIKey             string  `json:"-"` // never serialized to UI
 	CustomHeaders      string  `json:"-"` // encrypted at rest; never serialized to UI
@@ -186,12 +188,14 @@ ORDER BY is_default DESC, priority DESC, id ASC`)
 	return out, rows.Err()
 }
 
-// SaveProfile inserts (id==0) or updates a profile. Empty apiKey on update keeps existing.
+// SaveProfile inserts (id==0) or updates a profile. A blank key keeps the
+// existing key only when the locked row still has the same outbound route.
 func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 	// Pasted keys can carry surrounding whitespace; every reader that goes
 	// through ConfigFrom trims, so store the trimmed form or the raw value
 	// leaks into paths that assign it directly (the llm/test fallback).
 	p.APIKey = strings.TrimSpace(p.APIKey)
+	p.Proxy = strings.TrimSpace(p.Proxy)
 	hint := p.APIKeyHint
 	if len(p.APIKey) >= 4 {
 		hint = "…" + p.APIKey[len(p.APIKey)-4:]
@@ -204,21 +208,6 @@ func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	// Keep the endpoint and its secret headers in the same SQL write. A second
-	// UPDATE would let a concurrent reader see a new gateway with old headers.
-	replaceHeaders := p.CustomHeaders != "" || p.ClearCustomHeaders
-	if p.Format != "bedrock-gateway" {
-		p.CustomHeaders = ""
-		replaceHeaders = true
-	}
-	headerValue := ""
-	if replaceHeaders {
-		headerValue, err = sealSecret(colLLMHeaders, p.CustomHeaders)
-		if err != nil {
-			return 0, err
-		}
-	}
-	r := p.Retry.Clamped()
 	tx, err := d.Begin()
 	if err != nil {
 		return 0, err
@@ -226,18 +215,48 @@ func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 	defer tx.Rollback()
 
 	id := p.ID
-	switch {
-	case id == 0:
+	routeChanged := false
+	if id != 0 {
+		var oldFormat, oldBase, oldProxy string
+		var hasKey bool
+		err := tx.QueryRow(`SELECT format, COALESCE(base_url,''), COALESCE(proxy,''), COALESCE(api_key,'') <> ''
+FROM llm_profiles WHERE id=$1 FOR UPDATE`, id).Scan(&oldFormat, &oldBase, &oldProxy, &hasKey)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, ErrLLMProfileNotFound
+		}
+		if err != nil {
+			return 0, err
+		}
+		oldProxy, err = openSecret(colLLMProxy, oldProxy)
+		if err != nil {
+			return 0, err
+		}
+		routeChanged = !config.SameModelRoute(p.Format, p.BaseURL, p.Proxy, oldFormat, oldBase, oldProxy)
+		if routeChanged && p.APIKey == "" && (hasKey || p.Format == "bedrock-gateway") {
+			return 0, ErrLLMCredentialRouteChanged
+		}
+	}
+	if p.Format != "bedrock-gateway" {
+		p.CustomHeaders = ""
+	}
+	replaceHeaders := p.CustomHeaders != "" || p.ClearCustomHeaders || p.Format != "bedrock-gateway" || routeChanged
+	headerValue, err := sealSecret(colLLMHeaders, p.CustomHeaders)
+	if err != nil {
+		return 0, err
+	}
+	r := p.Retry.Clamped()
+	if id == 0 {
 		err = tx.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms,user_agent,custom_headers)
 VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26) RETURNING id`,
 			p.Name, p.Format, p.BaseURL, proxy, p.Model, key, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.UserAgent, headerValue).Scan(&id)
-	case p.APIKey == "":
-		_, err = tx.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=CASE WHEN $2='bedrock-gateway' AND (format <> $2 OR COALESCE(base_url,'') <> $3) THEN '' ELSE api_key END,api_key_hint=CASE WHEN $2='bedrock-gateway' AND (format <> $2 OR COALESCE(base_url,'') <> $3) THEN '' ELSE api_key_hint END,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22,user_agent=$23,custom_headers=CASE WHEN $25 THEN $26 WHEN format <> $2 OR COALESCE(base_url,'') <> $3 THEN '' ELSE custom_headers END WHERE id=$24`,
-			p.Name, p.Format, p.BaseURL, proxy, p.Model, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
-			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.UserAgent, p.ID, replaceHeaders, headerValue)
-	default:
-		_, err = tx.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24,user_agent=$25,custom_headers=CASE WHEN $27 THEN $28 WHEN format <> $2 OR COALESCE(base_url,'') <> $3 THEN '' ELSE custom_headers END WHERE id=$26`,
+	} else {
+		_, err = tx.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,
+api_key=CASE WHEN $6::text='' THEN api_key ELSE $6 END,api_key_hint=CASE WHEN $6::text='' THEN api_key_hint ELSE $7 END,
+rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,
+thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,
+retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,
+retry_stream_interval_ms=$24,user_agent=$25,custom_headers=CASE WHEN $27 THEN $28 ELSE custom_headers END WHERE id=$26`,
 			p.Name, p.Format, p.BaseURL, proxy, p.Model, key, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.UserAgent, p.ID, replaceHeaders, headerValue)
 	}
@@ -257,6 +276,7 @@ var (
 	ErrActiveLLMProfileDelete      = errors.New("cannot delete the active LLM profile; activate another profile first")
 	ErrLLMProfileReferencesChanged = errors.New("LLM profile references changed while deleting; retry the request")
 	ErrLLMProfileNotFound          = errors.New("LLM profile not found")
+	ErrLLMCredentialRouteChanged   = errors.New("enter the API key again when changing the provider, base URL or proxy")
 )
 
 func (d *DB) DeleteProfile(id int64) error {

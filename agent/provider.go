@@ -12,6 +12,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -23,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
@@ -99,6 +101,16 @@ type Config struct {
 	// global policy → built-in default, resolved server-side). See RetryConfig for
 	// the per-layer semantics; zero values = fully inherit the built-in defaults.
 	Retry RetryConfig
+	// HTTPTransport, when non-nil, is the base transport of the HTTP client built
+	// from this config, in place of a clone of http.DefaultTransport. Proxy is
+	// then not applied: the transport carries its own. The server's connection
+	// test sets it to dial through its model URL guard.
+	HTTPTransport http.RoundTripper
+	// RedirectPolicy, when non-nil, vets each redirect that HTTP client follows.
+	// An interface rather than a func field keeps Config comparable.
+	RedirectPolicy interface {
+		CheckRedirect(req *http.Request, via []*http.Request) error
+	}
 }
 
 // RetryConfig holds the retry parameters that travel with one LLM config. The
@@ -149,7 +161,7 @@ const FormatBedrockGateway llm.Format = "bedrock-gateway"
 // DefaultOllamaBaseURL is the base of Ollama's OpenAI-compatible endpoint the
 // provider appends /chat/completions to. Must never end up empty: with an
 // empty BaseURL, the SDK would fall back to OpenAI's public endpoint.
-const DefaultOllamaBaseURL = "http://127.0.0.1:11434/v1"
+const DefaultOllamaBaseURL = config.DefaultOllamaBaseURL
 
 // ollamaPlaceholderKey is sent as the Bearer token when no key is configured.
 // Ollama ignores authorization, but a concrete value keeps the SDK from
@@ -164,14 +176,8 @@ const ollamaPlaceholderKey = "ollama"
 // profile path (ConfigFrom) and the environment path (FromEnv): both used to
 // differ, and only the profile path normalized.
 func normalizeOllamaBaseURL(raw string) string {
-	b := strings.TrimRight(strings.TrimSuffix(strings.TrimSpace(raw), "/chat/completions"), "/")
-	if b == "" {
-		return DefaultOllamaBaseURL
-	}
-	if !strings.HasSuffix(b, "/v1") {
-		b += "/v1"
-	}
-	return b
+	_, root := config.ModelEndpoint("ollama", raw)
+	return root
 }
 
 // NeedsAPIKey reports whether this provider format requires an API key to be
@@ -295,6 +301,14 @@ func FromEnv() (Config, bool) {
 	if c.APIKey == "" && c.NeedsAPIKey() {
 		return Config{}, false
 	}
+	if c.BaseURL == "" {
+		switch c.Format {
+		case llm.FormatOpenAI, llm.FormatOpenAIResponses:
+			c.BaseURL = strings.TrimSpace(os.Getenv("OPENAI_BASE_URL"))
+		case llm.FormatAnthropic:
+			c.BaseURL = strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL"))
+		}
+	}
 	return c, true
 }
 
@@ -303,46 +317,35 @@ func FromEnv() (Config, bool) {
 // is normalized to the API base the provider expects (the provider appends the
 // endpoint path itself), so a full endpoint URL is tolerated.
 func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
+	format, root := config.ModelEndpoint(provider, baseURL)
 	c := Config{
 		Model:   strings.TrimSpace(model),
-		BaseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		BaseURL: root,
 		APIKey:  strings.TrimSpace(apiKey),
 		Proxy:   strings.TrimSpace(proxy),
 		Stream:  true, // streaming by default; the caller overrides per profile
 	}
-	switch strings.TrimSpace(provider) {
+	switch format {
 	case "openai":
 		c.Format = llm.FormatOpenAI
-		// provider appends "/chat/completions"; tolerate a full endpoint URL.
-		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/chat/completions"), "/")
 		if c.Model == "" {
 			c.Model = "gpt-4o"
 		}
 	case "openai-responses":
 		c.Format = llm.FormatOpenAIResponses
-		// provider appends "/responses"; tolerate a full endpoint URL.
-		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/responses"), "/")
 		if c.Model == "" {
 			c.Model = "gpt-5"
 		}
 	case "ollama":
 		c.Format = FormatOllama
-		// Ollama's OpenAI-compatible endpoint lives at /v1 and the provider
-		// appends "/chat/completions". Never leave it empty: an empty BaseURL
-		// would let the SDK fall back to OpenAI's public endpoint with this
-		// profile's request.
-		c.BaseURL = normalizeOllamaBaseURL(c.BaseURL)
 		if c.Model == "" {
 			c.Model = "llama3.2"
 		}
 	case "bedrock-gateway":
 		c.Format = FormatBedrockGateway
 		// No public-provider defaults: an absent URL, model or token fails closed.
-		c.BaseURL = strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(c.BaseURL, "/invoke-with-response-stream"), "/invoke"), "/")
 	default:
 		c.Format = llm.FormatAnthropic
-		// provider appends "/v1/messages".
-		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/v1/messages"), "/")
 		if c.Model == "" {
 			c.Model = "claude-opus-4-8"
 		}
@@ -376,6 +379,23 @@ func (c Config) Provider() string {
 	return "anthropic"
 }
 
+var errModelRedirectOrigin = errors.New("redirect to a different model origin is not allowed")
+
+// CheckModelRedirect keeps the request and its credentials on the configured origin.
+func CheckModelRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) == 0 {
+		return nil
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	origin := via[0].URL
+	if !strings.EqualFold(req.URL.Scheme, origin.Scheme) || !strings.EqualFold(req.URL.Host, origin.Host) {
+		return errModelRedirectOrigin
+	}
+	return nil
+}
+
 // NewProvider builds an llm.Provider from the config. When a rate is set, the
 // limiter lives on the single provider instance — so planner + all workers +
 // main agent (which share this provider) are bounded by one shared rate limit.
@@ -384,9 +404,31 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c.HTTPTransport != nil {
+		qt := client.Transport.(quotaAwareTransport)
+		qt.base = c.HTTPTransport
+		client.Transport = qt
+	}
+	if c.RedirectPolicy != nil {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if err := CheckModelRedirect(req, via); err != nil {
+				return err
+			}
+			return c.RedirectPolicy.CheckRedirect(req, via)
+		}
+	} else {
+		// Model requests carry credentials (API key header, Anthropic's custom
+		// credential header, provider keys in bodies). Refuse any redirect that
+		// leaves the configured origin so a 30x cannot replay them at another
+		// host; same-origin redirects still work.
+		client.CheckRedirect = CheckModelRedirect
+	}
 	wireFormat := c.Format
 	baseURL := c.BaseURL
 	apiKey := c.APIKey
+	if baseURL == "" {
+		_, baseURL = config.ModelEndpoint(c.Provider(), "")
+	}
 	// Ollama speaks OpenAI's Chat Completions on the wire. Bundle the keyless
 	// defaults here so an Ollama config can never leak toward the SDK's env-
 	// driven fallbacks: BaseURL to OpenAI's public endpoint, APIKey to
@@ -400,6 +442,9 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		if strings.TrimSpace(apiKey) == "" {
 			apiKey = ollamaPlaceholderKey
 		}
+	}
+	if apiKey == "" {
+		return nil, errors.New("LLM API key required")
 	}
 	if wireFormat == FormatBedrockGateway {
 		headers, err := validateBedrockGateway(baseURL, apiKey, c.Model, c.CustomHeaders)
@@ -570,12 +615,12 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Clie
 	} else {
 		proxyURL, err := url.Parse(proxy)
 		if err != nil {
-			return nil, fmt.Errorf("llm: invalid proxy %q: %w", proxy, err)
+			return nil, errors.New("llm: invalid proxy URL")
 		}
 		switch proxyURL.Scheme {
 		case "http", "https", "socks5":
 		case "":
-			return nil, fmt.Errorf("llm: proxy %q missing scheme (use http://, https:// or socks5://)", proxy)
+			return nil, errors.New("llm: proxy missing scheme (use http://, https:// or socks5://)")
 		default:
 			return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https or socks5)", proxyURL.Scheme)
 		}

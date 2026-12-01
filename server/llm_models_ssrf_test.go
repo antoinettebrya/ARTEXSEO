@@ -618,8 +618,10 @@ func TestLLMModelsRefusesRedirectToLoopbackAndRestrictedHost(t *testing.T) {
 func TestLLMModelsRedirectSchemePolicyAndCap(t *testing.T) {
 	t.Setenv(LLMPrivateEndpointsEnv, "")
 
-	t.Run("http_to_https_same_host_allowed", func(t *testing.T) {
+	t.Run("http_to_https_same_host_refused", func(t *testing.T) {
+		var targetHits atomic.Int32
 		httpsSrv, pool := newTestTLSServer(t, []string{"public.example"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"data":[{"id":"upgraded-model"}]}`))
 		}))
@@ -650,12 +652,8 @@ func TestLLMModelsRedirectSchemePolicyAndCap(t *testing.T) {
 			"base_url": "http://public.example/v1",
 			"api_key":  "sk-test",
 		})
-		if resp["ok"] != true {
-			t.Fatalf("expected same-host http->https upgrade to succeed, got %v", resp)
-		}
-		rawModels, _ := resp["models"].([]any)
-		if len(rawModels) != 1 || rawModels[0] != "upgraded-model" {
-			t.Fatalf("unexpected models after upgrade: %v", rawModels)
+		if resp["ok"] != false || targetHits.Load() != 0 {
+			t.Fatalf("same-host redirect changed origin: %v, %d requests", resp, targetHits.Load())
 		}
 	})
 

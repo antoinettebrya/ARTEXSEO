@@ -107,7 +107,7 @@ func (e *vm) step() {
 }
 
 func (e *vm) alloc(n int64) {
-	if n > 0 && (n > e.memLimit || e.memUsed+n > e.memLimit) {
+	if n > 0 && n > e.memLimit-e.memUsed {
 		e.fail(ErrMemoryLimit)
 	}
 	if n > 0 {

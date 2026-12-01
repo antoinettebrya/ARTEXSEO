@@ -2,6 +2,7 @@ package db
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -61,11 +62,16 @@ func TestBedrockGatewayHeadersEncryptedAndWriteOnly(t *testing.T) {
 	if _, err := d.SaveProfile(&LLMProfile{ID: id, Name: p.Name, Format: p.Format, BaseURL: p.BaseURL, Model: p.Model, APIKey: "synthetic-token", CustomHeaders: headers}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.SaveProfile(&LLMProfile{ID: id, Name: p.Name, Format: p.Format, BaseURL: "https://other.example.com/bedrock", Model: p.Model}); err != nil {
+	next := LLMProfile{ID: id, Name: p.Name, Format: p.Format, BaseURL: "https://other.example.com/bedrock", Model: p.Model}
+	if _, err := d.SaveProfile(&next); !errors.Is(err, ErrLLMCredentialRouteChanged) {
+		t.Fatalf("blank-key endpoint edit did not require new credentials: %v", err)
+	}
+	next.APIKey = "synthetic-new-token"
+	if _, err := d.SaveProfile(&next); err != nil {
 		t.Fatal(err)
 	}
 	p, err = d.ProfileByID(id)
-	if err != nil || p.APIKey != "" || p.CustomHeaders != "" {
-		t.Fatal("direct endpoint edit retained gateway credentials")
+	if err != nil || p.APIKey != next.APIKey || p.CustomHeaders != "" {
+		t.Fatal("direct endpoint edit retained previous gateway credentials")
 	}
 }

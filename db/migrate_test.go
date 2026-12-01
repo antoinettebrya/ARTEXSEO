@@ -141,9 +141,10 @@ func assertEmbeddedApplied(t *testing.T, d *DB) []appliedMigration {
 		{8, "0008_traffic_evidence_rewrite_flag.sql"}, {9, "0009_llm_context.sql"}, {10, "0010_dashboard_usage_indexes.sql"},
 		{11, "0011_traffic_tamper_hooks.sql"}, {12, "0012_lesson_withdrawn.sql"},
 		{13, "0013_lesson_evidence_history.sql"}, {14, "0014_bedrock_gateway_profiles.sql"},
-		{15, "0015_chat_bridges.sql"}, {16, "0016_seo_llm_profiles.sql"}, {17, "0017_seo_task_domain.sql"}}
+		{15, "0015_chat_bridges.sql"}, {25, "0025_seo_llm_profiles.sql"}, {26, "0026_seo_task_domain.sql"},
+		{27, "0027_seo_profile_versions_immutable.sql"}}
 	if len(applied) != len(want) {
-		t.Fatalf("schema_migrations = %+v, want versions 1 to %d", applied, len(want))
+		t.Fatalf("schema_migrations = %+v, want the %d shipped migrations", applied, len(want))
 	}
 	for i, w := range want {
 		content, err := fs.ReadFile(migrationsFS(), w.name)
@@ -423,11 +424,26 @@ func TestMigrationsRefuseOutOfOrderVersion(t *testing.T) {
 // Open adds the column, keeps every row live, and a second Open is a no-op.
 func TestLessonWithdrawnMigrationKeepsExistingEvidence(t *testing.T) {
 	dsn := scratchDSN(t, "lesson_withdrawn")
-	d, err := Open(dsn)
+	const migrationName = "0012_lesson_withdrawn.sql"
+	pre0012 := fstest.MapFS{}
+	entries, err := fs.ReadDir(migrationsFS(), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() >= migrationName {
+			continue
+		}
+		data, err := fs.ReadFile(migrationsFS(), entry.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pre0012[entry.Name()] = &fstest.MapFile{Data: data}
+	}
+	d, err := openWithMigrations(dsn, pre0012)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	const migrationName = "0012_lesson_withdrawn.sql"
 	migrationSQL, err := fs.ReadFile(migrationsFS(), migrationName)
 	if err != nil {
 		t.Fatal(err)
@@ -438,7 +454,6 @@ func TestLessonWithdrawnMigrationKeepsExistingEvidence(t *testing.T) {
 		`ALTER TABLE rsi_lesson_evidence DROP COLUMN withdrawn_at`,
 		string(migrationSQL),
 		`ALTER TABLE rsi_lesson_evidence DROP COLUMN withdrawn_at`,
-		`DELETE FROM schema_migrations WHERE version >= 12`,
 		`INSERT INTO rsi_lessons(dedupe_key,kind,cue,action,status)
 		 VALUES ('legacy-lesson','positive','xss','Confirmed xss: legacy','adopted')`,
 		`INSERT INTO rsi_lesson_evidence(lesson_id,source_kind,source_id,detail)

@@ -111,8 +111,7 @@ func applyMigrations(ctx context.Context, conn *sql.Conn, fsys fs.FS) error {
 		return fmt.Errorf("create schema_migrations: %w", err)
 	}
 
-	type appliedRow struct{ name, checksum string }
-	applied := map[int]appliedRow{}
+	applied := map[int]migrationIdentity{}
 	rows, err := conn.QueryContext(ctx, `SELECT version, COALESCE(name,''), COALESCE(checksum,'') FROM schema_migrations ORDER BY version`)
 	if err != nil {
 		return fmt.Errorf("read schema_migrations: %w", err)
@@ -120,7 +119,7 @@ func applyMigrations(ctx context.Context, conn *sql.Conn, fsys fs.FS) error {
 	var appliedVersions []int
 	for rows.Next() {
 		var v int
-		var r appliedRow
+		var r migrationIdentity
 		if err := rows.Scan(&v, &r.name, &r.checksum); err != nil {
 			rows.Close()
 			return fmt.Errorf("read schema_migrations: %w", err)
@@ -139,10 +138,22 @@ func applyMigrations(ctx context.Context, conn *sql.Conn, fsys fs.FS) error {
 	for _, m := range migrations {
 		byVersion[m.version] = m
 	}
+	covered := make(map[int]bool, len(applied))
+	lineage, previousHistorical := "", 15
 	for _, v := range appliedVersions {
 		r := applied[v]
 		m, ok := byVersion[v]
 		if !ok {
+			if branch, alias := historicalMigration(v, r, byVersion); branch != "" {
+				if (lineage != "" && lineage != branch) || v != previousHistorical+1 {
+					return fmt.Errorf("migration %04d (%s): inconsistent historical migration lineage", v, r.name)
+				}
+				lineage, previousHistorical = branch, v
+				if alias != 0 {
+					covered[alias] = true
+				}
+				continue
+			}
 			return fmt.Errorf("migration %04d (%s) is applied in the database but missing from this binary", v, r.name)
 		}
 		if r.name != m.name {
@@ -151,6 +162,7 @@ func applyMigrations(ctx context.Context, conn *sql.Conn, fsys fs.FS) error {
 		if r.checksum != m.checksum {
 			return fmt.Errorf("migration %04d (%s): checksum changed since it was applied (database %s, file %s); published migrations must not be edited", v, m.name, r.checksum, m.checksum)
 		}
+		covered[v] = true
 	}
 
 	// A pending version below the newest applied one would run out of order on
@@ -158,7 +170,7 @@ func applyMigrations(ctx context.Context, conn *sql.Conn, fsys fs.FS) error {
 	if len(appliedVersions) > 0 {
 		maxVersion := appliedVersions[len(appliedVersions)-1]
 		for _, m := range migrations {
-			if _, done := applied[m.version]; !done && m.version < maxVersion {
+			if !covered[m.version] && m.version < maxVersion {
 				return fmt.Errorf("migration %s (%04d) is older than the applied migration %s (%04d); migrations must be appended, never inserted",
 					m.name, m.version, applied[maxVersion].name, maxVersion)
 			}
@@ -166,7 +178,7 @@ func applyMigrations(ctx context.Context, conn *sql.Conn, fsys fs.FS) error {
 	}
 
 	for _, m := range migrations {
-		if _, done := applied[m.version]; done {
+		if covered[m.version] {
 			continue
 		}
 		if err := applyMigration(ctx, conn, m); err != nil {

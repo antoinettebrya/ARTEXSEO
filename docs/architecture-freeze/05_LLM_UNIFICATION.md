@@ -4,7 +4,7 @@
 
 ## R1 已接入的入口
 
-在原「系统 › 大模型」页面创建或编辑 LLM Profile，再到「SEO 模型绑定」按角色选择首选和有序备用 Profile。配置、目录、测试和凭据由原 Profile 入口管理。SEO 绑定只保存引用。原始 15 个迁移文件继续保留，0016 新增 Profile 修订、SEO 绑定和撤销字段。
+在原「系统 › 大模型」页面创建或编辑 LLM Profile，再到「SEO 模型绑定」按角色选择首选和有序备用 Profile。配置、目录、测试和凭据由原 Profile 入口管理。SEO 绑定只保存引用。Profile 修订、SEO 绑定和撤销字段使用 `0025`。旧 R1 数据库继续按原 `0016` 回执识别这组字段。 [迁移与数据兼容](08_DATA_MIGRATION_AND_COMPATIBILITY.md)
 
 | 接口 | 用途 |
 | --- | --- |
@@ -57,3 +57,10 @@ SEO Agent 配置仅绑定首选、备选允许列表与优先级，保留角色�
 5. **验收**　沿用现有 `model_platform_reuse_test.go`、`model_probe_test.go`、`model_runtime_test.go`、`llmpool/pool_test.go`。补原 Profile 编辑不影响已受理任务、紧急撤销阻止所有未出站尝试、候选无法越界、未知价格不虚构，以及普通保存与重启后的合约。已有 LLM-R14 仅证明一次 OpenAI Chat 网关路径，Responses、Anthropic、Ollama、Bedrock 各自按支持范围验证。
 
 冻结前的 `pinnedProvider` 读取的是固定修订，停用更新版本仍可访问旧快照。R1 需要单独的凭据撤销门补足紧急失效语义。此项及跨进程限速能力以新测试和真实样本验收为准。
+
+## R1.1 快照和凭据保护
+
+- `0027` 将 `public.llm_profile_versions` 设为仅追加。PostgreSQL 拒绝更新、删除和清空，保留 Profile 删除前的已接收修订。解析历史修订仍需验证当前 Profile 存在且已授权。快照密钥轮换需要另行验证既有密文的重新封装和恢复。
+- 保存 Profile 时，数据库锁定当前行并比较协议、标准化 API 根路径和代理。原路由的空密钥编辑保留密钥，变更路由时须随请求提交该路由的凭据。跨路由的 Bedrock 自定义请求头按新配置保存。
+- 连接测试和模型目录共用出站地址校验。模型客户端仅跟随同源跳转。已存 Profile 的空 Base URL 使用协议默认端点，进程的默认 Base URL 环境变量用于显式的环境配置入口。
+- 既有实际网关回执、隔离库参数和角色绑定重放的结果见 [LLM-R14 模型迁移证据](R1_1_MODEL_MIGRATION_RECORD.md)。共享安全变更见 [main 差异审计](R1_1_MAIN_AUDIT.md)。
