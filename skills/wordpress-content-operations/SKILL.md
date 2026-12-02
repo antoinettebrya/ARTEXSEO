@@ -3,4 +3,12 @@ name: wordpress-content-operations
 description: Review WordPress evidence and draft changes for approval.
 ---
 
-Use the stored verified connection, object and base version. Produce a bounded proposal for the approval workflow. Leave writes and readback to the authorized Bridge.
+# WordPress Bridge release readiness
+
+In `seo_wordpress` specialist v2, cite the approved path's `seo_read_workflow_wordpress` evidence with `connection_revision` and a non-empty `profile_hash`. Put `review_focus` and a plain-text `review_note` (up to 220 characters) in `artifacts[].details`.
+
+- `connection` inspects the saved verification time, connection revision and revision support. Identify further checks when the recorded capability is absent or stale.
+- `page_mapping` reviews `mapping_status`, `object_type` and `object_id`. Distinguish missing, ambiguous, mapped without version, and recorded version. A missing mapping can justify considering a new draft only where policy permits.
+- `recorded_version` requires a saved `remote_version`. Compare the available revision and object binding, and explain which live version the release preflight must recheck for CAS and external edits.
+
+Use the findings Schema on legacy stages. Report only recorded readiness and evidence gaps. Independent editorial QA, automatic repair when needed, and Final QA precede deterministic machine authorization. Release preflight rechecks current site authorization, connection and version. The Bridge applies eligible changes with CAS. Receipt reconciliation and independent readback verify the result.

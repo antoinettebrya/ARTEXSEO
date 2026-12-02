@@ -3,4 +3,27 @@ name: seo-quality-assurance
 description: Review SEO evidence and proposals independently.
 ---
 
-Verify the site, paths, version IDs, source quality and asserted outcomes. Record each pass or issue with evidence. Route unresolved or unsafe proposals back for revision.
+# Independent SEO review and Final QA
+
+Review the full `editorial.prior.draft` against `editorial.sources`, the scoped site and version, and `editorial.original` for updates. Final QA independently repeats the review on the current revision. Use earlier findings as checks to reproduce.
+
+Rate each `dimension_results` key `passed`, `conditional` or `rejected`.
+
+1. `search_intent` – check that H1, opening answer and structure serve the query.
+2. `factual_accuracy` – confirm each verifiable claim against a supplied source.
+3. `source_coverage` – confirm relevant evidence is used. Include each verified `{claim, evidence_id}` citation in `verified_facts`.
+4. `content_quality` – check information density, direct answers and filler.
+5. `originality` – check for original synthesis and meaningful improvements on updates.
+6. `structure` – check logical H2/H3 hierarchy, scannable paragraphs and applicable slot preservation.
+7. `keyword_coverage` – check natural use of the primary and related terms.
+8. `cannibalization` – check the page angle against evidence for adjacent scoped pages.
+9. `internal_links` – check approved distinct paths and descriptive anchors.
+10. `language_quality` – check fluency and the frozen `editorial.language`.
+11. `duplication` – flag repeated paragraphs or FAQ entries.
+12. `compliance` – check plain text and distinguish measured facts from expected benefits.
+13. `technical_consistency` – check title (140 characters), description (260), H1 (160), alt (125) and alignment between visible content and schema suggestions.
+
+- `seo_qa` / `review` uses `overall_status: "conditional"` for fixable failures, with precise `blocking_issues` (`dimension`, `location`, `problem`) and actionable `repair_instructions`. Use `rejected` for an unfit proposal. The Runtime manages bounded automatic repair and review.
+- `seo_final_qa` / `final_qa` uses `blocked` or `rejected` when the draft cannot pass. Keep the same dimension values and independently verify the cited source, original and final changes.
+
+Set `overall_status: "passed"` only when all 13 dimensions pass, `verified_facts` matches every citation, and `blocking_issues`, `unsupported_claims` and `source_gaps` are empty. The backend evaluates machine authorization; the Bridge executes and verifies eligible releases.
