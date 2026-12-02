@@ -40,6 +40,7 @@ func editorialTestDraft(input db.SEOEditorialInput, revised bool) db.SEOArticleD
 		draft.PageIssues = []string{"The current captured article is brief"}
 		draft.Preserved = []string{"The original topic"}
 		draft.RepairTargets = []string{"Explain the supporting context"}
+		draft.Sections[0].Paragraphs = append(draft.Sections[0].Paragraphs, "The revised guide explains the evidence in context.")
 	}
 	if revised {
 		draft.Title = fmt.Sprintf("Updated captured topic v%d", input.ProposalRevision)
@@ -113,7 +114,7 @@ func TestSEOReleaseBlockedBeforeWordPress(t *testing.T) {
 }
 
 type seoReleaseWorkflowFixture struct {
-	transport  http.RoundTripper
+	transport  *wpReleaseFixtureTransport
 	credential wordpress.Credential
 }
 
@@ -134,6 +135,7 @@ func testSEOAutonomousWorkflow(t *testing.T, release bool, wp *seoReleaseWorkflo
 		}
 	}()
 	s := &Server{m: m, engine: e, ctx: ctx, jwtKey: []byte("autonomy-fixture"), skillDir: "../skills"}
+	s.llmHealth, _ = newLLMHealthRegistry(ctx, nil)
 	if err := s.prepareSEORegistry(); err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +182,7 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 		t.Fatal(err)
 	}
 	profiles := map[string]int64{}
-	for _, role := range []string{db.SEOMasterRole, db.SEOPlanningRole, db.SEOTechnicalRole, db.SEOContentRole, db.SEOReviewerRole, db.SEORepairerRole, db.SEOFinalQARole} {
+	for _, role := range []string{db.SEOMasterRole, db.SEOPlanningRole, db.SEOTechnicalRole, db.SEOResearchRole, db.SEOContentRole, db.SEOReviewerRole, db.SEORepairerRole, db.SEOFinalQARole} {
 		id, err := pg.SaveProfile(&db.LLMProfile{Name: role, Format: "ollama", Model: "model-" + role, PriceInputPerM: 0.1, PriceOutputPerM: 0.2})
 		if err != nil {
 			t.Fatal(err)
@@ -191,7 +193,7 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 		}
 	}
 	if err := s.enableSEOSharedTasks(func(ref db.SEOProfileRef, profile *db.LLMProfile) (llm.Provider, error) {
-		return seoWorkflowFixtureProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		return seoWorkflowFixtureProvider{complete: func(modelCtx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 			var input db.SEOWorkflowInput
 			for _, msg := range req.Messages {
 				if msg.Role == llm.RoleUser && json.Unmarshal([]byte(msg.Text()), &input) == nil && input.Definition.Key != "" {
@@ -201,16 +203,36 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 			if profiles[input.Definition.Role] != ref.ProfileID || profile.Model != "model-"+input.Definition.Role || len(req.Tools) != 0 {
 				return llm.Message{}, "", llm.Usage{}, fmt.Errorf("incorrect scoped model or unexpected tools")
 			}
+			if input.Goal == "R5 acceptance control" && input.Definition.Key == "master" {
+				<-modelCtx.Done()
+				return llm.Message{}, "", llm.Usage{}, modelCtx.Err()
+			}
 			var result any
 			switch input.Definition.Key {
-			case "master":
-				result = json.RawMessage(`{"summary":"Review the capture","objectives":["Use the recorded topic"],"roles":["seo_technical"],"gaps":[]}`)
-			case "plan-1":
-				result = json.RawMessage(`{"stages":[{"key":"check","role":"seo_technical","purpose":"Read the capture","acceptance":"Ground claims","paths":["/"],"depends_on":[],"priority":8,"token_budget":6500}]}`)
-			case "g1-check":
+			case "master", "plan-1":
+				key, role := "check", db.SEOTechnicalRole
+				if strings.Contains(input.Goal, "sustained decline") {
+					key, role = "research", db.SEOResearchRole
+				}
+				if input.Definition.Key == "master" {
+					result = workflowMasterResult{Summary: "Review the capture", Objectives: []string{"Use the recorded topic"},
+						Roles: []string{role}, Gaps: []string{}}
+				} else {
+					step := db.SEOWorkflowStageSpec{Key: key, Role: role, Purpose: "Read the capture",
+						Acceptance: "Ground claims", Paths: input.Scope.Paths[:1], DependsOn: []string{}, Priority: 8, TokenBudget: 6500}
+					result = db.SEOWorkflowPlan{Stages: []db.SEOWorkflowStageSpec{step}}
+				}
+			case "g1-check", "g1-research":
+				details := `{"check":"http_status","severity":"info","finding":"The capture returned HTTP 200","next_check":"Review the content"}`
+				if input.Definition.Key == "g1-research" {
+					details = `{"focus":"page","finding":"The capture provides the current version","next_check":"Compare archived observations"}`
+				}
 				for _, source := range input.Tools {
 					if source.Name == seoReadPages && source.Status == "observed" {
-						result = json.RawMessage(specialistFixtureOutput(`{"check":"http_status","severity":"info","finding":"The capture returned HTTP 200","next_check":"Review the content"}`, source.ID))
+						path, _ := json.Marshal(input.Scope.Paths[0])
+						raw := strings.Replace(specialistFixtureOutput(details, source.ID), `"path":"/"`, `"path":`+string(path), 1)
+						result = json.RawMessage(raw)
+						break
 					}
 				}
 			default:
@@ -230,7 +252,14 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 					if editorial.Prior == nil || len(input.Context) != 0 {
 						return llm.Message{}, "", llm.Usage{}, fmt.Errorf("review context was incomplete or carried another verdict")
 					}
-					blocked := input.Definition.Role == db.SEOReviewerRole && (editorial.ProposalRevision == 1 || editorial.Mode == "update")
+					blockedThrough := 1
+					if editorial.Mode == "update" {
+						blockedThrough = 4
+						if wp != nil {
+							blockedThrough = 2
+						}
+					}
+					blocked := input.Definition.Role == db.SEOReviewerRole && editorial.ProposalRevision <= blockedThrough
 					result = editorialTestReview(editorial.Prior.Draft, blocked)
 				}
 			}
@@ -280,6 +309,10 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 		settings := db.SEOReleaseSettings{Enabled: true, Types: []string{"post"}, Statuses: []string{"publish"},
 			Paths: []string{newPath}, Actions: []string{wordpress.PublishDraft}, DailyPublishes: 1, DailyOperations: 2,
 			TaskTokens: 220000, DailyTokens: 450000, DailyCost: 1000000, FinalQA: true, IndependentModels: true, Readback: true}
+		if wp != nil {
+			settings.Actions = append(settings.Actions, wordpress.UpdateReleased)
+			settings.Replan, settings.DailyUpdates, settings.DailyOperations = true, 1, 3
+		}
 		raw, _ := json.Marshal(db.SEOReleasePolicyChange{Settings: settings})
 		call("PUT", base+"/release-policy", string(raw), "", 200)
 		call("PUT", base+"/release-policy", string(raw), "", 409)
@@ -314,6 +347,21 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 		}
 		return detail
 	}
+	var beforeCreate int32
+	if wp != nil {
+		beforeCreate = wp.transport.posts.Load()
+		interrupt := func() {
+			var shared int64
+			if err := pg.QueryRowContext(ctx, `SELECT shared_task_id FROM seo.tasks
+WHERE site_id=$1 AND state='running'`, site.ID).Scan(&shared); err != nil {
+				t.Errorf("locate the worker to interrupt after remote commit: %v", err)
+				return
+			}
+			s.engine.cancelExec(i64s(shared), context.Canceled)
+		}
+		wp.transport.interruptAfterCommit.Store(&interrupt)
+		defer wp.transport.interruptAfterCommit.Store(nil)
+	}
 	approved := waitForProposal("create", newPath, "completed")
 	a := approved.Approval
 	if release {
@@ -331,6 +379,9 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 			t.Fatalf("invalid shared release stage: %+v", last)
 		}
 		if wp != nil {
+			if wp.transport.interruptAfterCommit.Load() != nil || wp.transport.posts.Load() != beforeCreate+2 {
+				t.Fatal("interrupted worker must recover the existing draft receipt and publish exactly once")
+			}
 			if len(detail.Releases) != 2 || len(detail.Monitoring) != 1 || releaseOutput.Action != wordpress.PublishDraft ||
 				releaseOutput.Status != "verified" || releaseOutput.Observed == nil || releaseOutput.Observed.URL != site.Origin+newPath {
 				t.Fatalf("shared runtime did not establish two verified operations and a monitor: %+v", releaseOutput)
@@ -354,6 +405,7 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 							monitor.Observation.WordPress == nil || monitor.Observation.WordPress.Hash != releaseOutput.Observed.Hash {
 							t.Fatalf("unverified published page monitoring: %+v", monitor.Observation)
 						}
+						runSEOReleaseAcceptance(t, s, site, owner, token, wp, releaseOutput, approved.Task.TaskID, call)
 						return
 					}
 				}

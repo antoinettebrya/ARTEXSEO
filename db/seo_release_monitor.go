@@ -275,25 +275,28 @@ type SEOReleaseSearchWindow struct {
 }
 
 // ReleaseSearchWindows uses daily URL totals with comparable dimensions.
-// Missing days and partial query/country/device rows are insufficient evidence.
+// Search Console dates follow Pacific time. Each window needs one archived
+// page total per closed reporting day.
 func (d *DB) ReleaseSearchWindows(ctx context.Context, site, target string, since, upto time.Time) ([]SEOReleaseSearchWindow, error) {
 	rows, err := d.QueryContext(ctx, `WITH windows AS (
  SELECT DISTINCT ON (v.start_date,v.end_date) v.id,v.property,v.start_date,v.end_date,v.created_at
  FROM seo.gsc_versions v JOIN seo.gsc_connections c
  ON (c.site_id,c.property)=(v.site_id,v.property) AND c.status='connected'
- WHERE v.site_id=$1 AND v.created_at<=$4 AND v.start_date>=$3
+ WHERE v.site_id=$1 AND v.created_at<=$4
+   AND v.start_date>to_char($3::timestamptz AT TIME ZONE 'America/Los_Angeles','YYYY-MM-DD')
+   AND v.end_date<to_char(v.created_at AT TIME ZONE 'America/Los_Angeles','YYYY-MM-DD')
    AND v.start_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND v.end_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
  ORDER BY v.start_date,v.end_date,v.created_at DESC,v.id DESC
 ), totals AS (
- SELECT v.id,v.property,v.start_date,v.end_date,v.created_at,count(DISTINCT r.day) days,
+ SELECT v.id,v.property,v.start_date,v.end_date,v.created_at,count(DISTINCT r.day) days,count(*) records,
   sum(r.impressions) impressions,sum(r.clicks) clicks,sum(r.position*r.impressions)/sum(r.impressions) position
  FROM windows v JOIN seo.gsc_rows r ON r.site_id=$1 AND r.version_id=v.id
  WHERE r.page=$2 AND r.query='' AND r.country='' AND r.device='' AND r.day BETWEEN v.start_date AND v.end_date
  GROUP BY v.id,v.property,v.start_date,v.end_date,v.created_at
 )
 SELECT id,property,start_date,end_date,created_at,impressions,clicks,position
-FROM totals WHERE days>=7 AND days=end_date::date-start_date::date+1
-ORDER BY end_date DESC,created_at DESC LIMIT 8`, site, target, since.UTC().AddDate(0, 0, 1).Format(time.DateOnly), upto)
+FROM totals WHERE days>=7 AND days=records AND days=end_date::date-start_date::date+1
+ORDER BY end_date DESC,created_at DESC LIMIT 8`, site, target, since, upto)
 	if err != nil {
 		return nil, err
 	}

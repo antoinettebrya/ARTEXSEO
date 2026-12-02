@@ -126,7 +126,8 @@ export ARTEX_WP_FIXTURE_DRAFT="$draft"
 export ARTEX_WP_FIXTURE_MEDIA="$media"
 export ARTEX_WP_FIXTURE_TARGET="$target"
 export ARTEX_WP_FIXTURE_OTHER="$other"
-export ARTEX_WP_FIXTURE_ID="$(wp option get artexseo_bridge_identity)"
+ARTEX_WP_FIXTURE_ID="$(wp option get artexseo_bridge_identity)"
+export ARTEX_WP_FIXTURE_ID
 wp core version
 docker exec "$prefix-db" mariadb --version
 docker exec "$prefix-wp" php -r 'echo PHP_VERSION . "\n";'
@@ -177,3 +178,30 @@ fi
 python3 integrations/wordpress/test/go-results.py "$fixture/release-tests.json" "$results" "$go_result" v3
 check V3_Schema python3 integrations/wordpress/test/schema.py --schema v3
 check V3_generated_request python3 integrations/wordpress/test/schema.py --schema v3 "$ARTEX_WP_FIXTURE_RELEASE_COMMAND"
+
+# Count persisted Bridge mutations by protocol. Idempotent requests and the
+# seeded V1 historical receipt do not contribute to this acceptance total.
+wp eval '
+global $wpdb;
+$table = artexseo_bridge_table();
+$counts = array("v2_transactions" => 0, "v2_actions" => 0, "v3_drafts" => 0, "v3_releases" => 0);
+foreach ($wpdb->get_col("SELECT result FROM $table WHERE result<>\"\"") as $raw) {
+    $receipt = json_decode($raw, true, 24, JSON_THROW_ON_ERROR);
+    switch ($receipt["contract_version"] ?? "") {
+        case "WordPressWrite@2":
+            $counts["v2_transactions"]++;
+            $counts["v2_actions"] += count($receipt["actions"]);
+            break;
+        case "WordPressDraft@1":
+            $counts["v3_drafts"]++;
+            break;
+        case "WordPressPublish@1":
+            $counts["v3_releases"]++;
+            break;
+    }
+}
+if ($wpdb->last_error || min($counts) < 1) {
+    WP_CLI::error("Missing isolated write evidence");
+}
+WP_CLI::log("Isolated WordPress writes: " . wp_json_encode($counts));
+'

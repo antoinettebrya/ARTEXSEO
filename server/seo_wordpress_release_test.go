@@ -21,13 +21,23 @@ import (
 const wpReleaseFixturePath = "/r504-release/"
 
 type wpReleaseFixtureTransport struct {
-	base   http.RoundTripper
-	drop   atomic.Bool
-	tamper atomic.Bool
+	base                 http.RoundTripper
+	drop                 atomic.Bool
+	tamper               atomic.Bool
+	timeoutAfterCommit   atomic.Bool
+	interruptAfterCommit atomic.Pointer[func()]
+	hideReceipts         atomic.Bool
+	posts                atomic.Int32
 }
 
 func (transport *wpReleaseFixtureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	post := req.Method == http.MethodPost && req.URL.Path == "/wp-json/artexseo/v3/releases"
+	if post {
+		transport.posts.Add(1)
+	}
+	if req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/wp-json/artexseo/v3/releases/") && transport.hideReceipts.Load() {
+		return nil, context.DeadlineExceeded
+	}
 	if post && transport.tamper.Swap(false) {
 		body, err := io.ReadAll(req.Body)
 		req.Body.Close()
@@ -46,6 +56,18 @@ func (transport *wpReleaseFixtureTransport) RoundTrip(req *http.Request) (*http.
 		req.ContentLength = int64(len(body))
 	}
 	res, err := transport.base.RoundTrip(req)
+	if post && err == nil && res.StatusCode == http.StatusCreated {
+		if interrupt := transport.interruptAfterCommit.Swap(nil); interrupt != nil {
+			res.Body.Close()
+			(*interrupt)()
+			return nil, context.Canceled
+		}
+		if transport.timeoutAfterCommit.Swap(false) {
+			transport.hideReceipts.Store(true)
+			res.Body.Close()
+			return nil, context.DeadlineExceeded
+		}
+	}
 	if post && err == nil && transport.drop.Swap(false) {
 		res.Body.Close()
 		return nil, errors.New("isolated transport dropped a committed response")
@@ -186,6 +208,24 @@ func TestWordPressR504(t *testing.T) {
 			map[string]string{"title": "Unauthorized edit"}); status != http.StatusForbidden {
 			t.Fatalf("standard REST allowed direct edit or returned an unexpected error: %d", status)
 		}
+		other, err := strconv.ParseInt(os.Getenv("ARTEX_WP_FIXTURE_OTHER"), 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, denied := range []struct {
+			method string
+			path   string
+			body   any
+		}{
+			{http.MethodPost, "/wp/v2/posts/" + strconv.FormatInt(other, 10), map[string]string{"title": "Other author's draft"}},
+			{http.MethodDelete, "/wp/v2/posts/" + strconv.FormatInt(draft.ID, 10) + "?force=true", nil},
+			{http.MethodGet, "/wp/v2/plugins?context=edit", nil},
+			{http.MethodGet, "/wp/v2/themes?context=edit", nil},
+		} {
+			if status := wpReleaseFixtureRequest(t, f.transport.base, credential.Login, credential.Password, denied.method, denied.path, denied.body); status != http.StatusForbidden {
+				t.Fatalf("dedicated credential was not denied by %s %s: %d", denied.method, denied.path, status)
+			}
+		}
 		if path := os.Getenv("ARTEX_WP_FIXTURE_RELEASE_COMMAND"); path != "" {
 			raw, _ := json.Marshal(publish)
 			if err := os.WriteFile(path, raw, 0600); err != nil {
@@ -237,14 +277,22 @@ func TestWordPressR504(t *testing.T) {
 		if err != nil || !strings.Contains(current.Fields.Content, "Manual editorial change.") {
 			t.Fatal("stale grant overwrote the independent edit")
 		}
+		t.Log("isolated manual WordPress edit committed once")
 	})
 }
 
 func wpReleaseFixtureREST(t *testing.T, transport http.RoundTripper, login, pass string, object int64, data any) int {
 	t.Helper()
-	raw, _ := json.Marshal(data)
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
-		wpFixtureOrigin+"/wp-json/wp/v2/posts/"+strconv.FormatInt(object, 10), bytes.NewReader(raw))
+	return wpReleaseFixtureRequest(t, transport, login, pass, http.MethodPost, "/wp/v2/posts/"+strconv.FormatInt(object, 10), data)
+}
+
+func wpReleaseFixtureRequest(t *testing.T, transport http.RoundTripper, login, pass, method, path string, data any) int {
+	t.Helper()
+	body, err := json.Marshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), method, wpFixtureOrigin+"/wp-json"+path, bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}

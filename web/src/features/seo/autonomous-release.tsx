@@ -32,7 +32,10 @@ type ReleaseSettings = {
   auto_replan_enabled: boolean;
 };
 
-type ReleasePolicy = { revision: number; settings: ReleaseSettings };
+type ReleasePolicy = {
+  revision: number;
+  settings: Omit<ReleaseSettings, "monitor_intervals_hours"> & { monitor_intervals_hours: number[] | null };
+};
 
 export interface ReleaseEntry {
   operation_id: string;
@@ -95,7 +98,10 @@ const limits = [
 function ReleasePolicyForm({ policy, paths, working, onSave }: {
   policy: ReleasePolicy | null; paths: string[]; working: boolean; onSave: (settings: ReleaseSettings) => void;
 }) {
-  const [settings, setSettings] = useState<ReleaseSettings>(policy?.settings.auto_publish_enabled ? policy.settings : defaults);
+  const [settings, setSettings] = useState<ReleaseSettings>(() => {
+    if (!policy?.settings.auto_publish_enabled) return defaults;
+    return { ...policy.settings, monitor_intervals_hours: policy.settings.monitor_intervals_hours ?? [] };
+  });
   const updates = settings.allowed_actions.includes("update_published_post");
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -247,11 +253,11 @@ export function AutonomousRelease({ site }: { site: SEOSite }) {
   const result = useSEORequest<ReleaseWorkspace>(url + "/releases", request);
   const view = result?.value;
 
-  async function apply(path: string, method: string, data?: object) {
+  async function apply(path: string, method: "PUT" | "POST", data?: object) {
     setWorking(true);
     setError("");
     try {
-      await http(url + path, { method, body: data ? JSON.stringify(data) : undefined });
+      await http(url + path, { method, body: JSON.stringify(data ?? {}) });
       setRequest((value) => value + 1);
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : String(problem));
