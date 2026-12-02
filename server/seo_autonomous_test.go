@@ -226,6 +226,7 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 		req := httptest.NewRequest(method, "https://workspace.example"+path, strings.NewReader(body))
 		req.AddCookie(&http.Cookie{Name: seoMemberCookie, Value: token})
 		req.Header.Set("Origin", "https://workspace.example")
+		req.Header.Set("Content-Type", "application/json")
 		if key != "" {
 			req.Header.Set("Idempotency-Key", key)
 		}
