@@ -51,11 +51,17 @@ if len(sys.argv) > 4 and sys.argv[4] == "v3":
     workflow = "TestWordPressR504/SharedWorkflowAndMonitoring"
     required = {"TestWordPressR504", workflow, workflow + "/LedgerIntegrity",
                 workflow + "/PeriodicPauseResumeAndCancel", workflow + "/FollowUpUpdateAndRecovery",
+                workflow + "/LastMonitorRetryAndFairAdmission", workflow + "/ReservedConditionalRestore",
+                workflow + "/ManualDiagnosticRemainsReadOnly",
+                workflow + "/RevocationBlocksDraftContinuation",
                 "TestWordPressR504/DraftAndResponseRecovery",
                 "TestWordPressR504/PermissionsPublishAndReplay", "TestWordPressR504/ConcurrentCASAndConditionalRestoration",
+                "TestWordPressR504/PermissionsPublishAndReplay/LifecycleAndPersistentCacheRecovery",
                 "TestWordPressR504/ManualEditBlocksStaleGrant"}
     if os.environ.get("ARTEX_WP_FIXTURE_REQUIRE_BROWSER") == "1":
-        required.update({workflow + "/SEOChromium_1440", workflow + "/SEOChromium_412"})
+        required.update({workflow + "/SEOChromium_1440", workflow + "/SEOChromium_412",
+                         workflow + "/FollowUpUpdateAndRecovery/RecoveryChromium_1440",
+                         workflow + "/FollowUpUpdateAndRecovery/RecoveryChromium_412"})
 
 with report.open("a") as dest:
     def record(status, name):

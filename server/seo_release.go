@@ -154,7 +154,7 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 	case wordpress.StageDraft:
 		fields, err = wpReleaseFields(article.Draft, "draft", article.Draft.Title)
 	case wordpress.PublishDraft:
-		if parent == nil || parent.Summary.Status != "verified" || parent.Summary.Receipt == nil {
+		if parent == nil || parent.Summary.Status != "verified" || parent.Summary.Receipt == nil || parent.Summary.Grant.Revoked != nil {
 			return nil, false, db.ErrSEOReleaseAuthority
 		}
 		parentID = parent.Command.Grant.ID
@@ -185,7 +185,8 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 			}
 		}
 	case wordpress.RestoreRelease:
-		if parent == nil || parent.Summary.Status != "verified" || parent.Summary.Receipt == nil || parent.BeforeFields == nil ||
+		if parent == nil || parent.Summary.Observed == nil || parent.Summary.Receipt == nil || parent.BeforeFields == nil ||
+			parent.Summary.Grant.Revoked != nil ||
 			parent.Command.Grant.Action != wordpress.UpdateReleased || parent.BeforeFields.Hash() != parent.Command.Grant.Before {
 			return nil, false, db.ErrSEOReleaseAuthority
 		}
@@ -232,6 +233,9 @@ func (s *Server) sendSEORelease(ctx context.Context, stage db.SEOClaimedWorkflow
 	if current == nil {
 		return db.ErrSEOReleaseAuthority
 	}
+	if current.Summary.Status != "reserved" {
+		return nil
+	}
 	c, err := tx.AuthorizeReleaseDispatch(current)
 	if err != nil && !wpReleaseAuthorityError(err) {
 		return err
@@ -241,8 +245,23 @@ func (s *Server) sendSEORelease(ctx context.Context, stage db.SEOClaimedWorkflow
 		return denySEORelease(tx.SEOBridgeTx, current, "authority_changed")
 	}
 	client, identity, err := s.releaseClient(ctx, c)
+	if wpReleaseTemporary(err) {
+		return err
+	}
 	if err != nil || identity.Revision != pilot.Capability || !slices.Contains(identity.Actions, current.Command.Grant.Action) {
 		return denySEORelease(tx.SEOBridgeTx, current, "connection_changed")
+	}
+	if g := current.Command.Grant; g.ObjectID > 0 {
+		object, err := client.ReadReleaseObject(ctx, identity, g.ObjectID, current.Command.Path)
+		if wpReleaseTemporary(err) {
+			return err
+		}
+		if err != nil || object.Version != g.ObjectVersion || object.Fields.Hash() != g.Before {
+			if err := tx.RecordRelease(current, "conflict", "target_or_capability_changed", nil, nil); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
 	}
 	now, err := tx.Clock()
 	if err != nil {
@@ -256,11 +275,20 @@ func (s *Server) sendSEORelease(ctx context.Context, stage db.SEOClaimedWorkflow
 		deadline = minTime(deadline, bound)
 	}
 	if !deadline.After(now.Add(time.Second)) {
-		return denySEORelease(tx.SEOBridgeTx, current, "grant_expired")
+		if err := tx.RecordRelease(current, "not_executed", "grant_expired", nil, nil); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	callCtx, cancel := context.WithDeadline(ctx, deadline)
-	// The dispatch reservation is already durable. Only this claim receives
-	// the send opportunity. Every other path reads the original operation ID.
+	defer cancel()
+	if err := callCtx.Err(); err != nil {
+		return err
+	}
+	marked, err := s.m.pg.MarkSEOReleaseSend(callCtx, current, token, now, deadline)
+	if err != nil || !marked {
+		return err
+	}
 	sendErr := client.SendRelease(callCtx, current.Command, current.Payload, token, now, deadline)
 	cancel()
 	if sendErr != nil {
@@ -289,36 +317,65 @@ func wpReleaseAuthorityError(err error) bool {
 		errors.Is(err, db.ErrSEOTaskNotFound)
 }
 
+func wpReleaseTemporary(err error) bool {
+	return errors.Is(err, wordpress.ErrRemote) || errors.Is(err, context.DeadlineExceeded)
+}
+
 func (s *Server) observeSEORelease(ctx context.Context, tx *db.SEOBridgeTx, op *db.SEOReleaseExecution) (*db.SEOReleaseExecution, error) {
-	if op.Summary.Status == "verified" || op.Summary.Status == "denied" || op.Summary.Status == "conflict" {
+	switch op.Summary.Status {
+	case "verified", "restored", "denied", "conflict", "reserved", "not_executed", "revoked":
 		return op, nil
 	}
 	g := op.Command.Grant
 	c, err := tx.Connection(g.Connection)
-	if err == nil && c.Remote == g.Remote && c.Origin == tx.Site.Origin {
+	if err == nil && c.Remote == g.Remote && c.Origin == tx.Site.Origin && c.Status == "verified" {
 		return s.readSEORelease(ctx, tx, c, op)
 	}
 	if err != nil && !errors.Is(err, db.ErrSEOTaskNotFound) {
 		return nil, err
 	}
-	return storeSEOReleaseObservation(tx, op, "delivery_unknown", "connection_changed", nil, nil)
+	return pendingSEOReleaseObservation(tx, op, "connection_changed")
 }
 
 func (s *Server) readSEORelease(ctx context.Context, tx *db.SEOBridgeTx, c db.SEOBridgeConnection,
 	op *db.SEOReleaseExecution) (*db.SEOReleaseExecution, error) {
 	client, id, err := s.releaseClient(ctx, c)
 	if err != nil {
-		return storeSEOReleaseObservation(tx, op, "delivery_unknown", "connection_unavailable", nil, nil)
+		reason := "connection_changed"
+		if wpReleaseTemporary(err) {
+			reason = "connection_unavailable"
+		}
+		return pendingSEOReleaseObservation(tx, op, reason)
 	}
-	receipt, err := client.LookupRelease(ctx, op.Command.Grant.ID)
-	if err != nil {
-		return storeSEOReleaseObservation(tx, op, "delivery_unknown", "receipt_unavailable", nil, nil)
+	var receipt wordpress.ReleaseReceipt
+	if prior := op.Summary.Receipt; prior != nil && prior.PostProcessing != "pending" {
+		receipt = *prior
+	} else {
+		receipt, err = client.LookupRelease(ctx, op.Command.Grant.ID)
+		if err != nil {
+			if !wpReleaseTemporary(err) && !errors.Is(err, wordpress.ErrAbsent) {
+				return pendingSEOReleaseObservation(tx, op, "connection_changed")
+			}
+			return pendingSEOReleaseObservation(tx, op, "receipt_unavailable")
+		}
 	}
 	if !receipt.Matches(op.Command, op.Payload) {
-		return storeSEOReleaseObservation(tx, op, "delivery_unknown", "receipt_mismatch", nil, nil)
+		return pendingSEOReleaseObservation(tx, op, "receipt_mismatch")
+	}
+	if receipt.PostProcessing == "pending" {
+		return storeSEOReleaseObservation(tx, op, "readback_pending", "wordpress_post_processing_pending", &receipt, nil)
+	}
+	if receipt.PostProcessing == "hooks_uncertain" {
+		return storeSEOReleaseObservation(tx, op, "readback_pending", "wordpress_post_hooks_uncertain", &receipt, nil)
 	}
 	object, err := client.ReadReleaseObject(ctx, id, receipt.ObjectID, op.Command.Path)
 	if err != nil {
+		if errors.Is(err, wordpress.ErrConflict) || errors.Is(err, wordpress.ErrAbsent) || errors.Is(err, wordpress.ErrIdentity) {
+			return storeSEOReleaseObservation(tx, op, "conflict", "independent_readback_changed", &receipt, nil)
+		}
+		if !wpReleaseTemporary(err) {
+			return storeSEOReleaseObservation(tx, op, "readback_pending", "connection_changed", &receipt, nil)
+		}
 		return storeSEOReleaseObservation(tx, op, "readback_pending", "readback_unavailable", &receipt, nil)
 	}
 	evidence := &db.SEOReleaseObservation{URL: object.URL, Version: object.Version, Hash: object.Fields.Hash(),
@@ -328,6 +385,16 @@ func (s *Server) readSEORelease(ctx context.Context, tx *db.SEOBridgeTx, c db.SE
 		return storeSEOReleaseObservation(tx, op, "conflict", "independent_readback_changed", &receipt, evidence)
 	}
 	if op.Command.Grant.Action != wordpress.StageDraft {
+		page, probeErr := client.ProbeReleasedPage(ctx, op.Command.Path, false)
+		page.VerifyBody(op.Command.Fields.Content)
+		op.Summary.Public = &page
+		if probeErr != nil || page.Status != 200 || page.URL != c.Origin+op.Command.Path || page.BodyStatus != "matched" {
+			reason := "public_body_" + page.BodyStatus
+			if wpReleaseTemporary(probeErr) || page.Status >= 500 {
+				reason = "public_page_unavailable"
+			}
+			return storeSEOReleaseObservation(tx, op, "readback_pending", reason, &receipt, evidence)
+		}
 		if err := tx.RememberReleaseObject(c, op.Command.Path, object); err != nil {
 			return nil, err
 		}
@@ -336,7 +403,26 @@ func (s *Server) readSEORelease(ctx context.Context, tx *db.SEOBridgeTx, c db.SE
 	if err != nil {
 		return nil, err
 	}
+	if op.Command.Grant.Action == wordpress.RestoreRelease {
+		parent, err := tx.ReleaseOperation(op.Command.Parent)
+		if err != nil {
+			return nil, err
+		}
+		if parent == nil {
+			return nil, db.ErrSEOReleaseAuthority
+		}
+		if err := tx.RecordRelease(parent, "restored", "conditionally_restored", parent.Summary.Receipt, parent.Summary.Observed); err != nil {
+			return nil, err
+		}
+	}
 	return verified, tx.ScheduleReleaseMonitoring(verified)
+}
+
+func pendingSEOReleaseObservation(tx *db.SEOBridgeTx, op *db.SEOReleaseExecution, reason string) (*db.SEOReleaseExecution, error) {
+	if op.Summary.Receipt != nil {
+		return storeSEOReleaseObservation(tx, op, "readback_pending", reason, op.Summary.Receipt, op.Summary.Observed)
+	}
+	return storeSEOReleaseObservation(tx, op, "delivery_unknown", reason, nil, nil)
 }
 
 func storeSEOReleaseObservation(tx *db.SEOBridgeTx, op *db.SEOReleaseExecution, status, reason string,
@@ -344,7 +430,8 @@ func storeSEOReleaseObservation(tx *db.SEOBridgeTx, op *db.SEOReleaseExecution, 
 	if err := tx.RecordRelease(op, status, reason, receipt, evidence); err != nil {
 		return nil, err
 	}
-	return tx.ReleaseOperation(op.Command.Grant.ID)
+	op.Summary.Status, op.Summary.Reason, op.Summary.Receipt, op.Summary.Observed = status, reason, receipt, evidence
+	return op, nil
 }
 
 func (s *Server) executeSEORelease(ctx context.Context, stage db.SEOClaimedWorkflowStage, token, action string,
@@ -353,7 +440,7 @@ func (s *Server) executeSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 	if err != nil {
 		return nil, err
 	}
-	if fresh {
+	if fresh || op.Summary.Status == "reserved" {
 		if err := s.sendSEORelease(ctx, stage, token, op); err != nil {
 			return nil, err
 		}
@@ -387,7 +474,7 @@ func (s *Server) runSEOHostStage(ctx context.Context, stage db.SEOClaimedWorkflo
 			}
 		} else {
 			op, err = s.executeSEORelease(ctx, stage, token, wordpress.UpdateReleased, nil)
-			if err == nil && op != nil && op.Summary.Status == "verified" && stage.Content.ReleasePolicy.Rollback {
+			if err == nil && op != nil && op.Summary.Receipt != nil && op.Summary.Observed != nil && stage.Content.ReleasePolicy.Rollback {
 				var rollback bool
 				rollback, err = s.checkSEOReleaseRollback(ctx, stage, token, op)
 				if err == nil && rollback {
@@ -420,7 +507,7 @@ func (s *Server) runSEOHostStage(ctx context.Context, stage db.SEOClaimedWorkflo
 			status.Reason = "target_or_capability_changed"
 		case errors.Is(err, errWPReleaseUnchanged):
 			status.Status, status.Reason = "unchanged", "already_current"
-		case errors.Is(err, wordpress.ErrRemote):
+		case wpReleaseTemporary(err):
 			status.Reason = "connection_unavailable"
 		case err != nil:
 			return db.SEOWorkflowOutput{}, err
@@ -428,13 +515,25 @@ func (s *Server) runSEOHostStage(ctx context.Context, stage db.SEOClaimedWorkflo
 			return db.SEOWorkflowOutput{}, db.ErrSEOBridgeState
 		}
 	}
-	raw, err := json.Marshal(status)
-	var problem string
-	if status.Status == "delivery_unknown" || status.Status == "readback_pending" {
-		problem = "wordpress_delivery_unknown"
-	}
-	if status.Status == "conflict" {
+	problem, retry := "", false
+	switch status.Status {
+	case "delivery_unknown":
+		problem, retry = "wordpress_delivery_unknown", true
+	case "readback_pending":
+		problem, retry = "wordpress_readback_pending", true
+	case "blocked":
+		if status.Reason == "connection_unavailable" {
+			problem, retry = "wordpress_preflight_unavailable", true
+		}
+	case "conflict":
 		problem = "wordpress_readback_conflict"
 	}
-	return db.SEOWorkflowOutput{Result: raw, Error: problem}, err
+	if retry && (status.Reason == "connection_changed" || status.Reason == "receipt_mismatch" || status.Reason == "wordpress_post_hooks_uncertain") {
+		problem, retry = "wordpress_recovery_stopped", false
+	}
+	if retry && stage.Revision == db.SEOHostMaxAttempts {
+		problem, retry = "wordpress_recovery_exhausted", false
+	}
+	raw, err := json.Marshal(status)
+	return db.SEOWorkflowOutput{Result: raw, Error: problem, Retry: retry}, err
 }

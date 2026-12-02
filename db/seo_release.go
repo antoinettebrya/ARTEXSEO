@@ -101,6 +101,7 @@ type SEOReleaseExecution struct {
 	Payload      []byte
 	FenceHash    string
 	BeforeFields *wordpress.ReleaseFields
+	SendUntil    *time.Time
 	Summary      SEOReleaseSummary
 }
 
@@ -114,6 +115,9 @@ type SEOReleaseSummary struct {
 	Grant    *wordpress.Grant          `json:"grant,omitempty"`
 	Receipt  *wordpress.ReleaseReceipt `json:"receipt,omitempty"`
 	Observed *SEOReleaseObservation    `json:"readback,omitempty"`
+	SentAt   *time.Time                `json:"send_started_at,omitempty"`
+	Public   *wordpress.PublicPage     `json:"public_page,omitempty"`
+	Recovery *SEORecovery              `json:"recovery,omitempty"`
 }
 
 type SEOReleaseObservation struct {
@@ -126,17 +130,22 @@ type SEOReleaseObservation struct {
 }
 
 const seoReleaseSelect = `SELECT op.payload,op.fence_hash,op.before_fields,
-COALESCE(event.record,'{}'::jsonb),LEAST(revoked.revoked_at,policy.revoked_at)
+COALESCE(event.record,'{}'::jsonb),LEAST(revoked.revoked_at,policy.revoked_at),send.started_at,send.window_end,recovery.record
 FROM seo.release_operations op LEFT JOIN seo.release_revocations revoked
 ON (revoked.site_id,revoked.operation_id)=(op.site_id,op.id)
+LEFT JOIN seo.release_send_evidence send ON (send.site_id,send.operation_id)=(op.site_id,op.id)
+LEFT JOIN LATERAL (` + seoHostRecoverySelect + `
+ WHERE stage.site_id=op.site_id AND stage.seo_task_id=op.task_id AND stage.stage_type='release' AND stage.current_attempt
+) recovery ON true
 LEFT JOIN LATERAL (
     SELECT min(created_at) AS revoked_at FROM seo.release_policy_versions
     WHERE site_id=op.site_id AND revision>op.policy_revision
 ) policy ON true
 LEFT JOIN LATERAL (
     SELECT record FROM seo.release_execution_events WHERE (site_id,operation_id)=(op.site_id,op.id)
-    ORDER BY CASE event WHEN 'verified' THEN 6 WHEN 'conflict' THEN 5 WHEN 'denied' THEN 4
-        WHEN 'readback_pending' THEN 3 WHEN 'delivery_unknown' THEN 2 ELSE 1 END DESC
+    ORDER BY CASE event WHEN 'restored' THEN 9 WHEN 'verified' THEN 8 WHEN 'conflict' THEN 7 WHEN 'revoked' THEN 6
+        WHEN 'denied' THEN 5 WHEN 'not_executed' THEN 4 WHEN 'readback_pending' THEN 3
+        WHEN 'delivery_unknown' THEN 2 WHEN 'dispatch' THEN 1 ELSE 0 END DESC
     LIMIT 1
 ) event ON true WHERE op.site_id=$1`
 
@@ -147,9 +156,10 @@ func (x *SEOBridgeTx) readRelease(where string, args ...any) (*SEOReleaseExecuti
 
 func scanSEORelease(row seoRowScanner) (*SEOReleaseExecution, error) {
 	var out SEOReleaseExecution
-	var before, record []byte
+	var before, record, recovery []byte
 	var revoked *time.Time
-	err := row.Scan(&out.Payload, &out.FenceHash, &before, &record, &revoked)
+	var sentAt *time.Time
+	err := row.Scan(&out.Payload, &out.FenceHash, &before, &record, &revoked, &sentAt, &out.SendUntil, &recovery)
 
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -168,11 +178,17 @@ func scanSEORelease(row seoRowScanner) (*SEOReleaseExecution, error) {
 	if err := json.Unmarshal(record, &out.Summary); err != nil {
 		return nil, err
 	}
+	if len(recovery) > 0 {
+		if err := json.Unmarshal(recovery, &out.Summary.Recovery); err != nil {
+			return nil, err
+		}
+	}
 	g := out.Command.Grant
 	g.Revoked = revoked
 	out.Summary.Grant = &g
 	out.Summary.ID, out.Summary.Task, out.Summary.Action, out.Summary.Path = g.ID, g.Task, g.Action, out.Command.Path
-	if out.Summary.Status == "" {
+	out.Summary.SentAt = sentAt
+	if out.Summary.Status == "" || out.Summary.Status == "reserved" && sentAt != nil {
 		out.Summary.Status = "dispatch"
 	}
 	return &out, nil
@@ -202,7 +218,8 @@ func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.
  SELECT 1 FROM seo.release_operations prior WHERE prior.site_id=$1 AND prior.task_id<>$2
  AND prior.target_path=$3
  AND NOT EXISTS (SELECT 1 FROM seo.release_execution_events done
-    WHERE (done.site_id,done.operation_id)=(prior.site_id,prior.id) AND done.event IN ('verified','conflict','denied'))
+    WHERE (done.site_id,done.operation_id)=(prior.site_id,prior.id)
+    AND done.event IN ('verified','restored','conflict','denied','revoked','not_executed'))
 )`, run.SiteID, run.TaskID, run.TargetPath).Scan(&unresolved)
 	if err != nil {
 		return nil, err
@@ -216,13 +233,36 @@ func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.
 	}
 	now = now.Truncate(time.Second)
 	var operations, publishes, updates int
+	var holds int
 	err = x.q.QueryRowContext(x.ctx, `SELECT count(*),count(*) FILTER (WHERE action='publish_owned_draft'),
- count(*) FILTER (WHERE action IN ('update_published_post','restore_release_update')) FROM seo.release_operations
-WHERE site_id=$1 AND issued_at >= `+seoUTCDay, run.SiteID).Scan(&operations, &publishes, &updates)
+ count(*) FILTER (WHERE action IN ('update_published_post','restore_release_update')),
+ (SELECT count(*) FROM seo.release_restore_holds h WHERE h.site_id=$1 AND h.expires_at>clock_timestamp()
+  AND NOT EXISTS(SELECT 1 FROM seo.release_restore_settlements s WHERE (s.site_id,s.operation_id)=(h.site_id,h.operation_id)))
+ FROM seo.release_operations op WHERE site_id=$1 AND issued_at >= `+seoUTCDay+`
+ AND NOT EXISTS (SELECT 1 FROM seo.release_execution_events e WHERE (e.site_id,e.operation_id)=(op.site_id,op.id)
+    AND e.event IN ('not_executed','revoked'))
+ AND NOT EXISTS (SELECT 1 FROM seo.release_execution_events e JOIN seo.release_execution_events r
+    USING (site_id,operation_id) WHERE (e.site_id,e.operation_id)=(op.site_id,op.id) AND e.event='denied' AND r.event='reserved')`,
+		run.SiteID).Scan(&operations, &publishes, &updates, &holds)
 	if err != nil {
 		return nil, err
 	}
-	if !hasSEOReleaseQuota(*policy, action, operations, publishes, updates) {
+	holdsForCheck := holds
+	holdForRestore := action == wordpress.UpdateReleased && policy.Rollback
+	if holdForRestore {
+		holdsForCheck++
+	}
+	if action == wordpress.RestoreRelease {
+		held, err := x.restoreHold(parent)
+		if err != nil {
+			return nil, err
+		}
+		if !held {
+			return nil, ErrSEOAutonomousQuota
+		}
+		holdsForCheck--
+	}
+	if !hasSEOReleaseQuota(*policy, action, operations+holdsForCheck, publishes, updates+holdsForCheck) {
 		return nil, ErrSEOAutonomousQuota
 	}
 	contract, grantContract := wordpress.PublishContract, wordpress.ReleaseGrant
@@ -266,7 +306,17 @@ fence_hash,payload,before_fields,target_path) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,
 	if err != nil {
 		return nil, err
 	}
-	err = x.RecordRelease(op, "dispatch", "", nil, nil)
+	err = x.RecordRelease(op, "reserved", "", nil, nil)
+	if err == nil && holdForRestore {
+		day := now.UTC().Truncate(24 * time.Hour)
+		_, err = x.q.ExecContext(x.ctx, `INSERT INTO seo.release_restore_holds(site_id,operation_id,budget_day,expires_at)
+VALUES($1,$2,$3,$4)`, run.SiteID, id, day.Format(time.DateOnly),
+			minSEOReleaseTime(now.Add(15*time.Minute), day.Add(24*time.Hour)))
+	}
+	if err == nil && action == wordpress.RestoreRelease {
+		_, err = x.q.ExecContext(x.ctx, `INSERT INTO seo.release_restore_settlements(site_id,operation_id,outcome)
+VALUES($1,$2,'consumed')`, run.SiteID, parent)
+	}
 	return op, err
 }
 
@@ -294,7 +344,7 @@ func (x *SEOReleaseTx) AuthorizeReleaseDispatch(op *SEOReleaseExecution) (SEOBri
 	var c SEOBridgeConnection
 	g := op.Command.Grant
 	if g.Site != x.Site.ID || g.Task != x.run.TaskID || op.Summary.Grant.Revoked != nil ||
-		op.Summary.Status != "dispatch" || op.FenceHash != wordpress.Hash([]byte(x.claim)) {
+		op.Summary.Status != "reserved" || op.Summary.SentAt != nil {
 		return c, ErrSEOReleaseAuthority
 	}
 	a, _, err := x.ReleaseAuthority(g.Action)
@@ -318,6 +368,7 @@ func (x *SEOBridgeTx) RecordRelease(op *SEOReleaseExecution, event, reason strin
 	receipt *wordpress.ReleaseReceipt, observed *SEOReleaseObservation) error {
 	summary := op.Summary
 	summary.Status, summary.Reason, summary.Receipt, summary.Observed, summary.Grant = event, reason, receipt, observed, nil
+	summary.Recovery = nil
 	body, err := json.Marshal(summary)
 	if err != nil {
 		return err
@@ -340,6 +391,9 @@ func (x *SEOBridgeTx) RevokeRelease(owner SEOBridgeMember, id string) error {
 	}
 	_, err = x.q.ExecContext(x.ctx, `INSERT INTO seo.release_revocations(site_id,operation_id,actor_id)
 VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, x.Site.ID, id, owner.ID)
+	if err == nil && op.Summary.Status == "reserved" {
+		err = x.RecordRelease(op, "revoked", "authority_revoked", nil, nil)
+	}
 	return err
 }
 

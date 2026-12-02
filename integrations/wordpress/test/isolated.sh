@@ -9,6 +9,7 @@ readonly wp_image='wordpress@sha256:9b46af6a41fd0dcb2e5cf85033a6350d05010356847e
 readonly db_image='mariadb:11.4.13@sha256:a8992b5e5404d11e03c54a31d0c1bdea3fd116d283aa6d1a627551f29045309b'
 # The CLI tag specifies PHP 8.3. Its digest pins the exact CLI image.
 readonly wp_cli_image='wordpress:cli-php8.3@sha256:fc50189ac8d3256891d0d964f8d80cf62189eb6262f53c7fd8bfc40debd71029'
+readonly redis_image='redis:7.4.7-alpine@sha256:02f2cc4882f8bf87c79a220ac958f58c700bdec0dfb9b9ea61b62fb0e8f1bfcf'
 results="$fixture/results"
 touch "$results"
 record() {
@@ -27,7 +28,7 @@ check() {
 proxy_pid=""
 cleanup() {
   if [ -n "$proxy_pid" ]; then kill "$proxy_pid" 2>/dev/null || true; fi
-  docker rm -fv "$prefix-wp" "$prefix-db" >/dev/null 2>&1 || true
+  docker rm -fv "$prefix-wp" "$prefix-db" "$prefix-redis" >/dev/null 2>&1 || true
   docker network rm "$prefix" >/dev/null 2>&1 || true
   rm -rf -- "$fixture"
 }
@@ -76,11 +77,21 @@ done
 wp() {
   docker run --rm --network "$prefix" --user 33:33 --volumes-from "$prefix-wp" \
     -e WORDPRESS_DB_HOST="$prefix-db" -e WORDPRESS_DB_USER=wordpress \
-    -e WORDPRESS_DB_PASSWORD=fixture-db -e WORDPRESS_DB_NAME=wordpress "$wp_cli_image" wp "$@"
+    -e WORDPRESS_DB_PASSWORD=fixture-db -e WORDPRESS_DB_NAME=wordpress \
+    -e "WORDPRESS_CONFIG_EXTRA=require '/var/www/html/wp-content/.artex-fixture-config.php';
+define('WP_HOME', 'https://wp.r4.test');
+define('WP_SITEURL', 'https://wp.r4.test');
+define('WP_ENVIRONMENT_TYPE', 'local');
+define('WP_HTTP_BLOCK_EXTERNAL', true);
+define('DISABLE_WP_CRON', true);" "$wp_cli_image" wp "$@"
 }
 set_bridge_config() {
   docker exec -i "$prefix-wp" sh -c 'cat > /var/www/html/wp-content/.artex-fixture-config.php' <<EOF
 <?php
+define('WP_REDIS_HOST', '$prefix-redis');
+define('WP_REDIS_CLIENT', 'predis');
+define('WP_REDIS_TIMEOUT', 1);
+define('WP_REDIS_READ_TIMEOUT', 1);
 $1
 EOF
 }
@@ -93,6 +104,7 @@ wp user add-cap "$id" upload_files
 docker cp integrations/wordpress/artexseo-bridge "$prefix-wp:/var/www/html/wp-content/plugins/"
 check PHP_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/artexseo-bridge.php
 check PHP_release_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release.php
+check PHP_release_effects_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-effects.php
 wp plugin activate artexseo-bridge
 wp rewrite structure '/%postname%/'
 docker exec "$prefix-wp" sh -c 'printf "%s\n" "RewriteEngine On" "RewriteBase /" \
@@ -156,6 +168,38 @@ check V2_Schema python3 integrations/wordpress/test/schema.py --schema v2
 check V2_generated_request python3 integrations/wordpress/test/schema.py --schema v2 "$ARTEX_WP_FIXTURE_COMMAND"
 
 # V3 uses a separate dedicated fixture account after the historical contract run.
+install_release_test_plugin() {
+  local package="$1" digest="$2"
+  local zip="$fixture/$package.zip" remote="/var/www/html/wp-content/$package.zip"
+  curl --fail --silent --show-error --location --retry 3 --max-time 40 \
+    "https://downloads.wordpress.org/plugin/$package.zip" --output "$zip" || return
+  test "$(openssl dgst -sha256 -r "$zip" | cut -d ' ' -f1)" = "$digest" || return 1
+  docker cp "$zip" "$prefix-wp:$remote" || return
+  wp plugin install "$remote" --activate || return
+  docker exec "$prefix-wp" rm "$remote"
+}
+docker run -d --name "$prefix-redis" --network "$prefix" "$redis_image" >/dev/null
+for _ in {1..10}; do
+  if docker exec "$prefix-redis" redis-cli ping > /dev/null 2>&1; then break; fi
+  sleep 1
+done
+docker exec "$prefix-redis" redis-cli ping
+check Yoast_plugin install_release_test_plugin wordpress-seo.28.9 1f1af9d3dff70288b37e6edc04e27cff4979b258f62960c0b91c092614bf2301
+check Redis_Object_Cache_plugin install_release_test_plugin redis-cache.3.0.2 89dc9553b5014d2f752b8cc6d945a5117974eb92225f6cfe15618b7f275ec31f
+check Enable_persistent_object_cache wp redis enable
+check Verify_persistent_object_cache wp eval 'if (!wp_using_ext_object_cache()) { WP_CLI::error("Missing cache drop-in"); }
+if (!wp_cache_set("persistent", "fixture", "artex-r601")) { WP_CLI::error("Redis write failed"); }'
+check Read_persistent_object_cache wp eval 'if (wp_cache_get("persistent", "artex-r601") !== "fixture") { WP_CLI::error("Redis cache did not survive a request"); }'
+docker exec "$prefix-wp" mkdir -p /var/www/html/wp-content/mu-plugins
+docker cp integrations/wordpress/test/release-observer.php "$prefix-wp:/var/www/html/wp-content/mu-plugins/"
+check PHP_release_observer_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/mu-plugins/release-observer.php
+{
+  printf '#!/usr/bin/env bash\nset -euo pipefail\nprefix=%q\nwp_cli_image=%q\n' "$prefix" "$wp_cli_image"
+  declare -f wp
+  printf 'wp "$@"\n'
+} > "$fixture/wp-cli"
+chmod 700 "$fixture/wp-cli"
+export ARTEX_WP_FIXTURE_RELEASE_CLI="$fixture/wp-cli"
 wp role create artexseo-release 'ARTEXSEO Release Fixture'
 wp cap add artexseo-release read edit_posts artexseo_release_posts artexseo_update_published_posts
 release_user="$(wp user create fixture-release fixture-release@example.test --role=artexseo-release --porcelain)"
@@ -164,7 +208,7 @@ release_user="$(wp user create fixture-release fixture-release@example.test --ro
 set_bridge_config "define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');
 define('ARTEXSEO_PILOT_USER_ID', $release_user);
 define('ARTEXSEO_BRIDGE_RELEASE_ENABLED', true);
-define('ARTEXSEO_BRIDGE_RELEASE_PATHS', array('/r504-release/', '/r504-workflow/'));
+define('ARTEXSEO_BRIDGE_RELEASE_PATHS', array('/r504-release/', '/r504-workflow/', '/r601-revoked/'));
 define('ARTEXSEO_BRIDGE_RELEASE_RESTORE', true);"
 export ARTEX_WP_FIXTURE_RELEASE_PASSWORD="$fixture/release-password"
 export ARTEX_WP_FIXTURE_RELEASE_ADMIN="$fixture/release-admin"

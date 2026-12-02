@@ -30,6 +30,7 @@ type SEOReleaseMonitor struct {
 	WordPress   *SEOReleaseObservation     `json:"wordpress,omitempty"`
 	Sources     map[string]json.RawMessage `json:"sources,omitempty"`
 	ReplanReady bool                       `json:"replan_ready"`
+	DataStatus  string                     `json:"search_data_status,omitempty"`
 }
 
 func (x *SEOBridgeTx) ScheduleReleaseMonitoring(op *SEOReleaseExecution) error {
@@ -65,6 +66,12 @@ JOIN seo.sites site ON site.id=s.site_id AND site.status='active'
 LEFT JOIN seo.release_monitor_runs run ON (run.site_id,run.operation_id,run.hours_after)=(s.site_id,s.operation_id,s.hours_after)
 LEFT JOIN seo.release_monitor_observations obs ON (obs.site_id,obs.operation_id,obs.hours_after)=(s.site_id,s.operation_id,s.hours_after)
 LEFT JOIN seo.release_monitor_replans next ON (next.site_id,next.operation_id)=(s.site_id,s.operation_id)
+LEFT JOIN LATERAL (
+ SELECT recorded.attempt,recorded.next_attempt_at FROM seo.release_monitor_admission_attempts recorded
+ WHERE (recorded.site_id,recorded.operation_id,recorded.hours_after,recorded.replan)=
+       (s.site_id,s.operation_id,s.hours_after,obs.replan_ready IS TRUE)
+ ORDER BY recorded.attempt DESC LIMIT 1
+) retry ON true
 WHERE s.due_at<=clock_timestamp() AND NOT EXISTS (
  SELECT 1 FROM seo.tasks t WHERE t.site_id=s.site_id AND t.state IN ('queued','running')
 ) AND ((obs.operation_id IS NULL AND run.task_id IS NULL)
@@ -73,6 +80,7 @@ WHERE s.due_at<=clock_timestamp() AND NOT EXISTS (
        AND p.revision=op.policy_revision AND NOT EXISTS (
           SELECT 1 FROM seo.release_policy_versions later WHERE later.site_id=p.site_id AND later.revision>p.revision
        ))))
+ AND (retry.attempt IS NULL OR retry.next_attempt_at<=clock_timestamp())
 ORDER BY s.due_at,s.site_id,s.operation_id LIMIT 12`)
 	if err != nil {
 		return nil, err
@@ -87,6 +95,18 @@ ORDER BY s.due_at,s.site_id,s.operation_id LIMIT 12`)
 		pending = append(pending, s)
 	}
 	return pending, rows.Err()
+}
+
+func (d *DB) RecordReleaseMonitorAdmission(ctx context.Context, s SEOReleaseMonitorSchedule, reason string, wait time.Duration) error {
+	_, err := d.ExecContext(ctx, `WITH prior AS (
+ SELECT COALESCE(max(attempt),0) AS attempt FROM seo.release_monitor_admission_attempts
+ WHERE (site_id,operation_id,hours_after,replan)=($1,$2,$3,$4)
+)
+INSERT INTO seo.release_monitor_admission_attempts(site_id,operation_id,hours_after,replan,attempt,reason,next_attempt_at)
+SELECT $1,$2,$3,$4,attempt+1,$5,CASE WHEN $6::double precision>0 AND attempt<9
+  THEN clock_timestamp()+$6*(1 << least(attempt,3))*INTERVAL '1 second' END FROM prior
+ON CONFLICT DO NOTHING`, s.Site, s.Operation, s.Hours, s.Replan, reason, wait.Seconds())
+	return err
 }
 
 // CreateReleaseMonitorTask admits a deterministic monitor or a new supervised

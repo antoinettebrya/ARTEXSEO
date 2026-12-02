@@ -38,6 +38,8 @@ interface WorkflowStage {
   state: string;
   started_at?: string;
   completed_at?: string;
+  next_attempt_at?: string;
+  last_retry_reason?: string;
   graph_revision: number;
   revision: number;
   current_attempt: boolean;
@@ -194,6 +196,11 @@ export function WorkflowDetails({
           ) : null}
           {selected.output?.result && selected.type !== "plan" && <ResultText result={selected.output.result} />}
           {selected.output?.error && <p className="text-sm text-destructive">{t(selected.output.error)}</p>}
+          {selected.current_attempt && selected.state === "waiting" && selected.next_attempt_at && <p className="text-xs text-muted-foreground">
+            {t("Attempts {count}", { count: selected.revision - 1 })} · {t("Next attempt")}{" "}
+            <time dateTime={selected.next_attempt_at}>{new Date(selected.next_attempt_at).toLocaleString()}</time>
+            {selected.last_retry_reason && <> · {t(selected.last_retry_reason)}</>}
+          </p>}
           {canRecover && selected.current_attempt && selected.state === "failed" && selected.revision < 3 &&
             selected.output?.error !== "task_budget_exhausted" && (
               <Button variant="outline" size="sm" disabled={working} onClick={() => onControl("retry_stage", selected.id)}>

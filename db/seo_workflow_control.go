@@ -9,8 +9,10 @@ import (
 )
 
 func (d *DB) getSEOWorkflowView(ctx context.Context, task *SEOSharedTask) (*SEOWorkflowView, error) {
-	rows, err := d.QueryContext(ctx, `SELECT `+workflowStageColumns+`,seo.workflow_revision
+	rows, err := d.QueryContext(ctx, `SELECT `+workflowStageColumns+`,seo.workflow_revision,
+retry.ready_at,COALESCE(retry.reason,''),COALESCE(retry.category,'')
 FROM seo.task_stages stage JOIN seo.tasks seo ON seo.shared_task_id=stage.shared_task_id
+LEFT JOIN seo.host_stage_retries retry ON retry.stage_id=stage.id
 WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.stage_key,stage.revision`, task.SiteID, task.ID)
 	if err != nil {
 		return nil, err
@@ -18,11 +20,14 @@ WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.
 	defer rows.Close()
 	view := &SEOWorkflowView{Stages: []SEOWorkflowStage{}}
 	var hasUnknown, hasReleaseUnknown, hasFailure, needsReplan bool
+	var hostStatus string
 	for rows.Next() {
-		stage, input, err := scanSEOWorkflowStage(rows, &view.Revision)
+		var retry SEOWorkflowStage
+		stage, input, err := scanSEOWorkflowStage(rows, &view.Revision, &retry.NextAttemptAt, &retry.LastRetryReason, &retry.retryCategory)
 		if err != nil {
 			return nil, err
 		}
+		stage.NextAttemptAt, stage.LastRetryReason, stage.retryCategory = retry.NextAttemptAt, retry.LastRetryReason, retry.retryCategory
 		if input != nil {
 			stage.Tools = input.Tools
 			for i := range stage.Tools {
@@ -47,6 +52,9 @@ WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.
 			}
 		}
 		if stage.Current {
+			if isSEOHostStage(stage.Type) {
+				hostStatus = seoHostWorkflowStatus(stage)
+			}
 			hasUnknown = hasUnknown || stage.State == "unknown"
 			hasReleaseUnknown = hasReleaseUnknown || stage.Type == SEOReleaseStage && stage.State == "unknown"
 			hasFailure = hasFailure || stage.State == "failed"
@@ -58,6 +66,8 @@ WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.
 		view.Stages = append(view.Stages, stage)
 	}
 	switch {
+	case hostStatus != "":
+		view.Recovery = hostStatus
 	case hasReleaseUnknown:
 		view.Recovery = "wordpress_delivery_unknown"
 	case hasUnknown:
@@ -70,6 +80,38 @@ WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.
 		view.Recovery = "replan_requested"
 	}
 	return view, rows.Err()
+}
+
+func seoHostWorkflowStatus(stage SEOWorkflowStage) string {
+	if stage.NextAttemptAt != nil {
+		switch stage.State {
+		case "waiting":
+			if stage.Type == SEOMonitorStage {
+				return "monitor_retry_waiting"
+			}
+			return stage.retryCategory
+		case "running":
+			return "recovering"
+		}
+	}
+	if stage.Output == nil {
+		return ""
+	}
+	switch stage.Output.Error {
+	case "wordpress_recovery_exhausted", "monitor_recovery_exhausted", "wordpress_recovery_stopped",
+		"wordpress_readback_conflict":
+		return stage.Output.Error
+	}
+	if stage.Type == SEOReleaseStage {
+		var result SEOReleaseSummary
+		if json.Unmarshal(stage.Output.Result, &result) == nil {
+			switch result.Status {
+			case "blocked", "denied", "revoked", "not_executed":
+				return "wordpress_release_blocked"
+			}
+		}
+	}
+	return ""
 }
 
 // ReviseSEOWorkflow changes the graph only at a quiescent boundary. It never

@@ -52,13 +52,30 @@ func (sc *Scheduler) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			sc.s.reconcileConcurrency() // concurrency cap: start queued tasks as free slots appear
-			sc.s.scheduleSEOReleaseMonitoring(ctx)
+			sc.scheduleTasks(ctx)
 			if !sc.s.m.legacyHistoryOnly {
 				sc.step()
 			}
 		}
 	}
+}
+
+func (sc *Scheduler) scheduleTasks(ctx context.Context) {
+	sc.s.reconcileConcurrency()
+	if sc.s.engine.seoHostStage == nil {
+		return
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	retries, err := sc.pg.DueSEOHostRetries(queryCtx)
+	cancel()
+	if err == nil {
+		for _, id := range retries {
+			if task, ok := sc.s.m.runtimeTask(i64s(id)); ok {
+				sc.s.engine.Run(sc.s.ctx, task)
+			}
+		}
+	}
+	sc.s.scheduleSEOReleaseMonitoring(ctx)
 }
 
 // init seeds the watermarks on first run so pre-existing findings/goals don't all

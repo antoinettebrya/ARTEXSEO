@@ -171,31 +171,35 @@ type SEOWorkflowOutput struct {
 	Error       string           `json:"error,omitempty"`
 	Usage       SEOWorkflowUsage `json:"usage"`
 	NeedsReplan bool             `json:"needs_replan,omitempty"`
+	Retry       bool             `json:"retry,omitempty"`
 }
 
 type SEOWorkflowStage struct {
-	ID           string               `json:"id"`
-	Key          string               `json:"key"`
-	Intent       int64                `json:"shared_intent_id,string"`
-	Role         string               `json:"role"`
-	Type         string               `json:"type"`
-	State        string               `json:"state"`
-	Generation   int                  `json:"graph_revision"`
-	Revision     int                  `json:"revision"`
-	Current      bool                 `json:"current_attempt"`
-	Definition   SEOWorkflowStageSpec `json:"definition"`
-	Dependencies []string             `json:"depends_on"`
-	Model        *SEOModelSnapshot    `json:"model_snapshot,omitempty"`
-	Dispatch     *SEOModelCandidate   `json:"dispatched_model,omitempty"`
-	Output       *SEOWorkflowOutput   `json:"output,omitempty"`
-	InputHash    string               `json:"input_hash,omitempty"`
-	OutputHash   string               `json:"output_hash,omitempty"`
-	CreatedAt    time.Time            `json:"created_at"`
-	StartedAt    *time.Time           `json:"started_at,omitempty"`
-	CompletedAt  *time.Time           `json:"completed_at,omitempty"`
-	Budget       SEOModelBudget       `json:"budget_snapshot"`
-	Tools        []SEOWorkflowTool    `json:"tools,omitempty"`
-	Skills       []string             `json:"skills,omitempty"`
+	ID              string               `json:"id"`
+	Key             string               `json:"key"`
+	Intent          int64                `json:"shared_intent_id,string"`
+	Role            string               `json:"role"`
+	Type            string               `json:"type"`
+	State           string               `json:"state"`
+	Generation      int                  `json:"graph_revision"`
+	Revision        int                  `json:"revision"`
+	Current         bool                 `json:"current_attempt"`
+	Definition      SEOWorkflowStageSpec `json:"definition"`
+	Dependencies    []string             `json:"depends_on"`
+	Model           *SEOModelSnapshot    `json:"model_snapshot,omitempty"`
+	Dispatch        *SEOModelCandidate   `json:"dispatched_model,omitempty"`
+	Output          *SEOWorkflowOutput   `json:"output,omitempty"`
+	InputHash       string               `json:"input_hash,omitempty"`
+	OutputHash      string               `json:"output_hash,omitempty"`
+	CreatedAt       time.Time            `json:"created_at"`
+	StartedAt       *time.Time           `json:"started_at,omitempty"`
+	CompletedAt     *time.Time           `json:"completed_at,omitempty"`
+	Budget          SEOModelBudget       `json:"budget_snapshot"`
+	NextAttemptAt   *time.Time           `json:"next_attempt_at,omitempty"`
+	LastRetryReason string               `json:"last_retry_reason,omitempty"`
+	retryCategory   string
+	Tools           []SEOWorkflowTool `json:"tools,omitempty"`
+	Skills          []string          `json:"skills,omitempty"`
 }
 
 type SEOWorkflowView struct {

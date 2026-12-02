@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -8,6 +8,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { t } from "@/i18n";
 import { http } from "@/lib/api";
+import { setVisibleInterval } from "@/lib/polling";
 
 import { Notice } from "./records";
 import { sitePath, useSEORequest, type SEOSite } from "./session";
@@ -44,6 +45,8 @@ export interface ReleaseEntry {
   path: string;
   status: string;
   reason?: string;
+  recovery?: ReleaseRecovery;
+  public_page?: { body_status?: string };
   grant?: {
     approval_id: string;
     approval_version: number;
@@ -55,6 +58,13 @@ export interface ReleaseEntry {
   readback?: { url: string; fields_hash: string; post_status: string; observed_at: string };
 }
 
+interface ReleaseRecovery {
+  status: string;
+  attempts: number;
+  next_attempt_at?: string;
+  last_error?: string;
+}
+
 export interface ReleaseMonitorEntry {
   operation_id: string;
   hours_after: number;
@@ -62,11 +72,25 @@ export interface ReleaseMonitorEntry {
   task_id?: string;
   next_task_id?: string;
   task_state?: string;
+  recovery?: ReleaseRecovery;
   observation?: {
     status: string;
     observed_at: string;
+    search_data_status?: string;
     public_page?: { http_status: number; final_url: string; title: string; noindex: boolean; sitemap: string };
   };
+}
+
+function RecoveryDetails({ recovery }: { recovery?: ReleaseRecovery }) {
+  if (!recovery) return null;
+  return <p className="flex flex-wrap gap-x-2 text-xs text-muted-foreground">
+    <span>{t(recovery.status)}</span>
+    <span>{t("Attempts {count}", { count: recovery.attempts })}</span>
+    {recovery.next_attempt_at && <time dateTime={recovery.next_attempt_at}>
+      {t("Next attempt")} {new Date(recovery.next_attempt_at).toLocaleString()}
+    </time>}
+    {recovery.last_error && <span>{t(recovery.last_error)}</span>}
+  </p>;
 }
 
 interface ReleaseWorkspace {
@@ -197,15 +221,18 @@ export function ReleaseHistory({ releases, monitoring, origin, onAction, working
         <ul className="space-y-2">
           {releases.map((release) => {
             const unresolved = release.status === "dispatch" || release.status === "delivery_unknown" || release.status === "readback_pending";
-            const finalURL = release.readback?.post_status === "publish" && release.readback.url === origin + release.path ? release.readback.url : "";
+            const finalURL = release.status === "verified" && release.readback?.post_status === "publish" &&
+              release.readback.url === origin + release.path ? release.readback.url : "";
             return <li key={release.operation_id} className="space-y-2 rounded border p-3 text-sm">
               <div className="flex flex-wrap items-center gap-2">
                 <code className="break-all">{release.path}</code><span>{t(release.action)}</span>
                 <Badge variant="outline">{t(release.status)}</Badge>
+                {finalURL && release.public_page?.body_status === "matched" && <Badge variant="outline">{t("Published and verified")}</Badge>}
                 {release.grant?.revoked_at && <Badge variant="outline">{t("Revoked")}</Badge>}
               </div>
               <p className="break-all text-xs text-muted-foreground">{release.operation_id}</p>
-              {release.reason && <p className="break-words text-muted-foreground">{t(release.reason)}</p>}
+              {release.reason && !release.recovery?.last_error && <p className="break-words text-muted-foreground">{t(release.reason)}</p>}
+              <RecoveryDetails recovery={release.recovery} />
               {release.grant && <p className="break-words text-xs">
                 {t("Policy revision {revision}", { revision: release.grant.policy_revision })} · {release.grant.approval_id} / {release.grant.approval_version}
               </p>}
@@ -214,8 +241,9 @@ export function ReleaseHistory({ releases, monitoring, origin, onAction, working
               </p>}
               {release.readback && <p className="break-all text-xs">{t("Independent readback")} · {release.readback.fields_hash}</p>}
               {finalURL && <a className="break-all underline" href={finalURL} target="_blank" rel="noopener noreferrer">{finalURL}</a>}
-              {onAction && unresolved && <div className="flex flex-wrap gap-2">
-                <Button variant="outline" size="sm" disabled={working} onClick={() => onAction(release.operation_id, "reconcile")}>{t("Reconcile release")}</Button>
+              {onAction && (unresolved || release.status === "reserved") && <div className="flex flex-wrap gap-2">
+                {unresolved && <Button variant="outline" size="sm" disabled={working}
+                  onClick={() => onAction(release.operation_id, "reconcile")}>{t("Reconcile release")}</Button>}
                 {!release.grant?.revoked_at && !release.receipt && <Button variant="outline" size="sm" disabled={working}
                   onClick={() => onAction(release.operation_id, "revoke")}>{t("Revoke release authorization")}</Button>}
               </div>}
@@ -231,8 +259,12 @@ export function ReleaseHistory({ releases, monitoring, origin, onAction, working
               <div className="flex flex-wrap gap-x-2">
                 <span>{item.hours_after ? t("{hours} hours after release", { hours: item.hours_after }) : t("Immediate check")}</span>
                 <time dateTime={item.due_at}>{new Date(item.due_at).toLocaleString()}</time>
-                <Badge variant="outline">{t(item.observation?.status || item.task_state || "pending")}</Badge>
+                <Badge variant="outline">{t(item.recovery?.status === "retry_waiting" ? "monitor_retry_waiting" :
+                  item.observation?.status || item.task_state || "pending")}</Badge>
               </div>
+              <RecoveryDetails recovery={item.recovery} />
+              {item.observation?.search_data_status === "data_not_ready" &&
+                <p className="text-xs text-muted-foreground">{t("data_not_ready")}</p>}
               {item.observation?.public_page && <p className="break-all text-xs text-muted-foreground">
                 HTTP {item.observation.public_page.http_status || "—"} · {item.observation.public_page.title || item.observation.public_page.final_url}
               </p>}
@@ -252,6 +284,11 @@ export function AutonomousRelease({ site }: { site: SEOSite }) {
   const [error, setError] = useState("");
   const result = useSEORequest<ReleaseWorkspace>(url + "/releases", request);
   const view = result?.value;
+  const retrying = [...(view?.releases ?? []), ...(view?.monitoring ?? [])]
+    .some((item) => item.recovery?.status === "retry_waiting" || item.recovery?.status === "recovering");
+  useEffect(() => {
+    if (retrying) return setVisibleInterval(() => setRequest((value) => value + 1), 5000);
+  }, [retrying]);
 
   async function apply(path: string, method: "PUT" | "POST", data?: object) {
     setWorking(true);

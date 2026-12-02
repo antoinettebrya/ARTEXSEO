@@ -14,7 +14,7 @@ GitHub 仓库：
 
 以通过全部所需 CI 作业并完成核对的最新 `origin/seo-rebuild` HEAD 为准。
 
-R5-05 本地验收源码提交为 `778419dbea75b3035b33dc28aba38271da64d00d`。它必须是最终发布 HEAD 的祖先。 [R5-05 验收记录](docs/architecture-freeze/R5_05_ACCEPTANCE.md)
+R5-05 的已验收远端提交为 `8c522f941de28ea5c5e7e75416e565d8b6026e8c`，源码提交为 `778419dbea75b3035b33dc28aba38271da64d00d`。后续开发仍须核对最新远端 HEAD 的历史与 CI。 [R5-05 验收记录](docs/architecture-freeze/R5_05_ACCEPTANCE.md) · [R6-01 恢复验收](docs/architecture-freeze/R6_01_RECOVERY_AND_RELEASE_INTEGRITY.md)
 
 前序提交：
 

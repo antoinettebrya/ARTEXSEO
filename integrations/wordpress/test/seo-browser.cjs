@@ -8,6 +8,7 @@ const site = process.env.ARTEX_R505_UI_SITE;
 const initial = process.env.ARTEX_R505_UI_INITIAL;
 const followup = process.env.ARTEX_R505_UI_FOLLOWUP;
 const operation = process.env.ARTEX_R505_UI_OPERATION;
+const awaitingRecovery = process.env.ARTEX_R505_UI_EXPECT === "delivery_unknown";
 const api = "/api/seo/v1/sites/" + site;
 const language = width === 412 ? "zh-CN" : "en";
 const tr = (value) => language === "zh-CN" ? chinese[value] ?? value : value;
@@ -46,6 +47,16 @@ async function siteOwner(browser) {
     const page = await context.newPage();
     page.setDefaultTimeout(14000);
     page.on("pageerror", (error) => console.error("Browser application error:", error.message));
+    if (awaitingRecovery) {
+      await page.goto(`${base}/function/tasks/detail/?site=${site}&id=${followup}`);
+      const row = page.getByText(operation, { exact: true }).locator("..");
+      await row.getByText(tr("delivery_unknown"), { exact: true }).waitFor();
+      await row.getByText(tr("Attempts {count}").replace("{count}", "1"), { exact: true }).waitFor();
+      await row.getByText(tr("Next attempt"), { exact: false }).waitFor();
+      await row.getByText(tr("receipt_unavailable"), { exact: true }).waitFor();
+      assert.equal(await row.getByText(tr("Published and verified"), { exact: true }).count(), 0);
+      return;
+    }
     await page.goto(base + "/function/workspace/?site=" + site);
     const release = page.getByText(tr("Autonomous WordPress release"), { exact: true })
       .locator("xpath=ancestor::*[@data-slot='card'][1]");
@@ -55,13 +66,9 @@ async function siteOwner(browser) {
     });
     await release.getByText(tr("Release monitoring"), { exact: true }).waitFor();
     const row = release.getByText(operation, { exact: true }).locator("..");
-    if (width === 1440) {
-      const observed = await mutation(page, "/releases/" + operation + "/reconcile",
-        () => row.getByRole("button", { name: tr("Reconcile release") }).click());
-      assert.equal(observed.status, "verified");
-      assert(observed.receipt.remote_revision_id > 0);
-    }
     await row.getByText(tr("verified"), { exact: true }).waitFor();
+    await row.getByText(tr("Published and verified"), { exact: true }).waitFor();
+    assert.equal(await row.getByRole("button", { name: tr("Reconcile release") }).count(), 0);
     await row.getByText(new RegExp(tr("Independent readback"))).waitFor();
 
     await page.getByText(tr("Compare content revisions"), { exact: true }).waitFor();
@@ -141,6 +148,8 @@ async function operator(browser) {
     assert.equal(paused.runtime_state, "paused");
     const resumed = await mutation(page, "/control", () => page.getByRole("button", { name: "Resume", exact: true }).click());
     assert.notEqual(resumed.runtime_state, "paused");
+    const cancelled = await mutation(page, "/control", () => page.getByRole("button", { name: "Cancel task", exact: true }).click());
+    assert.equal(cancelled.runtime_state, "failed");
   } finally {
     await context.close();
   }
@@ -150,8 +159,8 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.ARTEX_WP_CHROMIUM || undefined, args: ["--no-sandbox", "--ignore-certificate-errors", "--disable-background-networking"] });
   try {
     await siteOwner(browser);
-    if (width === 1440) await operator(browser);
-    console.log(`R5-05 ${width}px ${language} verified against authenticated Go, PostgreSQL and WordPress fixture records`);
+    if (width === 1440 && !awaitingRecovery) await operator(browser);
+    console.log(`R6-01 ${width}px ${language} ${awaitingRecovery ? "waiting state" : "verified"} from Go, PostgreSQL and WordPress fixture records`);
   } finally {
     await browser.close();
   }

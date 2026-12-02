@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,7 +20,12 @@ type seoAcceptanceCall func(method, path, body, key string, want int) []byte
 
 func waitSEOAcceptance(t *testing.T, description string, ready func() bool) {
 	t.Helper()
-	for until := time.Now().Add(35 * time.Second); time.Now().Before(until); {
+	waitSEOAcceptanceFor(t, 35*time.Second, description, ready)
+}
+
+func waitSEOAcceptanceFor(t *testing.T, timeout time.Duration, description string, ready func() bool) {
+	t.Helper()
+	for until := time.Now().Add(timeout); time.Now().Before(until); {
 		if ready() {
 			return
 		}
@@ -56,6 +63,7 @@ func runSEOReleaseAcceptance(t *testing.T, s *Server, site db.SEOSite, owner, se
 			`UPDATE seo.release_operations SET payload='different' WHERE id=$1`,
 			`UPDATE seo.release_execution_events SET record='{}' WHERE operation_id=$1`,
 			`DELETE FROM seo.release_execution_events WHERE operation_id=$1`,
+			`UPDATE seo.release_send_evidence SET started_at=clock_timestamp() WHERE operation_id=$1`,
 			`UPDATE seo.release_monitor_schedules SET due_at=clock_timestamp() WHERE operation_id=$1`,
 			`INSERT INTO seo.release_monitor_schedules(site_id,operation_id,hours_after,due_at) VALUES('beta',$1,24,clock_timestamp())`,
 		} {
@@ -131,6 +139,20 @@ VALUES($1,$2,$3,clock_timestamp()-INTERVAL '1 minute')`, site.ID, release.ID, ho
 	var update db.SEOReleaseSummary
 	var writeCount int32
 	ok := t.Run("FollowUpUpdateAndRecovery", func(t *testing.T) {
+		page, err := http.NewRequestWithContext(t.Context(), http.MethodGet, site.Origin+release.Path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, err := wp.transport.base.RoundTrip(page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(reply.Body)
+		reply.Body.Close()
+		if err != nil || reply.StatusCode != 200 {
+			t.Fatalf("cannot capture the published fixture page: %v", err)
+		}
+		cachedBody := string(body)
 		// Simulate the 28-day observation with two complete archived GSC
 		// windows. WordPress observations and the follow-up task are live.
 		schedule := dueSchedule(672)
@@ -166,35 +188,113 @@ VALUES($1,$2,$3,clock_timestamp()-INTERVAL '1 minute')`, site.ID, release.ID, ho
 
 		writeCount = wp.transport.posts.Load()
 		wp.transport.timeoutAfterCommit.Store(true)
-		s.scheduleSEOReleaseMonitoring(ctx)
-		s.scheduleSEOReleaseMonitoring(ctx)
-		s.reconcileConcurrency()
-		waitSEOAcceptance(t, "the follow-up shared workflow with an uncertain response", func() bool {
-			next := monitorAt(672).NextTask
-			if next == "" {
-				return false
-			}
-			followup = taskDetail(next)
-			return followup.State == "failed" || followup.State == "completed"
-		})
-		if followup.EndReason != "wordpress_delivery_unknown" || followup.AutonomousApproval == nil ||
-			followup.Workflow == nil || len(followup.Releases) != 1 {
-			if followup.Workflow != nil {
-				for _, row := range followup.Workflow.Stages {
-					if row.Output != nil {
-						t.Logf("%s %s %s", row.Key, row.State, row.Output.Error)
-					}
+		defer wp.transport.hideReadbacks.Store(false)
+		defer wp.transport.holdPublicResponse.Store(nil)
+		scheduleCtx, stopScheduler := context.WithCancel(t.Context())
+		defer stopScheduler()
+		scheduler := newScheduler(s)
+		scheduler.tick = 300 * time.Millisecond
+		go scheduler.Run(scheduleCtx)
+		awaitRecovery := func(status, reason string, attempts int) {
+			t.Helper()
+			waitSEOAcceptance(t, status+" / "+reason, func() bool {
+				next := monitorAt(672).NextTask
+				if next == "" {
+					return false
 				}
-			}
-			t.Fatalf("the updated post was not left for read-only reconciliation: %s", followup.EndReason)
+				followup = taskDetail(next)
+				if len(followup.Releases) != 1 {
+					return false
+				}
+				op := followup.Releases[0]
+				return op.Status == status && op.Recovery != nil && op.Recovery.NextAt != nil &&
+					op.Recovery.Attempts == attempts && op.Recovery.LastError == reason
+			})
+		}
+		awaitRecovery("delivery_unknown", "receipt_unavailable", 1)
+		if followup.AutonomousApproval == nil || followup.Workflow == nil || followup.State != "running" {
+			t.Fatalf("transient delivery closed the original workflow: %+v", followup)
 		}
 		update = followup.Releases[0]
-		if update.Action != wordpress.UpdateReleased || update.Status != "delivery_unknown" ||
-			update.Grant == nil || update.Grant.ObjectID != release.Receipt.ObjectID ||
-			update.Grant.ObjectVersion != release.Receipt.Version || update.Grant.After == release.Receipt.After ||
-			wp.transport.posts.Load() != writeCount+1 {
+		if update.Action != wordpress.UpdateReleased || update.Grant == nil ||
+			update.Grant.ObjectID != release.Receipt.ObjectID || update.Grant.ObjectVersion != release.Receipt.Version ||
+			update.Grant.After == release.Receipt.After || wp.transport.posts.Load() != writeCount+1 {
 			t.Fatal("follow-up update lost the original binding or dispatched more than once")
 		}
+		var held bool
+		if err := pg.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM seo.release_restore_holds h WHERE h.site_id=$1
+AND h.operation_id=$2 AND h.expires_at>clock_timestamp() AND NOT EXISTS (SELECT 1 FROM seo.release_restore_settlements s
+  WHERE (s.site_id,s.operation_id)=(h.site_id,h.operation_id)))`, site.ID, update.ID).Scan(&held); err != nil || !held {
+			t.Fatalf("the recovery slot was not held while update delivery was uncertain: %v", err)
+		}
+		controlSEOAcceptance(t, s, operator, base, followup.ID, "pause")
+		if os.Getenv("ARTEX_WP_FIXTURE_WEB") != "" {
+			testSEOReleaseBrowser(t, s, site, session, operator, initialTask, followup.ID, update.ID, "delivery_unknown", taskDetail)
+		}
+		wp.transport.hideReadbacks.Store(true)
+		wp.transport.hideReceipts.Store(false)
+		time.Sleep(time.Until(*update.Recovery.NextAt) + 500*time.Millisecond)
+		paused := taskDetail(followup.ID)
+		if paused.RuntimeState != "paused" || paused.Releases[0].Status != "delivery_unknown" ||
+			wp.transport.posts.Load() != writeCount+1 {
+			t.Fatal("paused workflow proceeded after a recovery became due")
+		}
+		stopScheduler()
+		reloadCtx, stopReloaded := context.WithCancel(t.Context())
+		reloaded := reloadSEOAcceptanceRuntime(t, reloadCtx, s)
+		defer func() {
+			stopReloaded()
+			waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := reloaded.engine.Wait(waitCtx); err != nil {
+				t.Error(err)
+			}
+		}()
+		reloaded.restoreTaskRuntimes()
+		retryScheduler := newScheduler(reloaded)
+		retryScheduler.tick = 300 * time.Millisecond
+		go retryScheduler.Run(reloadCtx)
+		controlSEOAcceptance(t, reloaded, operator, base, followup.ID, "resume")
+		awaitRecovery("readback_pending", "readback_unavailable", 2)
+		if followup.Releases[0].Receipt == nil || followup.Releases[0].Observed != nil {
+			t.Fatal("a durable receipt was mistaken for independent object readback")
+		}
+		wp.transport.holdPublicResponse.Store(&cachedBody)
+		wp.transport.hideReadbacks.Store(false)
+		awaitRecovery("readback_pending", "public_body_stale", 3)
+		// The task view and release list are read separately. Check the
+		// immutable attempt itself once its successor is visible.
+		var stale []byte
+		if err := pg.QueryRowContext(ctx, `SELECT output_snapshot->'result' FROM seo.task_stages
+WHERE site_id=$1 AND seo_task_id=$2 AND stage_type='release' AND revision=3 AND NOT current_attempt`,
+			site.ID, followup.ID).Scan(&stale); err != nil {
+			t.Fatal(err)
+		}
+		var staleEvidence db.SEOReleaseSummary
+		if json.Unmarshal(stale, &staleEvidence) != nil || staleEvidence.Observed == nil ||
+			staleEvidence.Public == nil || staleEvidence.Public.BodyStatus != "stale" {
+			t.Fatal("an updated REST object with a cached old public body was incorrectly verified")
+		}
+		wp.transport.holdPublicResponse.Store(nil)
+		waitSEOAcceptanceFor(t, 80*time.Second, "automatic revision and public-body verification", func() bool {
+			followup = taskDetail(followup.ID)
+			return followup.State == "completed" && len(followup.Releases) == 1 &&
+				followup.Releases[0].Status == "verified" && followup.Releases[0].ID == update.ID
+		})
+		if wp.transport.posts.Load() != writeCount+1 {
+			t.Fatal("read-only automatic recovery repeated the committed POST")
+		}
+		// Let the restored runtime finish the monitoring task it can admit
+		// immediately after the original release closes.
+		waitSEOAcceptance(t, "the restarted runtime to finish immediate monitoring", func() bool {
+			for _, item := range taskDetail(followup.ID).Monitoring {
+				if item.Operation == update.ID && item.Hours == 0 && item.Status == "completed" &&
+					item.Observation != nil && item.Observation.Status == "observed" {
+					return true
+				}
+			}
+			return false
+		})
 		// Member task responses intentionally redact model snapshots. Inspect
 		// the durable record when asserting the selected test Profile.
 		ledger, err := pg.GetSEOSharedTask(ctx, site.ID, followup.ID)
@@ -219,30 +319,73 @@ VALUES($1,$2,$3,clock_timestamp()-INTERVAL '1 minute')`, site.ID, release.ID, ho
 	if !ok {
 		return
 	}
+	if !t.Run("LastMonitorRetryAndFairAdmission", func(t *testing.T) {
+		exerciseSEORecoveryMonitoring(t, s, wp, site, taskDetail(initialTask), followup, taskDetail)
+	}) {
+		return
+	}
+	if !t.Run("ReservedConditionalRestore", func(t *testing.T) {
+		exerciseSEOReservedRestore(t, s, wp, site, base, release.Path, call, taskDetail)
+	}) {
+		return
+	}
 	var workspace db.SEOReleaseWorkspace
 	if err := json.Unmarshal(call("GET", base+"/autonomous/releases", "", "", 200), &workspace); err != nil ||
-		len(workspace.Releases) != 3 || !workspace.CanManage {
-		t.Fatalf("the workspace could not read the actual three release operations: %v", err)
+		len(workspace.Releases) < 3 || !workspace.CanManage {
+		t.Fatalf("the workspace could not read the completed releases: %v", err)
 	}
 	if os.Getenv("ARTEX_WP_FIXTURE_WEB") != "" {
-		testSEOReleaseBrowser(t, s, site, session, operator, initialTask, followup.ID, update.ID, taskDetail)
-	} else {
-		if os.Getenv("ARTEX_WP_FIXTURE_REQUIRE_BROWSER") == "1" {
-			t.Fatal("missing web export required for R5 Chromium acceptance")
-		}
-		raw := call("POST", base+"/autonomous/releases/"+update.ID+"/reconcile", "{}", "", 200)
-		var reconciled db.SEOReleaseSummary
-		if json.Unmarshal(raw, &reconciled) != nil || reconciled.Status != "verified" {
-			t.Fatal("the read-only reconciliation did not recover the committed write")
-		}
+		testSEOReleaseBrowser(t, s, site, session, operator, initialTask, followup.ID, update.ID, "verified", taskDetail)
+	} else if os.Getenv("ARTEX_WP_FIXTURE_REQUIRE_BROWSER") == "1" {
+		t.Fatal("missing web export required for Chromium acceptance")
 	}
 	final := taskDetail(followup.ID)
 	if len(final.Releases) != 1 || final.Releases[0].Status != "verified" || final.Releases[0].Receipt == nil ||
 		final.Releases[0].Receipt.ObjectID != release.Receipt.ObjectID ||
 		final.Releases[0].Receipt.RevisionID == release.Receipt.RevisionID ||
-		final.Releases[0].Observed == nil || final.Releases[0].Observed.Status != "publish" ||
-		wp.transport.posts.Load() != writeCount+1 {
+		final.Releases[0].Observed == nil || final.Releases[0].Observed.Status != "publish" {
 		t.Fatal("reconciliation should verify the original published update without a second WordPress POST")
+	}
+	t.Run("ManualDiagnosticRemainsReadOnly", func(t *testing.T) {
+		writes := wp.transport.posts.Load()
+		raw := call("POST", base+"/autonomous/releases/"+update.ID+"/reconcile", "{}", "", 200)
+		var reconciled db.SEOReleaseSummary
+		if json.Unmarshal(raw, &reconciled) != nil || reconciled.Status != "verified" || wp.transport.posts.Load() != writes {
+			t.Fatal("the manual diagnostic route did not return the automatically verified receipt")
+		}
+	})
+	if workspace.Policy != nil {
+		t.Run("RevocationBlocksDraftContinuation", func(t *testing.T) {
+			exerciseSEORevokedDraft(t, s, wp, site, base, workspace.Policy.SEOReleaseSettings, call, taskDetail)
+		})
+	}
+}
+
+func reloadSEOAcceptanceRuntime(t *testing.T, ctx context.Context, old *Server) *Server {
+	t.Helper()
+	m := &Manager{pg: old.m.pg, legacyHistoryOnly: true, tasks: map[string]*Task{}, dir: t.TempDir()}
+	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, jwtKey: old.jwtKey,
+		skillDir: old.skillDir, seoWordPressTransport: old.seoWordPressTransport}
+	s.llmHealth, _ = newLLMHealthRegistry(ctx, nil)
+	if err := s.prepareSEORegistry(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.enableSEOSharedTasks(old.engine.seoPlanProvider); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func controlSEOAcceptance(t *testing.T, s *Server, operator, base, task, action string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "https://workspace.example"+base+"/tasks/"+task+"/control",
+		strings.NewReader(`{"action":"`+action+`"}`))
+	req.Header.Set("Authorization", "Bearer "+operator)
+	req.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	s.Handler().ServeHTTP(response, req)
+	if response.Code != http.StatusOK {
+		t.Fatalf("%s task: %d %s", action, response.Code, response.Body.String())
 	}
 }
 
@@ -278,7 +421,7 @@ FROM seo.gsc_rows WHERE site_id=$1 AND version_id='fixture-gsc-duplicate' ORDER 
 	}
 }
 
-func testSEOReleaseBrowser(t *testing.T, s *Server, site db.SEOSite, session, operator, task, followup, operation string,
+func testSEOReleaseBrowser(t *testing.T, s *Server, site db.SEOSite, session, operator, task, followup, operation, expected string,
 	taskDetail func(string) db.SEOSharedTask) {
 	t.Helper()
 	files := http.FileServer(http.Dir(os.Getenv("ARTEX_WP_FIXTURE_WEB")))
@@ -291,20 +434,24 @@ func testSEOReleaseBrowser(t *testing.T, s *Server, site db.SEOSite, session, op
 		files.ServeHTTP(w, r)
 	}))
 	defer srv.Close()
+	prefix := "SEOChromium_"
+	if expected == "delivery_unknown" {
+		prefix = "RecoveryChromium_"
+	}
 	for _, width := range []string{"1440", "412"} {
-		t.Run("SEOChromium_"+width, func(t *testing.T) {
+		t.Run(prefix+width, func(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), "node", "../integrations/wordpress/test/seo-browser.cjs", width)
 			cmd.Env = append(os.Environ(), "ARTEX_R505_UI_BASE="+srv.URL, "ARTEX_R505_UI_SESSION="+session, "ARTEX_R505_UI_ADMIN="+operator,
 				"ARTEX_R505_UI_SITE="+site.ID, "ARTEX_R505_UI_INITIAL="+task, "ARTEX_R505_UI_FOLLOWUP="+followup,
-				"ARTEX_R505_UI_OPERATION="+operation)
+				"ARTEX_R505_UI_OPERATION="+operation, "ARTEX_R505_UI_EXPECT="+expected)
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("SEO Chromium: %s: %v", out, err)
 			}
 			t.Log(strings.TrimSpace(string(out)))
 			detail := taskDetail(followup)
-			if len(detail.Releases) != 1 || detail.Releases[0].Status != "verified" {
-				t.Fatal("Chromium did not reconcile the actual recorded WordPress update")
+			if len(detail.Releases) != 1 || detail.Releases[0].Status != expected {
+				t.Fatalf("Chromium observed an unexpected WordPress update state, want %s", expected)
 			}
 		})
 	}

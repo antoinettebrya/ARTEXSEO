@@ -4,9 +4,12 @@ import (
 	"encoding/base64"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
+
+	"golang.org/x/net/html"
 )
 
 func TestWordPressReleasePublicObservation(t *testing.T) {
@@ -53,5 +56,39 @@ func TestWordPressReleasePublicObservation(t *testing.T) {
 	redirect, err := client.ProbeReleasedPage(t.Context(), "/redirect/", false)
 	if err != nil || redirect.Status != http.StatusTemporaryRedirect || redirect.URL != origin+"/redirect/" {
 		t.Fatalf("redirect observation escaped its origin: %+v, %v", redirect, err)
+	}
+}
+
+func TestWordPressApprovedPublicBody(t *testing.T) {
+	const approved = `<!-- wp:heading -->
+<h2 class="wp-block-heading">A &amp; B</h2>
+<!-- /wp:heading -->
+<!-- wp:paragraph -->
+<p>Approved body here.</p>
+<!-- /wp:paragraph -->`
+	origin, err := url.Parse("https://site.example/article/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, example := range []struct{ name, content, want string }{
+		{"matching body", `<div class="entry-content wp-block-post-content"><h2>A &amp; B</h2><p>Approved
+  body here.</p></div>`, "matched"},
+		{"cached previous body", `<article class="entry-content"><h2>A &amp; B</h2><p>Older body here.</p></article>`, "stale"},
+		{"unknown template", `<main><h2>A &amp; B</h2><p>Approved body here.</p></main>`, "unknown"},
+		{"empty recognized body", `<main><h1>Article title</h1><div class="entry-content"><p hidden>Approved body here.</p></div></main>`, "empty"},
+		{"ambiguous content", `<div class="entry-content"><h2>A &amp; B</h2><p>Approved body here.</p></div><div class="entry-content"></div>`, "unknown"},
+	} {
+		t.Run(example.name, func(t *testing.T) {
+			doc, err := html.Parse(strings.NewReader(example.content))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var observation PublicPage
+			(Connector{}).releaseHTML(doc, origin, &observation)
+			observation.VerifyBody(approved)
+			if observation.BodyStatus != example.want {
+				t.Fatalf("public body status = %q, want %q", observation.BodyStatus, example.want)
+			}
+		})
 	}
 }

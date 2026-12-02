@@ -227,7 +227,7 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 	var workflowRevision, timeout int
 	description, summary := "SEO plan", "Prepare a read-only SEO plan"
 	if monitorOnly {
-		workflowRevision, timeout, workflowJSON = 1, 180, []byte("{}")
+		workflowRevision, timeout, workflowJSON = 1, 600, []byte("{}")
 		description, summary = "SEO release monitoring", "Check the published page and its current WordPress revision"
 	} else if request.Kind == SEOWorkflowKind {
 		if request.Content != nil {

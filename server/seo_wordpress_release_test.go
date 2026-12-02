@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -27,6 +29,11 @@ type wpReleaseFixtureTransport struct {
 	timeoutAfterCommit   atomic.Bool
 	interruptAfterCommit atomic.Pointer[func()]
 	hideReceipts         atomic.Bool
+	hideReadbacks        atomic.Bool
+	holdPublicResponse   atomic.Pointer[string]
+	failPublicOnce       atomic.Bool
+	emptyAfterCommit     atomic.Bool
+	clearAfterCommit     atomic.Bool
 	posts                atomic.Int32
 }
 
@@ -37,6 +44,18 @@ func (transport *wpReleaseFixtureTransport) RoundTrip(req *http.Request) (*http.
 	}
 	if req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/wp-json/artexseo/v3/releases/") && transport.hideReceipts.Load() {
 		return nil, context.DeadlineExceeded
+	}
+	if req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/wp-json/artexseo/v3/objects/") && transport.hideReadbacks.Load() {
+		return nil, context.DeadlineExceeded
+	}
+	if req.Method == http.MethodGet && req.URL.Path == "/r504-workflow/" {
+		if transport.failPublicOnce.Swap(false) {
+			return nil, context.DeadlineExceeded
+		}
+		if body := transport.holdPublicResponse.Load(); body != nil {
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/html"}},
+				Request: req, Body: io.NopCloser(strings.NewReader(*body))}, nil
+		}
 	}
 	if post && transport.tamper.Swap(false) {
 		body, err := io.ReadAll(req.Body)
@@ -57,6 +76,13 @@ func (transport *wpReleaseFixtureTransport) RoundTrip(req *http.Request) (*http.
 	}
 	res, err := transport.base.RoundTrip(req)
 	if post && err == nil && res.StatusCode == http.StatusCreated {
+		if transport.emptyAfterCommit.Swap(false) {
+			body := `<html><head><title>Fixture publication</title></head><body><main><div class="entry-content"></div></main></body></html>`
+			transport.holdPublicResponse.Store(&body)
+			transport.clearAfterCommit.Store(true)
+		} else if transport.clearAfterCommit.Swap(false) {
+			transport.holdPublicResponse.Store(nil)
+		}
 		if interrupt := transport.interruptAfterCommit.Swap(nil); interrupt != nil {
 			res.Body.Close()
 			(*interrupt)()
@@ -133,7 +159,7 @@ func TestWordPressR504(t *testing.T) {
 		t.Helper()
 		receipt, err := client.LookupRelease(t.Context(), cmd.Grant.ID)
 		raw, _ := json.Marshal(cmd)
-		if err != nil || !receipt.Matches(cmd, raw) {
+		if err != nil || !receipt.Matches(cmd, raw) || receipt.PostProcessing != "complete" {
 			t.Fatalf("invalid remote receipt: %+v, %v", receipt, err)
 		}
 		post, err := client.ReadReleaseObject(t.Context(), id, receipt.ObjectID, cmd.Path)
@@ -184,9 +210,9 @@ func TestWordPressR504(t *testing.T) {
 			map[string]string{"status": "publish"}); status != http.StatusForbidden {
 			t.Fatalf("standard REST allowed direct publish or returned an unexpected error: %d", status)
 		}
-		if err := send(t.Context(), publish); err != nil {
-			t.Fatal(err)
-		}
+		t.Run("LifecycleAndPersistentCacheRecovery", func(t *testing.T) {
+			verifyWPReleaseEffects(t, client, publish, draft.ID, send)
+		})
 		var receipt wordpress.ReleaseReceipt
 		published, receipt = read(t, publish)
 		if receipt.RevisionID == 0 || published.URL != wpFixtureOrigin+wpReleaseFixturePath {
@@ -279,6 +305,71 @@ func TestWordPressR504(t *testing.T) {
 		}
 		t.Log("isolated manual WordPress edit committed once")
 	})
+}
+
+func wpFixtureCLI(t *testing.T, args ...string) string {
+	t.Helper()
+	path := os.Getenv("ARTEX_WP_FIXTURE_RELEASE_CLI")
+	if path == "" {
+		t.Fatal("missing isolated WordPress CLI fixture")
+	}
+	out, err := exec.CommandContext(t.Context(), path, args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("WordPress CLI %s: %s: %v", args[0], out, err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func verifyWPReleaseEffects(t *testing.T, client wordpress.Connector, publish wordpress.ReleaseCommand, post int64,
+	send func(context.Context, wordpress.ReleaseCommand) error) {
+	t.Helper()
+	count := wpFixtureCLI(t, "eval", fmt.Sprintf(`
+$id = %d;
+if (!wp_using_ext_object_cache() || get_post_status($id) !== 'draft' ||
+    wp_get_post_categories($id) !== array((int)get_option('default_category'))) { WP_CLI::error('Draft or default category missing'); }
+if (!touch(WP_CONTENT_DIR . '/artex-effects-hold')) { WP_CLI::error('Could not pause fixture post-processing'); }
+echo get_category(get_option('default_category'))->count;
+`, post))
+	defer wpFixtureCLI(t, "eval", `$marker=WP_CONTENT_DIR . '/artex-effects-hold'; if (is_file($marker)) { unlink($marker); }`)
+	if err := send(t.Context(), publish); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := client.LookupRelease(t.Context(), publish.Grant.ID)
+	if err != nil || receipt.PostProcessing != "pending" || receipt.ObjectID != post {
+		t.Fatalf("expected committed receipt with pending post-processing: %+v %v", receipt, err)
+	}
+	wpFixtureCLI(t, "eval", fmt.Sprintf(`
+global $wpdb;
+$id = %d;
+if ($wpdb->get_var($wpdb->prepare("SELECT post_status FROM $wpdb->posts WHERE ID=%%d",$id)) !== 'publish' ||
+    get_post_status($id) !== 'draft') { WP_CLI::error('Committed SQL and persistent cache did not differ'); }
+if (get_post_meta($id, '_artex_fixture_transition', false) !== array('new:draft')) {
+    WP_CLI::error('Publish hooks ran before post-processing');
+}
+unlink(WP_CONTENT_DIR . '/artex-effects-hold');
+`, post))
+	wpFixtureCLI(t, "cron", "event", "run", "artexseo_release_effects_tick")
+	wpFixtureCLI(t, "cron", "event", "run", "artexseo_release_effects_tick")
+	base, err := strconv.Atoi(count)
+	if err != nil {
+		t.Fatalf("invalid baseline category count %q", count)
+	}
+	wpFixtureCLI(t, "eval", fmt.Sprintf(`
+global $wpdb;
+$id = %d;
+if (get_post_status($id) !== 'publish' || (int)get_category(get_option('default_category'))->count !== %d ||
+    get_post_meta($id, '_artex_fixture_transition', false) !== array('new:draft','draft:publish') ||
+    get_post_meta($id, '_artex_fixture_save', false) !== array('insert','update') ||
+    get_post_meta($id, '_artex_fixture_after', false) !== array('draft','publish') ||
+    array_map('intval',array_keys(wp_get_post_revisions($id))) !== array(%d)) {
+    WP_CLI::error('Recovered caches, category count, lifecycle or revision did not match');
+}
+$indexable = $wpdb->get_row($wpdb->prepare("SELECT permalink,post_status FROM {$wpdb->prefix}yoast_indexable
+ WHERE object_type='post' AND object_id=%%d", $id));
+if (!$indexable || $indexable->post_status !== 'publish' || $indexable->permalink !== get_permalink($id)) {
+    WP_CLI::error('Yoast indexable did not observe the publish lifecycle');
+}
+`, post, base+1, receipt.RevisionID))
 }
 
 func wpReleaseFixtureREST(t *testing.T, transport http.RoundTripper, login, pass string, object int64, data any) int {

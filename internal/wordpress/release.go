@@ -102,18 +102,19 @@ type ReleaseCommand struct {
 }
 
 type ReleaseReceipt struct {
-	Contract    string `json:"contract_version"`
-	ID          string `json:"release_id"`
-	PayloadHash string `json:"payload_hash"`
-	Site        string `json:"site_id"`
-	Remote      string `json:"remote_site_identity"`
-	Action      string `json:"allowed_action"`
-	ObjectID    int64  `json:"remote_object_id"`
-	RevisionID  int64  `json:"remote_revision_id"`
-	Before      string `json:"before_hash"`
-	After       string `json:"after_hash"`
-	Version     string `json:"remote_version"`
-	Parent      string `json:"parent_operation_id,omitempty"`
+	Contract       string `json:"contract_version"`
+	ID             string `json:"release_id"`
+	PayloadHash    string `json:"payload_hash"`
+	Site           string `json:"site_id"`
+	Remote         string `json:"remote_site_identity"`
+	Action         string `json:"allowed_action"`
+	ObjectID       int64  `json:"remote_object_id"`
+	RevisionID     int64  `json:"remote_revision_id"`
+	Before         string `json:"before_hash"`
+	After          string `json:"after_hash"`
+	Version        string `json:"remote_version"`
+	Parent         string `json:"parent_operation_id,omitempty"`
+	PostProcessing string `json:"post_processing,omitempty"`
 }
 
 func (r ReleaseReceipt) Matches(command ReleaseCommand, payload []byte) bool {
@@ -121,7 +122,8 @@ func (r ReleaseReceipt) Matches(command ReleaseCommand, payload []byte) bool {
 	return r.ID == g.ID && r.Contract == command.Contract && r.PayloadHash == Hash(payload) &&
 		r.Site == g.Site && r.Remote == g.Remote && r.Action == g.Action && r.Parent == command.Parent &&
 		r.Before == g.Before && r.After == g.After && ValidHash(r.Version) && r.ObjectID > 0 &&
-		(g.Action == StageDraft && r.RevisionID == 0 || g.Action != StageDraft && r.ObjectID == g.ObjectID && r.RevisionID > 0)
+		(g.Action == StageDraft && r.RevisionID == 0 || g.Action != StageDraft && r.ObjectID == g.ObjectID && r.RevisionID > 0) &&
+		(r.PostProcessing == "" || r.PostProcessing == "complete" || r.PostProcessing == "pending" || r.PostProcessing == "hooks_uncertain")
 }
 
 type ReleaseObject struct {

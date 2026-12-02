@@ -23,10 +23,14 @@ type PublicPage struct {
 	NoIndex       bool      `json:"noindex"`
 	MainFound     bool      `json:"main_content_found"`
 	BodyHash      string    `json:"body_hash,omitempty"`
+	ContentHash   string    `json:"content_blocks_hash,omitempty"`
+	BodyStatus    string    `json:"body_status,omitempty"`
 	BodyEmpty     bool      `json:"body_empty"`
 	Sitemap       string    `json:"sitemap"`
 	InternalPaths []string  `json:"internal_paths,omitempty"`
 	ObservedAt    time.Time `json:"observed_at"`
+	contentFound  bool
+	contentEmpty  bool
 }
 
 func (c Connector) releasePublicURL(u *url.URL) bool {
@@ -104,9 +108,17 @@ func releaseNoIndex(s string) bool {
 
 func (c Connector) releaseHTML(doc *html.Node, base *url.URL, p *PublicPage) {
 	var main, body *html.Node
+	var content []*html.Node
 	var walk func(*html.Node)
 	walk = func(node *html.Node) {
 		if node.Type == html.ElementNode {
+			if releaseHidden(node) {
+				return
+			}
+			classes := strings.Fields(releaseAttr(node, "class"))
+			if slices.Contains(classes, "entry-content") || slices.Contains(classes, "wp-block-post-content") {
+				content = append(content, node)
+			}
 			switch node.Data {
 			case "main":
 				if main == nil {
@@ -145,6 +157,12 @@ func (c Connector) releaseHTML(doc *html.Node, base *url.URL, p *PublicPage) {
 		}
 	}
 	walk(doc)
+	if len(content) == 1 {
+		if blocks, ok := releaseBodyBlocks(content[0]); ok {
+			p.contentFound, p.contentEmpty = true, len(blocks) == 0
+			p.ContentHash = Hash([]byte(strings.Join(blocks, "\x00")))
+		}
+	}
 	p.MainFound = main != nil
 	if main == nil {
 		main = body
@@ -156,6 +174,75 @@ func (c Connector) releaseHTML(doc *html.Node, base *url.URL, p *PublicPage) {
 	slices.Sort(p.InternalPaths)
 }
 
+// VerifyBody compares the ordered paragraph and heading text inside one
+// recognized WordPress post-content container with the approved Gutenberg
+// blocks. A theme without that container has no independently verifiable body.
+func (p *PublicPage) VerifyBody(expected string) {
+	p.BodyStatus = "unknown"
+	if !p.contentFound {
+		return
+	}
+	doc, err := html.Parse(strings.NewReader(expected))
+	if err != nil {
+		return
+	}
+	blocks, ok := releaseBodyBlocks(doc)
+	if !ok || len(blocks) == 0 {
+		return
+	}
+	switch {
+	case p.contentEmpty:
+		p.BodyStatus = "empty"
+	case p.ContentHash == Hash([]byte(strings.Join(blocks, "\x00"))):
+		p.BodyStatus = "matched"
+	default:
+		p.BodyStatus = "stale"
+	}
+}
+
+func releaseHidden(node *html.Node) bool {
+	for _, attr := range node.Attr {
+		if attr.Key == "hidden" || attr.Key == "aria-hidden" && attr.Val == "true" {
+			return true
+		}
+	}
+	return slices.Contains([]string{"script", "style", "noscript", "template"}, node.Data)
+}
+
+func releaseBodyBlocks(root *html.Node) ([]string, bool) {
+	var blocks []string
+	var walk func(*html.Node) bool
+	walk = func(node *html.Node) bool {
+		switch node.Type {
+		case html.TextNode:
+			return strings.TrimSpace(node.Data) == ""
+		case html.ElementNode:
+			if releaseHidden(node) {
+				return true
+			}
+			switch node.Data {
+			case "p", "h2", "h3":
+				text := strings.Join(strings.Fields(releaseNodeText(node)), " ")
+				if text != "" {
+					blocks = append(blocks, node.Data+":"+text)
+				}
+				return true
+			case "html", "head", "body", "div", "article", "section", "main":
+			default:
+				return false
+			}
+		}
+		for child := node.FirstChild; child != nil; child = child.NextSibling {
+			if !walk(child) {
+				return false
+			}
+		}
+		return true
+	}
+	ok := walk(root)
+	return blocks, ok
+}
+
 func releaseNodeText(root *html.Node) string {
 	var out strings.Builder
 	var visit func(*html.Node)
@@ -164,7 +251,7 @@ func releaseNodeText(root *html.Node) string {
 			out.WriteString(node.Data)
 			out.WriteByte(' ')
 		}
-		if node.Type == html.ElementNode && slices.Contains([]string{"script", "style", "noscript", "template"}, node.Data) {
+		if node.Type == html.ElementNode && releaseHidden(node) {
 			return
 		}
 		for child := node.FirstChild; child != nil; child = child.NextSibling {

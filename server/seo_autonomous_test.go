@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,6 +42,11 @@ func editorialTestDraft(input db.SEOEditorialInput, revised bool) db.SEOArticleD
 		draft.Preserved = []string{"The original topic"}
 		draft.RepairTargets = []string{"Explain the supporting context"}
 		draft.Sections[0].Paragraphs = append(draft.Sections[0].Paragraphs, "The revised guide explains the evidence in context.")
+		if input.Original != nil && slices.ContainsFunc(input.Original.Blocks, func(block db.SEOOriginalBlock) bool {
+			return block.Text == "The revised guide explains the evidence in context."
+		}) {
+			draft.Sections[0].Paragraphs = append(draft.Sections[0].Paragraphs, "The source also supports this additional explanation.")
+		}
 	}
 	if revised {
 		draft.Title = fmt.Sprintf("Updated captured topic v%d", input.ProposalRevision)
@@ -146,6 +152,9 @@ func testSEOAutonomousWorkflow(t *testing.T, release bool, wp *seoReleaseWorkflo
 		s.seoWordPressTransport = wp.transport
 	}
 	site.Pages = []string{"/", newPath, "/old"}
+	if wp != nil {
+		site.Pages = append(site.Pages, "/r601-revoked/")
+	}
 	if _, err := pg.RegisterSEOSite(ctx, site); err != nil {
 		t.Fatal(err)
 	}
@@ -301,6 +310,11 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 		AllowedLanguages: []string{"en"}, MaxDailyProposals: 3, MaxDailyRepairs: 5, MaxDailyOperations: 2,
 		MaxTaskTokens: 220000, MaxDailyTokens: 450000, MaxRepairRounds: 3,
 	}}
+	if wp != nil {
+		change.Settings.MaxDailyProposals, change.Settings.MaxDailyRepairs, change.Settings.MaxDailyOperations = 4, 8, 4
+		change.Settings.MaxDailyTokens = 1_200_000
+		change.Settings.AllowedPaths = append(change.Settings.AllowedPaths, "/r601-revoked/")
+	}
 	body, _ := json.Marshal(change)
 	call("PUT", base+"/policy", string(body), "", 200)
 	call("GET", "/api/seo/v1/sites/beta/autonomous", "", "", 404)
@@ -311,7 +325,9 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 			TaskTokens: 220000, DailyTokens: 450000, DailyCost: 1000000, FinalQA: true, IndependentModels: true, Readback: true}
 		if wp != nil {
 			settings.Actions = append(settings.Actions, wordpress.UpdateReleased)
-			settings.Replan, settings.DailyUpdates, settings.DailyOperations = true, 1, 3
+			settings.Paths = append(settings.Paths, "/r601-revoked/")
+			settings.Replan, settings.Rollback, settings.DailyUpdates, settings.DailyOperations = true, true, 3, 5
+			settings.DailyTokens = 1_200_000
 		}
 		raw, _ := json.Marshal(db.SEOReleasePolicyChange{Settings: settings})
 		call("PUT", base+"/release-policy", string(raw), "", 200)
@@ -340,6 +356,12 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 			if detail.Task.State == "failed" || detail.Task.State == "completed" {
 				break
 			}
+			if wp != nil && wp.transport.hideReceipts.Load() {
+				ledger, err := pg.GetSEOSharedTask(ctx, site.ID, detail.Task.TaskID)
+				if err == nil && ledger.Workflow != nil && ledger.Workflow.Recovery == "wordpress_delivery_unknown" {
+					wp.transport.hideReceipts.Store(false)
+				}
+			}
 			time.Sleep(60 * time.Millisecond)
 		}
 		if detail.Task.State != want {
@@ -350,6 +372,18 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 	var beforeCreate int32
 	if wp != nil {
 		beforeCreate = wp.transport.posts.Load()
+		host := s.engine.seoHostStage
+		var reserved atomic.Bool
+		s.engine.seoHostStage = func(ctx context.Context, stage db.SEOClaimedWorkflowStage, token string) (db.SEOWorkflowOutput, error) {
+			if stage.Type == db.SEOReleaseStage && reserved.CompareAndSwap(false, true) {
+				if _, _, err := s.prepareSEORelease(ctx, stage, token, wordpress.StageDraft, nil); err != nil {
+					return db.SEOWorkflowOutput{}, err
+				}
+				s.engine.cancelExec(i64s(stage.SharedTaskID), context.Canceled)
+				return db.SEOWorkflowOutput{}, context.Canceled
+			}
+			return host(ctx, stage, token)
+		}
 		interrupt := func() {
 			var shared int64
 			if err := pg.QueryRowContext(ctx, `SELECT shared_task_id FROM seo.tasks
@@ -357,6 +391,7 @@ WHERE site_id=$1 AND state='running'`, site.ID).Scan(&shared); err != nil {
 				t.Errorf("locate the worker to interrupt after remote commit: %v", err)
 				return
 			}
+			wp.transport.hideReceipts.Store(true)
 			s.engine.cancelExec(i64s(shared), context.Canceled)
 		}
 		wp.transport.interruptAfterCommit.Store(&interrupt)
@@ -385,6 +420,15 @@ WHERE site_id=$1 AND state='running'`, site.ID).Scan(&shared); err != nil {
 			if len(detail.Releases) != 2 || len(detail.Monitoring) != 1 || releaseOutput.Action != wordpress.PublishDraft ||
 				releaseOutput.Status != "verified" || releaseOutput.Observed == nil || releaseOutput.Observed.URL != site.Origin+newPath {
 				t.Fatalf("shared runtime did not establish two verified operations and a monitor: %+v", releaseOutput)
+			}
+			var reclaimed bool
+			if err := pg.QueryRowContext(ctx, `SELECT op.fence_hash<>sent.claim_hash FROM seo.release_operations op
+JOIN seo.release_send_evidence sent ON (sent.site_id,sent.operation_id)=(op.site_id,op.id)
+WHERE op.site_id=$1 AND op.task_id=$2 AND op.action='create_reviewed_draft'`, site.ID, approved.Task.TaskID).Scan(&reclaimed); err != nil || !reclaimed {
+				t.Fatalf("the first unsigned reservation did not resume under a new fenced claim: %v", err)
+			}
+			if last.Revision < 2 {
+				t.Fatal("draft response recovery did not preserve a separate scheduled attempt")
 			}
 			if _, err := pg.ReleaseSearchWindows(ctx, site.ID, site.Origin+newPath, releaseOutput.Observed.At, time.Now().UTC()); err != nil {
 				t.Fatal(err)

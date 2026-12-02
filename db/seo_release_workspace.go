@@ -24,6 +24,7 @@ type SEOReleaseDue struct {
 	NextTask    string             `json:"next_task_id,omitempty"`
 	Status      string             `json:"task_state,omitempty"`
 	Observation *SEOReleaseMonitor `json:"observation,omitempty"`
+	Recovery    *SEORecovery       `json:"recovery,omitempty"`
 }
 
 type SEOApprovalStatus struct {
@@ -53,7 +54,8 @@ func readReleaseSummaries(ctx context.Context, d workflowQueryer, site, task str
 
 func readReleaseDue(ctx context.Context, d workflowQueryer, site, task string) ([]SEOReleaseDue, error) {
 	rows, err := d.QueryContext(ctx, `SELECT schedule.operation_id,schedule.hours_after,schedule.due_at,
-  COALESCE(run.task_id,''),COALESCE(next.task_id,''),COALESCE(task.state,''),observed.record
+  COALESCE(run.task_id,''),COALESCE(next.task_id,''),COALESCE(task.state,''),observed.record,
+  COALESCE(recovery.record,admission.record)
 FROM seo.release_monitor_schedules schedule
 JOIN seo.release_operations op ON (op.site_id,op.id)=(schedule.site_id,schedule.operation_id)
 LEFT JOIN seo.release_monitor_runs run ON (run.site_id,run.operation_id,run.hours_after)=(schedule.site_id,schedule.operation_id,schedule.hours_after)
@@ -62,6 +64,17 @@ LEFT JOIN seo.release_monitor_observations observed
    ON (observed.site_id,observed.operation_id,observed.hours_after)=(schedule.site_id,schedule.operation_id,schedule.hours_after)
 LEFT JOIN seo.release_monitor_replans next
    ON (next.site_id,next.operation_id,next.hours_after)=(schedule.site_id,schedule.operation_id,schedule.hours_after)
+LEFT JOIN LATERAL (`+seoHostRecoverySelect+`
+ WHERE stage.site_id=run.site_id AND stage.seo_task_id=run.task_id AND stage.stage_type='monitor' AND stage.current_attempt
+) recovery ON true
+LEFT JOIN LATERAL (
+ SELECT jsonb_build_object('status',CASE WHEN a.next_attempt_at IS NULL THEN 'monitor_admission_stopped'
+   ELSE 'retry_waiting' END,'attempts',a.attempt,'next_attempt_at',a.next_attempt_at,'last_error',a.reason) AS record
+ FROM seo.release_monitor_admission_attempts a
+ WHERE (a.site_id,a.operation_id,a.hours_after)=(schedule.site_id,schedule.operation_id,schedule.hours_after)
+   AND (NOT a.replan AND run.task_id IS NULL OR a.replan AND next.task_id IS NULL)
+ ORDER BY a.recorded_at DESC,a.attempt DESC LIMIT 1
+) admission ON true
 WHERE schedule.site_id=$1 AND ($2='' OR op.task_id=$2 OR run.task_id=$2 OR next.task_id=$2)
 ORDER BY schedule.due_at DESC,schedule.operation_id LIMIT 48`, site, task)
 	if err != nil {
@@ -71,9 +84,14 @@ ORDER BY schedule.due_at DESC,schedule.operation_id LIMIT 48`, site, task)
 	result := make([]SEOReleaseDue, 0)
 	for rows.Next() {
 		var item SEOReleaseDue
-		var raw []byte
-		if err := rows.Scan(&item.Operation, &item.Hours, &item.Due, &item.Task, &item.NextTask, &item.Status, &raw); err != nil {
+		var raw, recovery []byte
+		if err := rows.Scan(&item.Operation, &item.Hours, &item.Due, &item.Task, &item.NextTask, &item.Status, &raw, &recovery); err != nil {
 			return nil, err
+		}
+		if len(recovery) > 0 {
+			if err := json.Unmarshal(recovery, &item.Recovery); err != nil {
+				return nil, err
+			}
 		}
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &item.Observation); err != nil {

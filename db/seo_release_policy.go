@@ -114,7 +114,8 @@ func validSEOReleaseSettings(s SEOReleaseSettings, paths []string) bool {
 			return false
 		}
 	}
-	return !(s.Rollback || s.Replan) || slices.Contains(s.Actions, wordpress.UpdateReleased)
+	return (!s.Rollback || s.DailyUpdates >= 2 && s.DailyOperations >= 2) &&
+		(!(s.Rollback || s.Replan) || slices.Contains(s.Actions, wordpress.UpdateReleased))
 }
 
 func (x *SEOBridgeTx) SaveReleasePolicy(owner SEOBridgeMember, change SEOReleasePolicyChange) (*SEOReleasePolicy, error) {

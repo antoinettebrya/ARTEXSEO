@@ -30,3 +30,5 @@ R4-02 收敛 V1 为只读历史接口，执行授权绑定当前个人批准版�
 R5-01 接入共享任务和 DAG，R5-02 接入专业 Agent 和证据合同，R5-03 接入独立 QA、自动修复与机器审批，R5-04 接入机器发布授权、WordPress Bridge V3、站点额度和发布监控。 [R5-04 调用链](R5_04_AUTONOMOUS_RELEASE.md)
 
 R5-05 完成 Go、Race、PostgreSQL、WordPress 和双尺寸 Chromium 的本地隔离验收。共享工作流能从研究与编辑运行到发布、回读及下一次优化。分支发布结果以验收提交的七项 GitHub Actions 为准。WRT-30 保持 **BLOCKED**，生产站点开通依赖专用站验收和独立授权。 [R5-05 验收记录](R5_05_ACCEPTANCE.md)
+
+R6-01 将发布结果对账、草稿续接、监控补采和条件恢复额度接入现有调度器。WordPress 生产放行仍依赖 WRT-30 专用站和独立授权。 [R6-01 恢复与发布完整性](R6_01_RECOVERY_AND_RELEASE_INTEGRITY.md)

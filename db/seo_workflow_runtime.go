@@ -94,8 +94,9 @@ func (d *DB) ClaimSEOWorkflowIntent(ctx context.Context, shared int64, owner str
 	var intent int64
 	err = tx.QueryRowContext(ctx, `SELECT stage.shared_intent_id FROM seo.task_stages stage
 JOIN public.exploration_nodes node ON node.id=stage.shared_intent_id AND node.exploration_id=$2
+LEFT JOIN seo.host_stage_retries retry ON retry.stage_id=stage.id
 WHERE stage.shared_task_id=$1 AND stage.current_attempt AND stage.state IN ('waiting','running') AND node.state='open'
-AND node.kind='intent' AND `+workflowDependenciesReady+`
+AND node.kind='intent' AND (retry.stage_id IS NULL OR retry.ready_at<=clock_timestamp()) AND `+workflowDependenciesReady+`
 ORDER BY stage.priority DESC,stage.created_at,stage.stage_key LIMIT 1`, shared, w.exploration).Scan(&intent)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, "", nil
@@ -367,7 +368,7 @@ func (d *DB) FinishSEOWorkflowStage(ctx context.Context, shared, intent int64, t
 	if out.Error != "" {
 		state, node = "failed", "exhausted"
 	}
-	if out.Error == "model_delivery_unknown" || out.Error == "wordpress_delivery_unknown" {
+	if out.Error == "model_delivery_unknown" || out.Error == "wordpress_delivery_unknown" || out.Error == "wordpress_readback_pending" {
 		state = "unknown"
 	}
 	body, err := json.Marshal(out)
@@ -394,6 +395,12 @@ output_hash=encode(sha256(convert_to(($3::jsonb)::text,'UTF8')),'hex'),completed
 	}
 	var terminal *SEOTerminalState
 	if isSEOHostStage(stage.Type) {
+		if out.Retry && out.Error != "" && stage.Revision < SEOHostMaxAttempts {
+			if err := retrySEOHostStage(ctx, tx, w, stage, out); err != nil {
+				return nil, err
+			}
+			return nil, tx.Commit()
+		}
 		status := "done"
 		if out.Error != "" {
 			status = "failed"
@@ -513,7 +520,10 @@ UPDATE public.exploration_nodes SET state='stopped',owner=NULL,unclaim_token=NUL
 completed_at=clock_timestamp(),content_version=content_version+1
 WHERE exploration_id=$3 AND kind='intent' AND state IN ('open','running') AND id IN (SELECT shared_intent_id FROM archived)`,
 		shared, reason, exploration)
-	return err
+	if err != nil {
+		return err
+	}
+	return settleSEOReleaseRecovery(ctx, tx, shared, reason)
 }
 
 func closeSEOWorkflow(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, status, reason string) (*SEOTerminalState, error) {

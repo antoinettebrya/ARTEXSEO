@@ -2,6 +2,8 @@
 
 defined('ABSPATH') || exit;
 
+require_once __DIR__ . '/release-effects.php';
+
 const ARTEXSEO_PUBLISH_CONTRACT = 'WordPressPublish@1';
 const ARTEXSEO_DRAFT_CONTRACT = 'WordPressDraft@1';
 
@@ -31,7 +33,7 @@ function artexseo_release_actions(): array {
         !defined('ARTEXSEO_BRIDGE_RELEASE_PATHS') || !is_array(ARTEXSEO_BRIDGE_RELEASE_PATHS) ||
         ARTEXSEO_BRIDGE_RELEASE_PATHS === array() ||
         !in_array(get_option('permalink_structure'), array('/%postname%/', '/%postname%'), true) ||
-        !artexseo_bridge_storage() || !post_type_supports('post', 'revisions') ||
+        !artexseo_release_storage() || !post_type_supports('post', 'revisions') ||
         !wp_revisions_enabled((object) array('post_type' => 'post'))) {
         return $actions;
     }
@@ -60,7 +62,7 @@ function artexseo_release_identity_record(): array {
         'actions' => artexseo_release_actions(),
     );
     $record['capability_version'] = hash('sha256', wp_json_encode(array($record, get_bloginfo('version'),
-        get_option('permalink_structure'), defined('ARTEXSEO_BRIDGE_RELEASE_PATHS') ? ARTEXSEO_BRIDGE_RELEASE_PATHS : array(), 1)));
+        get_option('permalink_structure'), defined('ARTEXSEO_BRIDGE_RELEASE_PATHS') ? ARTEXSEO_BRIDGE_RELEASE_PATHS : array(), 2)));
     return $record;
 }
 
@@ -162,8 +164,10 @@ function artexseo_release_result(WP_REST_Request $request): WP_REST_Response|WP_
         if (!is_wp_error($result)) {
             $record = $result->get_data();
             if ($record['site_id'] === artexseo_bridge_scope() && $record['remote_site_identity'] === get_option('artexseo_bridge_identity')) {
-                return $result;
+                return artexseo_release_effects_response($record);
             }
+        } elseif (($result->get_error_data()['status'] ?? 0) !== 404) {
+            return $result;
         }
     }
     return artexseo_bridge_error('execution_absent', 404);
@@ -265,6 +269,7 @@ function artexseo_release_apply(mysqli $db, array $wire, array $grant, int $expi
     $slug = trim($path, '/');
     $object = $grant['remote_object_id'];
     $revision = 0;
+    $before = array();
     if ($action === 'create_reviewed_draft' || $action === 'publish_owned_draft') {
         $collision = artexseo_bridge_row($db, $wpdb->prepare("SELECT ID FROM $wpdb->posts
             WHERE post_name=%s AND ID<>%d LIMIT 1 FOR UPDATE", $slug, $object));
@@ -278,8 +283,10 @@ function artexseo_release_apply(mysqli $db, array $wire, array $grant, int $expi
     if ($action === 'create_reviewed_draft') {
         $object = artexseo_bridge_insert_post($db, $fields['title'], $fields['content'], $user, 'post', 0);
         artexseo_bridge_query($db, $wpdb->prepare("UPDATE $wpdb->posts SET post_name=%s WHERE ID=%d", $slug, $object));
+        artexseo_release_default_category($db, $object);
     } else {
-        $row = artexseo_bridge_post($db, $object);
+        $row = artexseo_bridge_row($db, $wpdb->prepare("SELECT * FROM $wpdb->posts WHERE ID=%d FOR UPDATE", $object));
+        $before = $row;
         $latest = artexseo_release_revision($db, $object, true);
         $before_status = $action === 'publish_owned_draft' ? 'draft' : 'publish';
         if (!$row || (int) $row['post_author'] !== $user || $row['post_status'] !== $before_status ||
@@ -305,6 +312,7 @@ function artexseo_release_apply(mysqli $db, array $wire, array $grant, int $expi
         $local = current_time('mysql');
         $utc = gmdate('Y-m-d H:i:s');
         if ($action === 'publish_owned_draft') {
+            artexseo_release_default_category($db, $object);
             artexseo_bridge_query($db, $wpdb->prepare("UPDATE $wpdb->posts
                 SET post_status='publish',post_date=%s,post_date_gmt=%s,post_modified=%s,post_modified_gmt=%s WHERE ID=%d",
                 $local, $utc, $local, $utc, $object));
@@ -313,6 +321,9 @@ function artexseo_release_apply(mysqli $db, array $wire, array $grant, int $expi
                 SET post_content=%s,post_modified=%s,post_modified_gmt=%s WHERE ID=%d", $fields['content'], $local, $utc, $object));
         }
         $revision = artexseo_bridge_insert_post($db, $fields['title'], $fields['content'], $user, 'revision', $object);
+        artexseo_bridge_query($db, $wpdb->prepare(
+            "UPDATE $wpdb->posts SET post_excerpt=%s WHERE ID=%d", $row['post_excerpt'], $revision
+        ));
     }
     $after = artexseo_bridge_post($db, $object);
     $latest = artexseo_release_revision($db, $object, true);
@@ -320,7 +331,7 @@ function artexseo_release_apply(mysqli $db, array $wire, array $grant, int $expi
         !hash_equals(artexseo_bridge_fields_hash(artexseo_release_fields($after)), $grant['expected_after_hash'])) {
         throw new DomainException('readback_mismatch');
     }
-    return array($object, $revision, artexseo_release_version($after, $latest));
+    return array($object, $revision, artexseo_release_version($after, $latest), $before);
 }
 
 function artexseo_release_execute(WP_REST_Request $request): WP_REST_Response|WP_Error {
@@ -350,7 +361,7 @@ function artexseo_release_execute(WP_REST_Request $request): WP_REST_Response|WP
         return artexseo_bridge_error('permit', 403);
     }
     $identity = artexseo_release_identity_record();
-    if (!artexseo_bridge_storage()) {
+    if (!artexseo_release_storage()) {
         return artexseo_bridge_error('storage', 503);
     }
     $db = $wpdb->dbh;
@@ -388,13 +399,13 @@ function artexseo_release_execute(WP_REST_Request $request): WP_REST_Response|WP
                 throw new DomainException('key_conflict');
             }
             $db->rollback();
-            return artexseo_bridge_uncached($prior);
+            return artexseo_release_effects_response($prior);
         }
         $grant = artexseo_release_command($decoded, $identity, $id, $issued, $expires);
         if (!$slugValid) {
             throw new DomainException('path_conflict');
         }
-        list($object, $revision, $version) = artexseo_release_apply($db, $decoded, $grant, $expires);
+        list($object, $revision, $version, $before) = artexseo_release_apply($db, $decoded, $grant, $expires);
         $result = array(
             'contract_version' => $decoded['contract_version'], 'release_id' => $id, 'payload_hash' => $hash,
             'site_id' => $site, 'remote_site_identity' => $remote, 'allowed_action' => $grant['allowed_action'],
@@ -410,6 +421,11 @@ function artexseo_release_execute(WP_REST_Request $request): WP_REST_Response|WP
             $result['parent_operation_id'] = $decoded['parent_operation_id'];
         }
         artexseo_bridge_query($db, $wpdb->prepare("UPDATE $table SET result=%s WHERE execution_id=%s", wp_json_encode($result), $id));
+        $effects = artexseo_release_effects_table();
+        artexseo_bridge_query($db, $wpdb->prepare(
+            "INSERT INTO $effects(operation_id,before_post) VALUES(%s,%s)", $id,
+            $before ? json_encode($before, JSON_THROW_ON_ERROR) : ''
+        ));
         if ($expires <= (int) floor(microtime(true) * 1000)) {
             throw new DomainException('permit_expired');
         }
@@ -424,11 +440,8 @@ function artexseo_release_execute(WP_REST_Request $request): WP_REST_Response|WP
         $conflict = $error instanceof DomainException;
         return artexseo_bridge_error($conflict ? $error->getMessage() : 'storage', $conflict ? 409 : 503);
     }
-    clean_post_cache($object);
-    if ($revision > 0) {
-        clean_post_cache($revision);
-    }
-    return artexseo_bridge_uncached($result, 201);
+    artexseo_release_finish_effects($id);
+    return artexseo_release_effects_response($result, 201);
 }
 
 add_action('rest_api_init', static function (): void {

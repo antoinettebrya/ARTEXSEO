@@ -25,6 +25,7 @@ func (s *Server) scheduleSEOReleaseMonitoring(ctx context.Context) {
 	}
 	for _, item := range pending {
 		if item.Replan && currentWPReleasePilot().Site != item.Site {
+			_ = s.m.pg.RecordReleaseMonitorAdmission(ctx, item, "wrt30_blocked", 0)
 			continue
 		}
 		s.concMu.Lock()
@@ -33,11 +34,27 @@ func (s *Server) scheduleSEOReleaseMonitoring(ctx context.Context) {
 			s.m.registerTask(task)
 		}
 		s.concMu.Unlock()
-		if err != nil && !errors.Is(err, db.ErrSEOTaskBusy) &&
-			!errors.Is(err, db.ErrSEOReleaseAuthority) && !errors.Is(err, db.ErrSEOAutonomousQuota) &&
-			!errors.Is(err, db.ErrSEOAutonomousPolicy) && !errors.Is(err, db.ErrSEOModelIndependence) && ctx.Err() == nil {
-			log.Printf("[seo] release monitoring admission unavailable for site %s", item.Site)
+		if err != nil && ctx.Err() == nil {
+			reason, delay := monitorAdmissionRetry(err)
+			if err := s.m.pg.RecordReleaseMonitorAdmission(ctx, item, reason, delay); err != nil && ctx.Err() == nil {
+				log.Printf("[seo] could not record release monitoring admission for site %s: %v", item.Site, err)
+			}
 		}
+	}
+}
+
+func monitorAdmissionRetry(err error) (string, time.Duration) {
+	switch {
+	case errors.Is(err, db.ErrSEOTaskBusy), errors.Is(err, db.ErrSEOSitePaused):
+		return "site_unavailable", 30 * time.Second
+	case errors.Is(err, db.ErrSEOReleaseAuthority), errors.Is(err, db.ErrSEOTaskInput), errors.Is(err, db.ErrSEOTaskNotFound):
+		return "authority_changed", 0
+	case errors.Is(err, db.ErrSEOAutonomousQuota):
+		return "daily_quota", 15 * time.Minute
+	case errors.Is(err, db.ErrSEOModelUnavailable), errors.Is(err, db.ErrSEOModelIndependence), errors.Is(err, db.ErrSEOAutonomousPolicy):
+		return "monitor_followup_unavailable", 5 * time.Minute
+	default:
+		return "monitor_admission_unavailable", time.Minute
 	}
 }
 
@@ -59,7 +76,7 @@ func (s *Server) runSEOReleaseMonitor(ctx context.Context, stage db.SEOClaimedWo
 		raw, err := json.Marshal(prior)
 		return db.SEOWorkflowOutput{Result: raw}, err
 	}
-	record := db.SEOReleaseMonitor{SEOReleaseMonitorSchedule: schedule, Status: "unavailable", IndexStatus: "unknown", At: time.Now().UTC()}
+	record := db.SEOReleaseMonitor{SEOReleaseMonitorSchedule: schedule, Status: "authority_changed", IndexStatus: "unknown", At: time.Now().UTC()}
 	op, err := tx.ReleaseOperation(schedule.Operation)
 	if err != nil {
 		return db.SEOWorkflowOutput{}, err
@@ -72,6 +89,11 @@ func (s *Server) runSEOReleaseMonitor(ctx context.Context, stage db.SEOClaimedWo
 			return db.SEOWorkflowOutput{}, err
 		}
 	}
+	retry := monitorNeedsRetry(record.Status)
+	if retry && stage.Revision < db.SEOHostMaxAttempts {
+		raw, err := json.Marshal(record)
+		return db.SEOWorkflowOutput{Result: raw, Error: record.Status, Retry: true}, err
+	}
 	if err := tx.RecordSEOReleaseMonitor(record, original); err != nil {
 		return db.SEOWorkflowOutput{}, err
 	}
@@ -79,7 +101,18 @@ func (s *Server) runSEOReleaseMonitor(ctx context.Context, stage db.SEOClaimedWo
 		return db.SEOWorkflowOutput{}, err
 	}
 	raw, err := json.Marshal(record)
+	if retry {
+		return db.SEOWorkflowOutput{Result: raw, Error: "monitor_recovery_exhausted"}, err
+	}
 	return db.SEOWorkflowOutput{Result: raw}, err
+}
+
+func monitorNeedsRetry(status string) bool {
+	switch status {
+	case "connection_unavailable", "readback_unavailable", "public_page_unavailable", "public_body_stale", "public_body_unknown":
+		return true
+	}
+	return false
 }
 
 func (s *Server) collectSEOReleaseMonitor(ctx context.Context, tx *db.SEOBridgeTx, stage db.SEOClaimedWorkflowStage,
@@ -104,18 +137,27 @@ func (s *Server) collectSEOReleaseMonitor(ctx context.Context, tx *db.SEOBridgeT
 	}
 	client, id, err := s.releaseClient(ctx, connection)
 	if err != nil {
+		record.Status = "connection_changed"
+		if wpReleaseTemporary(err) {
+			record.Status = "connection_unavailable"
+		}
 		return nil, nil
 	}
 	object, wpErr := client.ReadReleaseObject(ctx, id, op.Summary.Receipt.ObjectID, record.Path)
+	if wpErr != nil {
+		record.Status = "drift"
+		if wpReleaseTemporary(wpErr) {
+			record.Status = "readback_unavailable"
+		}
+		return nil, nil
+	}
 	// Public sampling uses the same restricted HTTPS transport without WordPress credentials.
 	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	public, pageErr := client.ProbeReleasedPage(probeCtx, record.Path, true)
 	cancel()
+	public.VerifyBody(object.Fields.Content)
 	record.Public = &public
 	record.At = time.Now().UTC()
-	if wpErr != nil {
-		return nil, nil
-	}
 	record.WordPress = &db.SEOReleaseObservation{URL: object.URL, Version: object.Version, Status: object.Fields.Status,
 		Hash: object.Fields.Hash(), Modified: object.Modified, At: record.At}
 	if object.Version != op.Summary.Receipt.Version || object.Fields.Hash() != op.Summary.Receipt.After ||
@@ -124,17 +166,27 @@ func (s *Server) collectSEOReleaseMonitor(ctx context.Context, tx *db.SEOBridgeT
 		return nil, nil
 	}
 	target := tx.Site.Origin + record.Path
-	if pageErr != nil || public.Status != 200 || public.URL != target || public.NoIndex || public.BodyEmpty ||
-		public.Title == "" || public.BodyHash == "" || public.Canonical != "" && public.Canonical != target {
+	if wpReleaseTemporary(pageErr) || public.Status >= 500 || public.Status == 429 {
+		record.Status = "public_page_unavailable"
+		return nil, nil
+	}
+	if pageErr != nil || public.Status != 200 || public.URL != target || public.NoIndex || public.BodyStatus == "empty" ||
+		public.Title == "" || public.Canonical != "" && public.Canonical != target {
 		record.Status = "page_issue"
 		return nil, nil
 	}
+	if public.BodyStatus != "matched" {
+		record.Status = "public_body_" + public.BodyStatus
+		return nil, nil
+	}
 	record.Status = "observed"
+	record.DataStatus = "data_not_ready"
 	scope := db.SEOTaskScope{Origin: tx.Site.Origin, Paths: []string{record.Path}}
 	pg := s.m.pg
 	record.Sources = map[string]json.RawMessage{}
 	if evidence, err := pg.ReleaseSearchWindows(ctx, tx.Site.ID, target, op.Summary.Observed.At, record.At); err == nil && len(evidence) > 0 {
 		record.Sources["search_console_windows"], _ = json.Marshal(evidence)
+		record.DataStatus = "available"
 		record.ReplanReady = record.Hours >= 168 && public.Canonical == target && sustainedSEODecline(evidence)
 	}
 	if evidence, err := pg.SEOWorkflowSearchConsole(ctx, tx.Site.ID, scope, record.At); err == nil {
@@ -258,7 +310,8 @@ func (s *Server) checkSEOReleaseRollback(ctx context.Context, stage db.SEOClaime
 	}
 	for range 2 {
 		page, err := client.ProbeReleasedPage(ctx, op.Command.Path, false)
-		if err != nil || page.Status != 200 || page.URL != c.Origin+op.Command.Path || !page.MainFound || !page.BodyEmpty {
+		page.VerifyBody(op.Command.Fields.Content)
+		if err != nil || page.Status != 200 || page.URL != c.Origin+op.Command.Path || page.BodyStatus != "empty" {
 			return false, nil
 		}
 	}
