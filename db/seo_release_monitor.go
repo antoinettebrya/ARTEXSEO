@@ -311,7 +311,8 @@ func (x *SEOBridgeTx) archiveMonitorPage(s SEOReleaseMonitor, content *SEOOrigin
 		"captured_at": s.At, "release_id": s.Operation, "observed_wordpress": s.WordPress,
 		"signals": map[string]string{"canonical": s.Public.Canonical, "robots": s.Public.Robots, "title": s.Public.Title},
 		"content": map[string]any{"status": "complete", "truncated": false, "blocks": content.Blocks,
-			"metadata": map[string]string{"title": content.Title, "description": content.Description}},
+			"wordpress_body_sha256": content.WordPressBodyHash,
+			"metadata":              map[string]string{"title": content.Title, "description": content.Description}},
 	})
 	if err != nil {
 		return "", "", err

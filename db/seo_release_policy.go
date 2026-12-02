@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"regexp"
 	"slices"
 	"time"
 
@@ -24,10 +23,7 @@ func isSEOHostStage(kind string) bool {
 	return kind == SEOReleaseStage || kind == SEOMonitorStage
 }
 
-var (
-	ErrSEOReleaseAuthority = errors.New("autonomous release authority changed or is disabled")
-	seoReleasePath         = regexp.MustCompile(`^/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?/?$`)
-)
+var ErrSEOReleaseAuthority = errors.New("autonomous release authority changed or is disabled")
 
 type SEOReleaseSettings struct {
 	Enabled           bool     `json:"auto_publish_enabled"`
@@ -97,7 +93,7 @@ func validSEOReleaseSettings(s SEOReleaseSettings, paths []string) bool {
 		return false
 	}
 	for _, p := range s.Paths {
-		if len(p) > 161 || !seoReleasePath.MatchString(p) || !slices.Contains(paths, p) {
+		if !wordpress.ValidReleasePath(p) || !slices.Contains(paths, p) {
 			return false
 		}
 	}

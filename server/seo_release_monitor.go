@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"html"
 	"log"
 	"slices"
 	"time"
@@ -266,32 +265,6 @@ func sustainedSEODecline(windows []db.SEOReleaseSearchWindow) bool {
 			float64(recent.Clicks) <= float64(prior.Clicks)*0.7
 	}
 	return false
-}
-
-func wpReleaseCapturedSource(fields wordpress.ReleaseFields) *db.SEOOriginalContent {
-	spans, err := wpBlockSpans(fields.Content)
-	if err != nil || len(spans) == 0 {
-		return nil
-	}
-	content := &db.SEOOriginalContent{Title: fields.Title, Blocks: make([]db.SEOOriginalBlock, 0, len(spans))}
-	for _, span := range spans {
-		parts := wpPlainMarkup.FindStringSubmatch(span.inner)
-		if len(parts) != 4 || parts[1] != parts[3] {
-			return nil
-		}
-		block := db.SEOOriginalBlock{Kind: span.kind, Text: html.UnescapeString(parts[2])}
-		if span.kind == "heading" && (parts[1] == "h2" || parts[1] == "h3") {
-			block.HeadingLevel = int(parts[1][1] - '0')
-		} else if span.kind != "paragraph" || parts[1] != "p" {
-			return nil
-		}
-		content.Blocks = append(content.Blocks, block)
-	}
-	raw, err := json.Marshal(content)
-	if err != nil || len(raw) > 20000 || !wpReleaseOriginal(content, fields) {
-		return nil
-	}
-	return content
 }
 
 func (s *Server) checkSEOReleaseRollback(ctx context.Context, stage db.SEOClaimedWorkflowStage, token string,

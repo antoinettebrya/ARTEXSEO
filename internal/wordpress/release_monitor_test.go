@@ -132,3 +132,47 @@ func TestWordPressPublicBodyTypography(t *testing.T) {
 		})
 	}
 }
+
+func TestWordPressStructuredPublicTemplate(t *testing.T) {
+	base, err := url.Parse("https://site.example/guides/how-to/article/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const approved = `<h2>Wait...</h2><ol start="3"><li><a href="/old/">Item 3.</a></li><li>Item 4.</li></ol><figure><img src="/example.png" alt="Sample"><figcaption>View 12x34.</figcaption></figure><hr><p>Final body.</p>`
+	public := strings.NewReplacer("Wait...", "Wait…", "12x34", "12×34", `<img `, `<img loading="lazy" `).Replace(approved)
+	for _, tc := range []struct{ name, page, want string }{
+		{"nested markers", `<article><div class="entry-content"><section itemprop="articleBody">` + public + `</section></div></article>`, "matched"},
+		{"classic article template", `<article><div class="post-content">` + public + `</div></article>`, "matched"},
+		{"changed preserved link", `<section itemprop="articleBody">` + strings.Replace(public, `href="/old/"`, `href="/different/"`, 1) + `</section>`, "stale"},
+		{"changed image", `<section itemprop="articleBody">` + strings.Replace(public, "example.png", "other.png", 1) + `</section>`, "stale"},
+		{"changed list item", `<section itemprop="articleBody">` + strings.ReplaceAll(public, "Item 3.", "Item 5.") + `</section>`, "stale"},
+		{"ambiguous siblings", `<div class="post-content" itemprop="articleBody">` + public + `</div><div class="entry-content"><p>Others.</p></div>`, "unknown"},
+		{"anonymous post-content without article", `<div class="post-content">` + public + `</div>`, "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, err := html.Parse(strings.NewReader(tc.page))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var page PublicPage
+			(Connector{}).releaseHTML(doc, base, &page)
+			page.VerifyBody(approved)
+			if page.BodyStatus != tc.want || tc.want == "matched" && page.BodyComparison != "wordpress-structured-v1" {
+				t.Fatalf("body status %s (%s), want %s", page.BodyStatus, page.BodyComparison, tc.want)
+			}
+		})
+	}
+}
+
+func TestWordPressReleaseDirectoryPaths(t *testing.T) {
+	for path, want := range map[string]bool{
+		"/post": true, "/guides/how-to/post/": true, "/guide-1/r2/post": true,
+		"/": false, "/guide//post/": false, "/guide/../post/": false, "/guide%2fpost/": false,
+		"/guide/post/?draft=true": false, "/guide/post/#edit": false, "/-guide/post": false,
+		"/guide/post\n": false, "/" + strings.Repeat("p", 161): false,
+	} {
+		if ValidReleasePath(path) != want {
+			t.Errorf("valid release path %q, want %t", path, want)
+		}
+	}
+}

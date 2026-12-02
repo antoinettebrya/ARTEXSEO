@@ -18,6 +18,11 @@ func TestSEOReleasePolicyAndQuota(t *testing.T) {
 	if !p.allows("/pilot/", wordpress.StageDraft) || p.allows("/other/", wordpress.UpdateReleased) || p.allows("/pilot/", wordpress.RestoreRelease) {
 		t.Fatal("release policy granted an unapproved operation")
 	}
+	nested := settings
+	nested.Paths = []string{"/guides/how-to/pilot/"}
+	if !validSEOReleaseSettings(nested, append(paths, nested.Paths[0])) || validSEOReleaseSettings(nested, paths) {
+		t.Fatal("directory syntax changed the exact site-path authorization")
+	}
 	tests := []struct {
 		action                   string
 		operations, parts, edits int

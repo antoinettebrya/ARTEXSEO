@@ -33,6 +33,8 @@ required = {
     "TestWordPressLedgerUpgradeRetainsConnectionAndHistory",
     "TestWordPressExecutionReadbackKeepsOriginalBytes",
     "TestWordPressPublicBodyTypography",
+    "TestWordPressStructuredPublicTemplate",
+    "TestWordPressReleaseDirectoryPaths",
     "TestWordPressR401",
     "TestWordPressR401/ApprovalVersion",
     "TestWordPressR401/ApprovalMembership",
@@ -59,6 +61,7 @@ if len(sys.argv) > 4 and sys.argv[4] == "v3":
                 workflow + "/RevocationBlocksDraftContinuation",
                 "TestWordPressR504/DraftAndResponseRecovery",
                 "TestWordPressR504/LocalizedPublicTypography",
+                "TestWordPressR504/StructuredBodyAndDirectory",
                 "TestWordPressR504/PermissionsPublishAndReplay", "TestWordPressR504/ConcurrentCASAndConditionalRestoration",
                 "TestWordPressR504/PermissionsPublishAndReplay/LifecycleAndPersistentCacheRecovery",
                 "TestWordPressR504/ManualEditBlocksStaleGrant"}

@@ -14,24 +14,26 @@ import (
 )
 
 type PublicPage struct {
-	URL            string    `json:"final_url"`
-	Status         int       `json:"http_status"`
-	Title          string    `json:"title"`
-	Canonical      string    `json:"canonical"`
-	Robots         string    `json:"robots"`
-	RobotsHeader   string    `json:"x_robots_tag"`
-	NoIndex        bool      `json:"noindex"`
-	MainFound      bool      `json:"main_content_found"`
-	BodyHash       string    `json:"body_hash,omitempty"`
-	ContentHash    string    `json:"content_blocks_hash,omitempty"`
-	BodyStatus     string    `json:"body_status,omitempty"`
-	BodyComparison string    `json:"body_comparison,omitempty"`
-	BodyEmpty      bool      `json:"body_empty"`
-	Sitemap        string    `json:"sitemap"`
-	InternalPaths  []string  `json:"internal_paths,omitempty"`
-	ObservedAt     time.Time `json:"observed_at"`
-	contentFound   bool
-	contentEmpty   bool
+	URL               string    `json:"final_url"`
+	Status            int       `json:"http_status"`
+	Title             string    `json:"title"`
+	Canonical         string    `json:"canonical"`
+	Robots            string    `json:"robots"`
+	RobotsHeader      string    `json:"x_robots_tag"`
+	NoIndex           bool      `json:"noindex"`
+	MainFound         bool      `json:"main_content_found"`
+	BodyHash          string    `json:"body_hash,omitempty"`
+	ContentHash       string    `json:"content_blocks_hash,omitempty"`
+	BodyStatus        string    `json:"body_status,omitempty"`
+	BodyComparison    string    `json:"body_comparison,omitempty"`
+	BodyTemplate      string    `json:"body_template,omitempty"`
+	BodyEmpty         bool      `json:"body_empty"`
+	Sitemap           string    `json:"sitemap"`
+	InternalPaths     []string  `json:"internal_paths,omitempty"`
+	ObservedAt        time.Time `json:"observed_at"`
+	contentFound      bool
+	contentEmpty      bool
+	contentStructured bool
 }
 
 func (c Connector) releasePublicURL(u *url.URL) bool {
@@ -116,8 +118,7 @@ func (c Connector) releaseHTML(doc *html.Node, base *url.URL, p *PublicPage) {
 			if releaseHidden(node) {
 				return
 			}
-			classes := strings.Fields(releaseAttr(node, "class"))
-			if slices.Contains(classes, "entry-content") || slices.Contains(classes, "wp-block-post-content") {
+			if releasePostBodyTemplate(node) != "" {
 				content = append(content, node)
 			}
 			switch node.Data {
@@ -158,9 +159,11 @@ func (c Connector) releaseHTML(doc *html.Node, base *url.URL, p *PublicPage) {
 		}
 	}
 	walk(doc)
-	if len(content) == 1 {
-		if blocks, ok := releaseBodyBlocks(content[0]); ok {
+	if body := releasePostBodyRoot(content); body != nil {
+		p.BodyTemplate = releasePostBodyTemplate(body)
+		if blocks, ok := releaseBodyBlocks(body); ok {
 			p.contentFound, p.contentEmpty = true, len(blocks) == 0
+			p.contentStructured = slices.ContainsFunc(blocks, func(block string) bool { return strings.HasPrefix(block, "static:") })
 			p.ContentHash = Hash([]byte(strings.Join(blocks, "\x00")))
 		}
 	}
@@ -175,12 +178,53 @@ func (c Connector) releaseHTML(doc *html.Node, base *url.URL, p *PublicPage) {
 	slices.Sort(p.InternalPaths)
 }
 
+func releasePostBodyTemplate(node *html.Node) string {
+	classes := strings.Fields(releaseAttr(node, "class"))
+	switch {
+	case slices.Contains(strings.Fields(releaseAttr(node, "itemprop")), "articleBody"):
+		return "articleBody"
+	case slices.Contains(classes, "wp-block-post-content"):
+		return "wp-block-post-content"
+	case slices.Contains(classes, "entry-content"):
+		return "entry-content"
+	}
+	if slices.Contains(classes, "post-content") {
+		for parent := node.Parent; parent != nil; parent = parent.Parent {
+			if parent.Data == "article" {
+				return "article/post-content"
+			}
+		}
+	}
+	return ""
+}
+
+// Nested markers can describe one body. Independent candidates are ambiguous.
+func releasePostBodyRoot(markers []*html.Node) *html.Node {
+	if len(markers) == 0 {
+		return nil
+	}
+	inner := markers[len(markers)-1]
+	for i, parent := len(markers)-2, inner.Parent; i >= 0; i-- {
+		for parent != nil && parent != markers[i] {
+			parent = parent.Parent
+		}
+		if parent == nil {
+			return nil
+		}
+		parent = parent.Parent
+	}
+	return inner
+}
+
 // VerifyBody compares the ordered paragraph and heading text inside one
 // recognized WordPress post-content container with the approved Gutenberg
 // blocks. A theme without that container has no independently verifiable body.
 func (p *PublicPage) VerifyBody(expected string) {
 	p.BodyStatus = "unknown"
 	p.BodyComparison = "wordpress-texturize-v1"
+	if p.contentStructured {
+		p.BodyComparison = "wordpress-structured-v1"
+	}
 	if !p.contentFound {
 		return
 	}
@@ -225,6 +269,12 @@ func releaseBodyBlocks(root *html.Node) ([]string, bool) {
 					blocks = append(blocks, node.Data+":"+text)
 				}
 				return true
+			case "ul", "ol", "figure", "hr":
+				block, ok := releaseStaticBodyBlock(node)
+				if ok {
+					blocks = append(blocks, block)
+				}
+				return ok
 			case "html", "head", "body", "div", "article", "section", "main":
 			default:
 				return false

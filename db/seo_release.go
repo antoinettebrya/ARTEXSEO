@@ -206,11 +206,15 @@ func (x *SEOReleaseTx) TaskRelease(action string) (*SEOReleaseExecution, error) 
 }
 
 func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.ReleaseIdentity, a *SEOAutonomousApproval,
-	action string, before wordpress.ReleaseObject, after wordpress.ReleaseFields, parent string) (*SEOReleaseExecution, error) {
+	action string, before wordpress.ReleaseObject, after wordpress.ReleaseFields, parent string, proof *wordpress.ReleaseBody) (*SEOReleaseExecution, error) {
 	run, policy := x.run, x.run.ReleasePolicy
 	if a.SiteID != run.SiteID || a.TaskID != run.TaskID || !policy.allows(run.TargetPath, action) ||
 		c.Site != run.SiteID || c.Remote != identity.Remote || c.Status != "verified" ||
 		!slices.Contains(identity.Actions, action) || action == wordpress.StageDraft && !slices.Contains(identity.Actions, wordpress.PublishDraft) {
+		return nil, ErrSEOReleaseAuthority
+	}
+	if proof != nil && (identity.Body != wordpress.BodyContract || proof.Contract != wordpress.BodyContract ||
+		proof.Source != wordpress.Hash([]byte(before.Fields.Content)) || action != wordpress.UpdateReleased && action != wordpress.RestoreRelease) {
 		return nil, ErrSEOReleaseAuthority
 	}
 	var unresolved bool
@@ -281,7 +285,7 @@ func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.
 	if !grant.Expires.After(now.Add(8 * time.Second)) {
 		return nil, ErrSEOReleaseAuthority
 	}
-	command := wordpress.ReleaseCommand{Contract: contract, Grant: grant, Path: run.TargetPath, Fields: after, Parent: parent}
+	command := wordpress.ReleaseCommand{Contract: contract, Grant: grant, Path: run.TargetPath, Fields: after, Parent: parent, Body: proof}
 	body, err := json.Marshal(command)
 	if err != nil {
 		return nil, err

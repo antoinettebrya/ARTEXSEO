@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +23,14 @@ const (
 	PublishDraft    = "publish_owned_draft"
 	UpdateReleased  = "update_published_post"
 	RestoreRelease  = "restore_release_update"
+	BodyContract    = "WordPressBody@1"
 )
+
+var releasePathPattern = regexp.MustCompile(`^/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?:/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?)*/?$`)
+
+func ValidReleasePath(path string) bool {
+	return len(path) <= 161 && releasePathPattern.MatchString(path)
+}
 
 type ReleaseIdentity struct {
 	Site     string   `json:"site_id"`
@@ -31,6 +39,7 @@ type ReleaseIdentity struct {
 	User     int64    `json:"user_id"`
 	Revision string   `json:"capability_version"`
 	Actions  []string `json:"actions"`
+	Body     string   `json:"body_contract,omitempty"`
 }
 
 func (c Connector) GetReleaseIdentity(ctx context.Context, enrolled Identity) (ReleaseIdentity, error) {
@@ -99,6 +108,12 @@ type ReleaseCommand struct {
 	Path     string        `json:"path"`
 	Fields   ReleaseFields `json:"fields"`
 	Parent   string        `json:"parent_operation_id,omitempty"`
+	Body     *ReleaseBody  `json:"body,omitempty"`
+}
+
+type ReleaseBody struct {
+	Contract string `json:"contract_version"`
+	Source   string `json:"source_content_sha256"`
 }
 
 type ReleaseReceipt struct {
@@ -153,7 +168,7 @@ func (c Connector) SendRelease(ctx context.Context, command ReleaseCommand, raw 
 		MAC     string `json:"signature"`
 	}{g.ID, fence, start, end, digest, string(raw), signature(c.key, PublishContract, g.ID, g.Site, g.Remote, fence,
 		strconv.FormatInt(start, 10), strconv.FormatInt(end, 10), digest)})
-	if err != nil || g.Site != c.site || g.Revoked != nil || command.Fields.Hash() != g.After {
+	if err != nil || g.Site != c.site || g.Revoked != nil || !ValidReleasePath(command.Path) || command.Fields.Hash() != g.After {
 		return ErrInvalid
 	}
 	var ignored ReleaseReceipt
@@ -172,7 +187,7 @@ func (c Connector) LookupRelease(ctx context.Context, id string) (ReleaseReceipt
 
 func (c Connector) ReadReleaseObject(ctx context.Context, identity ReleaseIdentity, id int64, path string) (ReleaseObject, error) {
 	var out ReleaseObject
-	if id <= 0 {
+	if id <= 0 || !ValidReleasePath(path) {
 		return out, ErrInvalid
 	}
 	object := strconv.FormatInt(id, 10)

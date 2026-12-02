@@ -19,6 +19,12 @@ func releaseBodyDigest(source string) string {
 	return Hash([]byte(strings.Join(blocks, "\x00")))
 }
 
+// EquivalentReleaseBody compares a frozen visible projection against approved markup.
+func EquivalentReleaseBody(source, visible string) bool {
+	expected, observed := releaseBodyDigest(source), releaseBodyDigest(visible)
+	return expected != "" && observed != "" && (expected == observed || releaseTexturizedBodyDigest(source) == observed)
+}
+
 // wordpress-texturize-v1 projects standard typography from approved V3
 // paragraphs and headings. The observed digest retains its original format.
 func releaseTexturizedBodyDigest(source string) string {
@@ -27,10 +33,12 @@ func releaseTexturizedBodyDigest(source string) string {
 	for kind := tokens.Next(); kind != html.ErrorToken; kind = tokens.Next() {
 		raw := string(tokens.Raw())
 		switch kind {
-		case html.StartTagToken, html.EndTagToken:
+		case html.StartTagToken, html.EndTagToken, html.SelfClosingTagToken:
 			name, _ := tokens.TagName()
-			if string(name) != "p" && string(name) != "h2" && string(name) != "h3" {
-				return "" // Inline or dynamic blocks are outside the plain V3 rule.
+			switch string(name) {
+			case "p", "h2", "h3", "ul", "ol", "li", "figure", "img", "figcaption", "hr", "a", "span", "b", "strong", "i", "em", "br":
+			default:
+				return "" // Unrecognized markup has no typography projection.
 			}
 		case html.TextToken:
 			// Work before entity decoding, as wptexturize does. In particular

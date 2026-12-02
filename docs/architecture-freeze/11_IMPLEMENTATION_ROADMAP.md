@@ -34,3 +34,5 @@ R5-05 完成 Go、Race、PostgreSQL、WordPress 和双尺寸 Chromium 的本地�
 R6-01 将发布结果对账、草稿续接、监控补采和条件恢复额度接入现有调度器。WordPress 生产放行仍依赖 WRT-30 专用站和独立授权。 [R6-01 恢复与发布完整性](R6_01_RECOVERY_AND_RELEASE_INTEGRITY.md)
 
 R6-01.1 兼容 WordPress 核心排版规则，将重规划候选的提案额度等待与传输错误退避分开，并在证据过期后追加只读观察版本。 [R6-01.1 排版与每日额度](R6_01_1_RENDERING_AND_DAILY_QUOTA.md)
+
+R6-02 接续实现已发布文章的结构化正文更新，保留存量列表、图片和分隔线，并支持固定目录与可识别正文模板。 [R6-02 结构化正文](R6_02_STRUCTURED_WORDPRESS_BODY.md)

@@ -71,7 +71,7 @@ func wpRenderReleaseBlocks(blocks []wpDraftBlock) (string, error) {
 	return body, err
 }
 
-func wpReleaseFields(article db.SEOArticleDraft, status, title string) (wordpress.ReleaseFields, error) {
+func wpReleaseDraftBlocks(article db.SEOArticleDraft) []wpDraftBlock {
 	blocks := make([]wpDraftBlock, 0, len(article.Sections)*2+len(article.FAQ)*2+1)
 	for _, section := range article.Sections {
 		blocks = append(blocks, wpDraftBlock{Kind: "heading", Level: section.Level, Text: section.Heading})
@@ -86,7 +86,11 @@ func wpReleaseFields(article db.SEOArticleDraft, status, title string) (wordpres
 				wpDraftBlock{Kind: "paragraph", Text: faq.Answer})
 		}
 	}
-	body, err := wpRenderReleaseBlocks(blocks)
+	return blocks
+}
+
+func wpReleaseFields(article db.SEOArticleDraft, status, title string) (wordpress.ReleaseFields, error) {
+	body, err := wpRenderReleaseBlocks(wpReleaseDraftBlocks(article))
 	if err != nil || body == "" || len(body) > 120000 || title == "" || len(title) > 1024 ||
 		strings.ContainsAny(title, "<>[]\r\n\x00") || strings.ContainsRune(body, '\x00') {
 		return wordpress.ReleaseFields{}, wordpress.ErrUnsupported
@@ -95,7 +99,8 @@ func wpReleaseFields(article db.SEOArticleDraft, status, title string) (wordpres
 }
 
 func wpReleaseOriginal(original *db.SEOOriginalContent, fields wordpress.ReleaseFields) bool {
-	if original == nil || fields.Status != "publish" || original.Title != fields.Title {
+	if original == nil || fields.Status != "publish" || original.Title != fields.Title ||
+		original.WordPressBodyHash != "" && original.WordPressBodyHash != wordpress.Hash([]byte(fields.Content)) {
 		return false
 	}
 	blocks := make([]wpDraftBlock, 0, len(original.Blocks))
@@ -147,8 +152,12 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 		return nil, false, db.ErrSEOReleaseAuthority
 	}
 	run := tx.Run()
+	if strings.Count(strings.Trim(run.TargetPath, "/"), "/") > 0 && identity.Body != wordpress.BodyContract {
+		return nil, false, wordpress.ErrUnsupported
+	}
 	var before wordpress.ReleaseObject
 	var fields wordpress.ReleaseFields
+	var body *wordpress.ReleaseBody
 	var parentID string
 	switch action {
 	case wordpress.StageDraft:
@@ -176,10 +185,21 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 		}
 		before, err = client.ReadReleaseObject(ctx, identity, mapping.ID, run.TargetPath)
 		if err == nil {
-			if !wpReleaseOriginal(run.Original, before.Fields) {
-				return nil, false, wordpress.ErrConflict
-			}
 			fields, err = wpReleaseFields(article.Draft, "publish", before.Fields.Title)
+			if err == nil && !wpReleaseOriginal(run.Original, before.Fields) {
+				if identity.Body != wordpress.BodyContract {
+					return nil, false, wordpress.ErrUnsupported
+				}
+				fields.Content, err = wpPreserveReleaseBody(run.Original, before.Fields, fields.Content)
+				if err == nil {
+					page, probeErr := client.ProbeReleasedPage(ctx, run.TargetPath, false)
+					page.VerifyBody(before.Fields.Content)
+					if probeErr != nil || page.Status != 200 || page.URL != c.Origin+run.TargetPath || page.BodyStatus != "matched" {
+						return nil, false, wordpress.ErrConflict
+					}
+					body = &wordpress.ReleaseBody{Contract: wordpress.BodyContract, Source: wordpress.Hash([]byte(before.Fields.Content))}
+				}
+			}
 			if err == nil && fields.Content == before.Fields.Content {
 				return nil, false, errWPReleaseUnchanged
 			}
@@ -197,13 +217,19 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 			return nil, false, wordpress.ErrConflict
 		}
 		fields = *parent.BeforeFields
+		if parent.Command.Body != nil {
+			if identity.Body != wordpress.BodyContract {
+				return nil, false, wordpress.ErrUnsupported
+			}
+			body = &wordpress.ReleaseBody{Contract: wordpress.BodyContract, Source: wordpress.Hash([]byte(before.Fields.Content))}
+		}
 	default:
 		return nil, false, wordpress.ErrUnsupported
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	op, err := tx.ReserveRelease(c, identity, a, action, before, fields, parentID)
+	op, err := tx.ReserveRelease(c, identity, a, action, before, fields, parentID, body)
 	if err != nil {
 		return nil, false, err
 	}

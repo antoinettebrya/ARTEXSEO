@@ -103,7 +103,7 @@ interface ReleaseWorkspace {
 }
 
 const releaseActions = ["publish_owned_draft", "update_published_post"];
-const releasePath = /^\/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?\/?$/;
+const releasePath = /^\/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?:\/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?)*\/?$/;
 const defaults: ReleaseSettings = {
   auto_publish_enabled: false,
   allowed_post_types: ["post"], allowed_paths: [], allowed_actions: ["publish_owned_draft"], allowed_statuses: ["publish"],

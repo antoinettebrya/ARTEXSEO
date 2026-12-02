@@ -5,6 +5,21 @@ defined('ABSPATH') || exit;
 // This disposable local site exercises Yoast's normal indexable writes.
 add_filter('Yoast\\WP\\SEO\\should_index_indexables', '__return_true');
 
+// Exercise the theme's semantic body wrapper without the default CSS markers.
+add_filter('render_block_core/post-content', static function (string $markup): string {
+    if (!is_singular('post') || get_post_field('post_name', get_queried_object_id()) !== 'r602-release') {
+        return $markup;
+    }
+    $html = new WP_HTML_Tag_Processor($markup);
+    if ($html->next_tag(array('class_name' => 'wp-block-post-content'))) {
+        $html->remove_class('wp-block-post-content');
+        $html->remove_class('entry-content');
+        $html->set_attribute('itemprop', 'articleBody');
+        return $html->get_updated_html();
+    }
+    return $markup;
+});
+
 // Simulate process loss at the boundary between the committed receipt and
 // the first post-processing attempt. Only the isolated fixture installs this.
 add_filter('query', static function (string $sql): string {

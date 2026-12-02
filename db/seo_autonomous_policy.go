@@ -180,9 +180,10 @@ type SEOOriginalBlock struct {
 }
 
 type SEOOriginalContent struct {
-	Title       string             `json:"title"`
-	Description string             `json:"description"`
-	Blocks      []SEOOriginalBlock `json:"blocks"`
+	Title             string             `json:"title"`
+	Description       string             `json:"description"`
+	Blocks            []SEOOriginalBlock `json:"blocks"`
+	WordPressBodyHash string             `json:"wordpress_body_sha256,omitempty"`
 }
 
 type SEOContentRun struct {
@@ -310,10 +311,11 @@ func originalSEOContent(raw []byte, target string) (*SEOOriginalContent, error) 
 		Response int    `json:"response_status"`
 		URL      string `json:"final_url"`
 		Content  struct {
-			Status    string             `json:"status"`
-			Truncated bool               `json:"truncated"`
-			Blocks    []SEOOriginalBlock `json:"blocks"`
-			Metadata  struct {
+			Status            string             `json:"status"`
+			Truncated         bool               `json:"truncated"`
+			Blocks            []SEOOriginalBlock `json:"blocks"`
+			WordPressBodyHash string             `json:"wordpress_body_sha256"`
+			Metadata          struct {
 				Title       string `json:"title"`
 				Description string `json:"description"`
 			} `json:"metadata"`
@@ -323,7 +325,11 @@ func originalSEOContent(raw []byte, target string) (*SEOOriginalContent, error) 
 		capture.Content.Status != "complete" || capture.Content.Truncated || len(capture.Content.Blocks) == 0 {
 		return nil, ErrSEOContentSource
 	}
-	content := &SEOOriginalContent{Title: capture.Content.Metadata.Title, Description: capture.Content.Metadata.Description, Blocks: capture.Content.Blocks}
+	if capture.Content.WordPressBodyHash != "" && !wordpress.ValidHash(capture.Content.WordPressBodyHash) {
+		return nil, ErrSEOContentSource
+	}
+	content := &SEOOriginalContent{Title: capture.Content.Metadata.Title, Description: capture.Content.Metadata.Description,
+		Blocks: capture.Content.Blocks, WordPressBodyHash: capture.Content.WordPressBodyHash}
 	snapshot, err := json.Marshal(content)
 	if err != nil || len(snapshot) > 20000 {
 		return nil, ErrSEOContentSource

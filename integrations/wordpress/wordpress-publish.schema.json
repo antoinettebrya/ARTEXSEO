@@ -19,13 +19,22 @@
     "path": {
       "type": "string",
       "maxLength": 161,
-      "pattern": "^/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?/?$"
+      "pattern": "^/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?:/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?)*/?(?![\\s\\S])"
     },
     "grant": {
       "$ref": "#/$defs/grant"
     },
     "parent_operation_id": {
       "$ref": "#/$defs/uuid"
+    },
+    "body": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["contract_version", "source_content_sha256"],
+      "properties": {
+        "contract_version": {"const": "WordPressBody@1"},
+        "source_content_sha256": {"$ref": "#/$defs/hash"}
+      }
     },
     "fields": {
       "type": "object",
@@ -56,6 +65,14 @@
     }
   },
   "allOf": [
+    {
+      "if": {"required": ["body"]},
+      "then": {
+        "properties": {
+          "grant": {"properties": {"allowed_action": {"enum": ["update_published_post", "restore_release_update"]}}}
+        }
+      }
+    },
     {
       "if": {
         "properties": {

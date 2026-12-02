@@ -104,6 +104,7 @@ wp user add-cap "$id" upload_files
 docker cp integrations/wordpress/artexseo-bridge "$prefix-wp:/var/www/html/wp-content/plugins/"
 check PHP_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/artexseo-bridge.php
 check PHP_release_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release.php
+check PHP_release_body_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-body.php
 check PHP_release_effects_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-effects.php
 wp plugin activate artexseo-bridge
 wp rewrite structure '/%postname%/'
@@ -221,11 +222,12 @@ release_user="$(wp user create fixture-release fixture-release@example.test --ro
 set_bridge_config "define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');
 define('ARTEXSEO_PILOT_USER_ID', $release_user);
 define('ARTEXSEO_BRIDGE_RELEASE_ENABLED', true);
-define('ARTEXSEO_BRIDGE_RELEASE_PATHS', array('/r504-release/', '/r504-workflow/', '/r601-revoked/'));
+define('ARTEXSEO_BRIDGE_RELEASE_PATHS', array('/r504-release/', '/r504-workflow/', '/r601-revoked/', '/guides/how-to/r602-release/', '/guides/how-to/r602-draft/'));
 define('ARTEXSEO_BRIDGE_RELEASE_RESTORE', true);"
 export ARTEX_WP_FIXTURE_RELEASE_PASSWORD="$fixture/release-password"
 export ARTEX_WP_FIXTURE_RELEASE_ADMIN="$fixture/release-admin"
 export ARTEX_WP_FIXTURE_RELEASE_COMMAND="$fixture/release-command.json"
+export ARTEX_WP_FIXTURE_BODY_COMMAND="$fixture/body-command.json"
 export ARTEX_WP_FIXTURE_RELEASE_REQUIRED=1
 if go test -json -race -p 1 -count=1 ./server -run '^TestWordPressR504$' > "$fixture/release-tests.json"; then
   go_result=0
@@ -235,6 +237,7 @@ fi
 python3 integrations/wordpress/test/go-results.py "$fixture/release-tests.json" "$results" "$go_result" v3
 check V3_Schema python3 integrations/wordpress/test/schema.py --schema v3
 check V3_generated_request python3 integrations/wordpress/test/schema.py --schema v3 "$ARTEX_WP_FIXTURE_RELEASE_COMMAND"
+check V3_structured_body_request python3 integrations/wordpress/test/schema.py --schema v3 "$ARTEX_WP_FIXTURE_BODY_COMMAND"
 
 # Count persisted Bridge mutations by protocol. Idempotent requests and the
 # seeded V1 historical receipt do not contribute to this acceptance total.

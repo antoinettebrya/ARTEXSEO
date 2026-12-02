@@ -311,6 +311,15 @@ func TestWordPressR504(t *testing.T) {
 		}
 		t.Log("isolated manual WordPress edit committed once")
 	})
+	t.Run("StructuredBodyAndDirectory", func(t *testing.T) {
+		wpFixtureCLI(t, "rewrite", "structure", "/guides/how-to/%postname%/")
+		defer wpFixtureCLI(t, "rewrite", "structure", "/%postname%/")
+		id, err = client.GetReleaseIdentity(t.Context(), conn.Profile.Identity)
+		if err != nil || len(id.Actions) != 4 || id.Body != wordpress.BodyContract {
+			t.Fatalf("directory contract discovery: %+v %v", id, err)
+		}
+		exerciseWPStructuredBody(t, client, id, command, send, read, assertRejected)
+	})
 }
 
 func verifyLocalizedPublicTypography(t *testing.T, client wordpress.Connector, identity wordpress.ReleaseIdentity, transport http.RoundTripper) {
