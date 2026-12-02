@@ -32,6 +32,7 @@ required = {
     "TestWordPressConnectorBoundary",
     "TestWordPressLedgerUpgradeRetainsConnectionAndHistory",
     "TestWordPressExecutionReadbackKeepsOriginalBytes",
+    "TestWordPressPublicBodyTypography",
     "TestWordPressR401",
     "TestWordPressR401/ApprovalVersion",
     "TestWordPressR401/ApprovalMembership",
@@ -51,10 +52,13 @@ if len(sys.argv) > 4 and sys.argv[4] == "v3":
     workflow = "TestWordPressR504/SharedWorkflowAndMonitoring"
     required = {"TestWordPressR504", workflow, workflow + "/LedgerIntegrity",
                 workflow + "/PeriodicPauseResumeAndCancel", workflow + "/FollowUpUpdateAndRecovery",
+                workflow + "/NativeTypographyEntersMonitoring", workflow + "/QuotaWaitRechecksExpiredEvidence",
+                workflow + "/FollowUpUpdateAndRecovery/DailyQuotaResumesAfterUTCReset",
                 workflow + "/LastMonitorRetryAndFairAdmission", workflow + "/ReservedConditionalRestore",
                 workflow + "/ManualDiagnosticRemainsReadOnly",
                 workflow + "/RevocationBlocksDraftContinuation",
                 "TestWordPressR504/DraftAndResponseRecovery",
+                "TestWordPressR504/LocalizedPublicTypography",
                 "TestWordPressR504/PermissionsPublishAndReplay", "TestWordPressR504/ConcurrentCASAndConditionalRestoration",
                 "TestWordPressR504/PermissionsPublishAndReplay/LifecycleAndPersistentCacheRecovery",
                 "TestWordPressR504/ManualEditBlocksStaleGrant"}

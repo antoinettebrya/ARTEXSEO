@@ -1,0 +1,87 @@
+package wordpress
+
+import (
+	"regexp"
+	"strings"
+
+	"golang.org/x/net/html"
+)
+
+func releaseBodyDigest(source string) string {
+	doc, err := html.Parse(strings.NewReader(source))
+	if err != nil {
+		return ""
+	}
+	blocks, ok := releaseBodyBlocks(doc)
+	if !ok || len(blocks) == 0 {
+		return ""
+	}
+	return Hash([]byte(strings.Join(blocks, "\x00")))
+}
+
+// wordpress-texturize-v1 projects standard typography from approved V3
+// paragraphs and headings. The observed digest retains its original format.
+func releaseTexturizedBodyDigest(source string) string {
+	var markup strings.Builder
+	tokens := html.NewTokenizer(strings.NewReader(source))
+	for kind := tokens.Next(); kind != html.ErrorToken; kind = tokens.Next() {
+		raw := string(tokens.Raw())
+		switch kind {
+		case html.StartTagToken, html.EndTagToken:
+			name, _ := tokens.TagName()
+			if string(name) != "p" && string(name) != "h2" && string(name) != "h3" {
+				return "" // Inline or dynamic blocks are outside the plain V3 rule.
+			}
+		case html.TextToken:
+			// Work before entity decoding, as wptexturize does. In particular
+			// the V3 writer escapes quotes and apostrophes as character entities.
+			raw = releaseTexturizeText(raw)
+		}
+		markup.WriteString(raw)
+	}
+	return releaseBodyDigest(markup.String())
+}
+
+var (
+	releaseTypography = strings.NewReplacer("...", "&#8230;", " (tm)", " &#8482;")
+	releaseTimes      = regexp.MustCompile(`\b(0[0-9.,]+|[1-9][0-9.,]*)x([0-9][0-9.,]*)\b`)
+)
+
+func releaseTexturizeText(text string) string {
+	text = releaseTypography.Replace(text)
+	text = strings.ReplaceAll(text, "---", "&#8212;")
+	var out strings.Builder
+	for start := 0; start < len(text); {
+		offset := strings.IndexByte(text[start:], '-')
+		if offset < 0 {
+			out.WriteString(text[start:])
+			break
+		}
+		i := start + offset
+		out.WriteString(text[start:i])
+		left := text[:i]
+		if strings.HasPrefix(text[i:], "--") && !strings.HasSuffix(left, "xn") {
+			start = i + 2
+			if releaseTypographyBoundary(left, text[start:]) {
+				out.WriteString("&#8212;")
+			} else {
+				out.WriteString("&#8211;")
+			}
+			continue
+		}
+		start = i + 1
+		if releaseTypographyBoundary(left, text[start:]) {
+			out.WriteString("&#8211;")
+		} else {
+			out.WriteByte('-')
+		}
+	}
+	return releaseTimes.ReplaceAllString(out.String(), "${1}&#215;${2}")
+}
+
+func releaseTypographyBoundary(left, right string) bool {
+	return (left == "" || strings.ContainsRune(" \t\n\r", rune(left[len(left)-1])) ||
+		strings.HasSuffix(left, "\u00a0") || strings.HasSuffix(left, "&nbsp;")) &&
+		(right == "" || strings.ContainsRune(" \t\n\r", rune(right[0])) ||
+			strings.HasPrefix(right, "\u00a0") || strings.HasPrefix(right, "&nbsp;"))
+}

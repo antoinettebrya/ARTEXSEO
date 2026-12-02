@@ -68,6 +68,7 @@ interface ReleaseRecovery {
 export interface ReleaseMonitorEntry {
   operation_id: string;
   hours_after: number;
+  observation_revision?: number;
   due_at: string;
   task_id?: string;
   next_task_id?: string;
@@ -255,7 +256,7 @@ export function ReleaseHistory({ releases, monitoring, origin, onAction, working
         <h3 className="text-sm font-medium">{t("Release monitoring")}</h3>
         <ul className="space-y-2 text-sm">
           {monitoring.map((item) => (
-            <li key={item.operation_id + "-" + item.hours_after} className="space-y-1 rounded border p-2">
+            <li key={`${item.operation_id}-${item.hours_after}-${item.observation_revision ?? 1}`} className="space-y-1 rounded border p-2">
               <div className="flex flex-wrap gap-x-2">
                 <span>{item.hours_after ? t("{hours} hours after release", { hours: item.hours_after }) : t("Immediate check")}</span>
                 <time dateTime={item.due_at}>{new Date(item.due_at).toLocaleString()}</time>

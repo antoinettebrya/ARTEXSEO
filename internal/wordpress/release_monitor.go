@@ -14,23 +14,24 @@ import (
 )
 
 type PublicPage struct {
-	URL           string    `json:"final_url"`
-	Status        int       `json:"http_status"`
-	Title         string    `json:"title"`
-	Canonical     string    `json:"canonical"`
-	Robots        string    `json:"robots"`
-	RobotsHeader  string    `json:"x_robots_tag"`
-	NoIndex       bool      `json:"noindex"`
-	MainFound     bool      `json:"main_content_found"`
-	BodyHash      string    `json:"body_hash,omitempty"`
-	ContentHash   string    `json:"content_blocks_hash,omitempty"`
-	BodyStatus    string    `json:"body_status,omitempty"`
-	BodyEmpty     bool      `json:"body_empty"`
-	Sitemap       string    `json:"sitemap"`
-	InternalPaths []string  `json:"internal_paths,omitempty"`
-	ObservedAt    time.Time `json:"observed_at"`
-	contentFound  bool
-	contentEmpty  bool
+	URL            string    `json:"final_url"`
+	Status         int       `json:"http_status"`
+	Title          string    `json:"title"`
+	Canonical      string    `json:"canonical"`
+	Robots         string    `json:"robots"`
+	RobotsHeader   string    `json:"x_robots_tag"`
+	NoIndex        bool      `json:"noindex"`
+	MainFound      bool      `json:"main_content_found"`
+	BodyHash       string    `json:"body_hash,omitempty"`
+	ContentHash    string    `json:"content_blocks_hash,omitempty"`
+	BodyStatus     string    `json:"body_status,omitempty"`
+	BodyComparison string    `json:"body_comparison,omitempty"`
+	BodyEmpty      bool      `json:"body_empty"`
+	Sitemap        string    `json:"sitemap"`
+	InternalPaths  []string  `json:"internal_paths,omitempty"`
+	ObservedAt     time.Time `json:"observed_at"`
+	contentFound   bool
+	contentEmpty   bool
 }
 
 func (c Connector) releasePublicURL(u *url.URL) bool {
@@ -179,21 +180,18 @@ func (c Connector) releaseHTML(doc *html.Node, base *url.URL, p *PublicPage) {
 // blocks. A theme without that container has no independently verifiable body.
 func (p *PublicPage) VerifyBody(expected string) {
 	p.BodyStatus = "unknown"
+	p.BodyComparison = "wordpress-texturize-v1"
 	if !p.contentFound {
 		return
 	}
-	doc, err := html.Parse(strings.NewReader(expected))
-	if err != nil {
-		return
-	}
-	blocks, ok := releaseBodyBlocks(doc)
-	if !ok || len(blocks) == 0 {
+	exact := releaseBodyDigest(expected)
+	if exact == "" {
 		return
 	}
 	switch {
 	case p.contentEmpty:
 		p.BodyStatus = "empty"
-	case p.ContentHash == Hash([]byte(strings.Join(blocks, "\x00"))):
+	case p.ContentHash == exact || p.ContentHash == releaseTexturizedBodyDigest(expected):
 		p.BodyStatus = "matched"
 	default:
 		p.BodyStatus = "stale"

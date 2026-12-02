@@ -185,6 +185,11 @@ VALUES($1,$2,$3,clock_timestamp()-INTERVAL '1 minute')`, site.ID, release.ID, ho
 		if err := tx.Commit(); err != nil {
 			t.Fatal(err)
 		}
+		if !t.Run("DailyQuotaResumesAfterUTCReset", func(t *testing.T) {
+			exerciseSEOReleaseDailyQuota(t, s, wp, base, schedule, call, monitorAt)
+		}) {
+			return
+		}
 
 		writeCount = wp.transport.posts.Load()
 		wp.transport.timeoutAfterCommit.Store(true)
@@ -284,6 +289,15 @@ WHERE site_id=$1 AND seo_task_id=$2 AND stage_type='release' AND revision=3 AND 
 		if wp.transport.posts.Load() != writeCount+1 {
 			t.Fatal("read-only automatic recovery repeated the committed POST")
 		}
+		schedule.Replan = true
+		if duplicate, err := pg.CreateReleaseMonitorTask(ctx, schedule); duplicate != nil || err != nil {
+			t.Fatalf("a scheduler replay recreated the completed replan: %v", err)
+		}
+		var replans int
+		if err := pg.QueryRowContext(ctx, `SELECT count(*) FROM seo.release_monitor_replans
+WHERE (site_id,operation_id)=($1,$2) AND task_id=$3`, site.ID, release.ID, followup.ID).Scan(&replans); err != nil || replans != 1 {
+			t.Fatalf("expected exactly one persisted replan for the verified update: %d %v", replans, err)
+		}
 		// Let the restored runtime finish the monitoring task it can admit
 		// immediately after the original release closes.
 		waitSEOAcceptance(t, "the restarted runtime to finish immediate monitoring", func() bool {
@@ -321,6 +335,11 @@ WHERE site_id=$1 AND seo_task_id=$2 AND stage_type='release' AND revision=3 AND 
 	}
 	if !t.Run("LastMonitorRetryAndFairAdmission", func(t *testing.T) {
 		exerciseSEORecoveryMonitoring(t, s, wp, site, taskDetail(initialTask), followup, taskDetail)
+	}) {
+		return
+	}
+	if !t.Run("QuotaWaitRechecksExpiredEvidence", func(t *testing.T) {
+		exerciseSEOExpiredQuotaWait(t, s, wp, site, owner, release, followup.Releases[0], taskDetail)
 	}) {
 		return
 	}

@@ -32,3 +32,5 @@ R5-01 接入共享任务和 DAG，R5-02 接入专业 Agent 和证据合同，R5-
 R5-05 完成 Go、Race、PostgreSQL、WordPress 和双尺寸 Chromium 的本地隔离验收。共享工作流能从研究与编辑运行到发布、回读及下一次优化。分支发布结果以验收提交的七项 GitHub Actions 为准。WRT-30 保持 **BLOCKED**，生产站点开通依赖专用站验收和独立授权。 [R5-05 验收记录](R5_05_ACCEPTANCE.md)
 
 R6-01 将发布结果对账、草稿续接、监控补采和条件恢复额度接入现有调度器。WordPress 生产放行仍依赖 WRT-30 专用站和独立授权。 [R6-01 恢复与发布完整性](R6_01_RECOVERY_AND_RELEASE_INTEGRITY.md)
+
+R6-01.1 兼容 WordPress 核心排版规则，将重规划候选的提案额度等待与传输错误退避分开，并在证据过期后追加只读观察版本。 [R6-01.1 排版与每日额度](R6_01_1_RENDERING_AND_DAILY_QUOTA.md)

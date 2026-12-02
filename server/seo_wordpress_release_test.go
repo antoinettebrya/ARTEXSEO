@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"os"
@@ -126,6 +127,11 @@ func TestWordPressR504(t *testing.T) {
 	t.Run("SharedWorkflowAndMonitoring", func(t *testing.T) {
 		testSEOAutonomousWorkflow(t, true, &seoReleaseWorkflowFixture{transport: transport, credential: credential})
 	})
+	if !t.Failed() {
+		t.Run("LocalizedPublicTypography", func(t *testing.T) {
+			verifyLocalizedPublicTypography(t, client, id, transport)
+		})
+	}
 	const paragraph = "<!-- wp:paragraph -->\n<p>%s</p>\n<!-- /wp:paragraph -->"
 	fields := func(status, text string) wordpress.ReleaseFields {
 		return wordpress.ReleaseFields{Title: "R5-04 isolated release", Content: strings.Replace(paragraph, "%s", text, 1), Status: status}
@@ -305,6 +311,41 @@ func TestWordPressR504(t *testing.T) {
 		}
 		t.Log("isolated manual WordPress edit committed once")
 	})
+}
+
+func verifyLocalizedPublicTypography(t *testing.T, client wordpress.Connector, identity wordpress.ReleaseIdentity, transport http.RoundTripper) {
+	t.Helper()
+	const path = "/r504-workflow/"
+	post, err := strconv.ParseInt(wpFixtureCLI(t, "post", "list", "--name=r504-workflow", "--post_type=post", "--format=ids"), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	object, err := client.ReadReleaseObject(t.Context(), identity, post, path)
+	if err != nil || !strings.Contains(object.Fields.Content, "Wait... 12x34 --") {
+		t.Fatalf("fixture lost its approved plain source: %v", err)
+	}
+	wpFixtureCLI(t, "option", "update", "WPLANG", "de_DE")
+	defer wpFixtureCLI(t, "option", "update", "WPLANG", "en_US")
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, wpFixtureOrigin+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reply.Body.Close()
+	raw, err := io.ReadAll(reply.Body)
+	rendered := html.UnescapeString(string(raw))
+	if err != nil || reply.StatusCode != 200 || !strings.Contains(rendered, `lang="de"`) ||
+		!strings.Contains(rendered, "Wait… 12×34 — A & B. 1990–1999 — Straße.") {
+		t.Fatalf("expected German WordPress to run its normal typography filters: HTTP %d, %v", reply.StatusCode, err)
+	}
+	page, err := client.ProbeReleasedPage(t.Context(), path, false)
+	page.VerifyBody(object.Fields.Content)
+	if err != nil || page.BodyStatus != "matched" || page.BodyComparison != "wordpress-texturize-v1" {
+		t.Fatalf("localized WordPress body verification: %+v, %v", page, err)
+	}
 }
 
 func wpFixtureCLI(t *testing.T, args ...string) string {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/internal/wordpress"
@@ -18,8 +19,11 @@ type SEOReleaseMonitorSchedule struct {
 	Operation string `json:"operation_id"`
 	Hours     int    `json:"hours_after"`
 	Path      string `json:"path"`
+	Revision  int    `json:"observation_revision,omitempty"`
 	Replan    bool   `json:"-"`
 }
+
+var ErrSEOReleaseMonitorNotDue = errors.New("release_monitor_not_due")
 
 type SEOReleaseMonitor struct {
 	SEOReleaseMonitorSchedule
@@ -57,30 +61,63 @@ VALUES($1,$2,$3,clock_timestamp()+$3::integer*INTERVAL '1 hour') ON CONFLICT DO 
 	return nil
 }
 
-func (d *DB) PendingReleaseMonitoring(ctx context.Context) ([]SEOReleaseMonitorSchedule, error) {
-	rows, err := d.QueryContext(ctx, `SELECT s.site_id,s.operation_id,s.hours_after,
-  op.target_path,obs.replan_ready IS TRUE
-FROM seo.release_monitor_schedules s
+// Both the scheduler and the site-locked admission transaction use this
+// selector. A due quota wait with expired evidence can only admit an observation.
+const seoReleaseMonitorCandidates = `FROM seo.release_monitor_schedules s
 JOIN seo.release_operations op ON (op.site_id,op.id)=(s.site_id,s.operation_id)
 JOIN seo.sites site ON site.id=s.site_id AND site.status='active'
-LEFT JOIN seo.release_monitor_runs run ON (run.site_id,run.operation_id,run.hours_after)=(s.site_id,s.operation_id,s.hours_after)
-LEFT JOIN seo.release_monitor_observations obs ON (obs.site_id,obs.operation_id,obs.hours_after)=(s.site_id,s.operation_id,s.hours_after)
+JOIN seo.tasks source ON (source.site_id,source.id)=(op.site_id,op.task_id)
+LEFT JOIN public.tasks source_task ON source_task.id=source.shared_task_id
 LEFT JOIN seo.release_monitor_replans next ON (next.site_id,next.operation_id)=(s.site_id,s.operation_id)
 LEFT JOIN LATERAL (
+ SELECT r.revision, task.status IS DISTINCT FROM 'done' OR task.paused OR
+        task.deleted_at IS NOT NULL OR task.archived_at IS NOT NULL AS stopped
+ FROM seo.release_monitor_runs r JOIN seo.tasks monitor ON (monitor.site_id,monitor.id)=(r.site_id,r.task_id)
+ LEFT JOIN public.tasks task ON task.id=monitor.shared_task_id
+ WHERE (r.site_id,r.operation_id,r.hours_after)=(s.site_id,s.operation_id,s.hours_after)
+ ORDER BY r.revision DESC LIMIT 1
+) run ON true
+LEFT JOIN LATERAL (
+ SELECT o.revision,o.replan_ready,o.observed_at>statement_timestamp()-INTERVAL '48 hours' AS fresh
+ FROM seo.release_monitor_observations o
+ WHERE (o.site_id,o.operation_id,o.hours_after)=(s.site_id,s.operation_id,s.hours_after)
+ ORDER BY o.revision DESC LIMIT 1
+) obs ON true
+LEFT JOIN LATERAL (
+ SELECT a.next_attempt_at, bool_or(a.reason='daily_quota') OVER () AS waited_for_quota
+ FROM seo.release_monitor_admission_attempts a
+ WHERE (a.site_id,a.operation_id,a.hours_after,a.revision)=(s.site_id,s.operation_id,s.hours_after,obs.revision)
+ AND a.replan ORDER BY a.attempt DESC LIMIT 1
+) wait ON true
+CROSS JOIN LATERAL (
+ SELECT obs.fresh IS TRUE AS replan, CASE
+ WHEN obs.revision IS NULL AND run.revision IS NULL THEN 1
+ WHEN obs.replan_ready AND next.task_id IS NULL AND COALESCE(run.revision,0)<=obs.revision
+     AND run.stopped IS NOT TRUE AND source_task.status='done'
+     AND NOT source_task.paused AND source_task.deleted_at IS NULL AND source_task.archived_at IS NULL
+     AND EXISTS (SELECT 1 FROM seo.release_policy_versions p WHERE p.site_id=s.site_id AND p.id=op.policy_id
+         AND p.revision=op.policy_revision AND NOT EXISTS (
+           SELECT 1 FROM seo.release_policy_versions later WHERE later.site_id=p.site_id AND later.revision>p.revision
+         ))
+ THEN CASE WHEN obs.fresh THEN obs.revision
+           WHEN wait.waited_for_quota AND wait.next_attempt_at<=statement_timestamp() THEN obs.revision+1 END
+ END AS revision
+) candidate
+LEFT JOIN LATERAL (
  SELECT recorded.attempt,recorded.next_attempt_at FROM seo.release_monitor_admission_attempts recorded
- WHERE (recorded.site_id,recorded.operation_id,recorded.hours_after,recorded.replan)=
-       (s.site_id,s.operation_id,s.hours_after,obs.replan_ready IS TRUE)
+ WHERE (recorded.site_id,recorded.operation_id,recorded.hours_after,recorded.revision,recorded.replan)=
+       (s.site_id,s.operation_id,s.hours_after,candidate.revision,candidate.replan)
  ORDER BY recorded.attempt DESC LIMIT 1
 ) retry ON true
-WHERE s.due_at<=clock_timestamp() AND NOT EXISTS (
+WHERE s.due_at<=statement_timestamp() AND candidate.revision IS NOT NULL
+ AND (retry.attempt IS NULL OR retry.next_attempt_at<=statement_timestamp())`
+
+func (d *DB) PendingReleaseMonitoring(ctx context.Context) ([]SEOReleaseMonitorSchedule, error) {
+	rows, err := d.QueryContext(ctx, `SELECT s.site_id,s.operation_id,s.hours_after,
+  op.target_path,candidate.revision,candidate.replan `+seoReleaseMonitorCandidates+`
+ AND NOT EXISTS (
  SELECT 1 FROM seo.tasks t WHERE t.site_id=s.site_id AND t.state IN ('queued','running')
-) AND ((obs.operation_id IS NULL AND run.task_id IS NULL)
-  OR (obs.replan_ready AND next.task_id IS NULL AND obs.observed_at>clock_timestamp()-INTERVAL '2 days'
-    AND EXISTS (SELECT 1 FROM seo.release_policy_versions p WHERE p.site_id=s.site_id AND p.id=op.policy_id
-       AND p.revision=op.policy_revision AND NOT EXISTS (
-          SELECT 1 FROM seo.release_policy_versions later WHERE later.site_id=p.site_id AND later.revision>p.revision
-       ))))
- AND (retry.attempt IS NULL OR retry.next_attempt_at<=clock_timestamp())
+)
 ORDER BY s.due_at,s.site_id,s.operation_id LIMIT 12`)
 	if err != nil {
 		return nil, err
@@ -89,7 +126,7 @@ ORDER BY s.due_at,s.site_id,s.operation_id LIMIT 12`)
 	var pending []SEOReleaseMonitorSchedule
 	for rows.Next() {
 		var s SEOReleaseMonitorSchedule
-		if err := rows.Scan(&s.Site, &s.Operation, &s.Hours, &s.Path, &s.Replan); err != nil {
+		if err := rows.Scan(&s.Site, &s.Operation, &s.Hours, &s.Path, &s.Revision, &s.Replan); err != nil {
 			return nil, err
 		}
 		pending = append(pending, s)
@@ -97,15 +134,19 @@ ORDER BY s.due_at,s.site_id,s.operation_id LIMIT 12`)
 	return pending, rows.Err()
 }
 
-func (d *DB) RecordReleaseMonitorAdmission(ctx context.Context, s SEOReleaseMonitorSchedule, reason string, wait time.Duration) error {
+func (d *DB) RecordReleaseMonitorAdmission(ctx context.Context, s SEOReleaseMonitorSchedule, reason string, wait time.Duration, reset *time.Time) error {
 	_, err := d.ExecContext(ctx, `WITH prior AS (
- SELECT COALESCE(max(attempt),0) AS attempt FROM seo.release_monitor_admission_attempts
- WHERE (site_id,operation_id,hours_after,replan)=($1,$2,$3,$4)
+ SELECT COALESCE(max(attempt),0) AS attempt,count(*) FILTER (WHERE reason<>'daily_quota') AS failures
+ FROM seo.release_monitor_admission_attempts
+ WHERE (site_id,operation_id,hours_after,revision,replan)=($1,$2,$3,$4,$5)
 )
-INSERT INTO seo.release_monitor_admission_attempts(site_id,operation_id,hours_after,replan,attempt,reason,next_attempt_at)
-SELECT $1,$2,$3,$4,attempt+1,$5,CASE WHEN $6::double precision>0 AND attempt<9
-  THEN clock_timestamp()+$6*(1 << least(attempt,3))*INTERVAL '1 second' END FROM prior
-ON CONFLICT DO NOTHING`, s.Site, s.Operation, s.Hours, s.Replan, reason, wait.Seconds())
+INSERT INTO seo.release_monitor_admission_attempts(site_id,operation_id,hours_after,revision,replan,attempt,reason,next_attempt_at)
+SELECT $1,$2,$3,$4,$5,attempt+1,$6,COALESCE($8::timestamptz,CASE WHEN $7::double precision>0 AND failures<9
+  THEN clock_timestamp()+$7*(1 << least(failures,3)::integer)*INTERVAL '1 second' END) FROM prior
+WHERE attempt=0 OR EXISTS (SELECT 1 FROM seo.release_monitor_admission_attempts a
+ WHERE (a.site_id,a.operation_id,a.hours_after,a.revision,a.replan,a.attempt)=($1,$2,$3,$4,$5,prior.attempt)
+ AND a.next_attempt_at<=clock_timestamp())
+ON CONFLICT DO NOTHING`, s.Site, s.Operation, s.Hours, max(s.Revision, 1), s.Replan, reason, wait.Seconds(), reset)
 	return err
 }
 
@@ -116,6 +157,10 @@ func (d *DB) CreateReleaseMonitorTask(ctx context.Context, s SEOReleaseMonitorSc
 		return nil, ErrSEOTaskInput
 	}
 	key := fmt.Sprintf("release-monitor-%s-%d", s.Operation, s.Hours)
+	s.Revision = max(s.Revision, 1)
+	if s.Revision > 1 {
+		key = fmt.Sprintf("%s-r%d", key, s.Revision)
+	}
 	request := SEOTaskRequest{SiteID: s.Site, Kind: SEOWorkflowKind, Paths: []string{s.Path},
 		Goal: "Observe the published WordPress page, verify its revision, and record search performance evidence."}
 	if s.Replan {
@@ -138,20 +183,16 @@ func verifySEOMonitorAdmission(ctx context.Context, q *sql.Tx, s *SEOReleaseMoni
 		return ErrSEOReleaseAuthority
 	}
 	var valid bool
-	err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seo.release_monitor_schedules schedule
-LEFT JOIN seo.release_monitor_observations o USING(site_id,operation_id,hours_after)
-WHERE (schedule.site_id,schedule.operation_id,schedule.hours_after)=($1,$2,$3) AND due_at<=clock_timestamp()
-  AND CASE WHEN $4 THEN o.replan_ready AND o.observed_at>clock_timestamp()-INTERVAL '2 days'
-     ELSE o.operation_id IS NULL AND NOT EXISTS (SELECT 1 FROM seo.release_monitor_runs run
-      WHERE (run.site_id,run.operation_id,run.hours_after)=(schedule.site_id,schedule.operation_id,schedule.hours_after)) END)`,
-		s.Site, s.Operation, s.Hours, s.Replan).Scan(&valid)
+	err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 `+seoReleaseMonitorCandidates+`
+ AND (s.site_id,s.operation_id,s.hours_after,candidate.revision,candidate.replan)=($1,$2,$3,$4,$5))`,
+		s.Site, s.Operation, s.Hours, s.Revision, s.Replan).Scan(&valid)
 	if err != nil {
 		return err
 	}
 	if !valid {
-		return ErrSEOReleaseAuthority
+		return ErrSEOReleaseMonitorNotDue
 	}
-	if !s.Replan {
+	if !s.Replan && s.Revision == 1 {
 		return nil
 	}
 
@@ -167,6 +208,15 @@ WHERE (schedule.site_id,schedule.operation_id,schedule.hours_after)=($1,$2,$3) A
 	if err := p.currentOwner(ctx, q); err != nil {
 		return err
 	}
+	editorial, err := x.AutonomousPolicy()
+	if err != nil {
+		return err
+	}
+	if editorial == nil || !editorial.Enabled || !slices.Contains(editorial.Settings.AllowedPaths, s.Path) ||
+		!slices.Contains(editorial.Settings.AllowedActions, seoUpdateBody) ||
+		!slices.Contains(editorial.Settings.AllowedLanguages, strings.ToLower(profile.Language)) {
+		return ErrSEOReleaseAuthority
+	}
 	latest, err := x.LatestReleaseOperation(op)
 	if err != nil {
 		return err
@@ -179,14 +229,17 @@ WHERE (schedule.site_id,schedule.operation_id,schedule.hours_after)=($1,$2,$3) A
 		c.Origin != profile.Origin {
 		return ErrSEOReleaseAuthority
 	}
+	if !s.Replan {
+		return nil // The new read-only observation checks the current object and archives fresh evidence.
+	}
 	_, page, version, err := currentContentPage(ctx, q, s.Site, s.Path, profile.Origin+s.Path)
 	if err != nil {
 		return err
 	}
 	// A newer page capture or manual edit cannot be used with a stale monitoring decision.
 	err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seo.release_monitor_observations
-WHERE (site_id,operation_id,hours_after)=($1,$2,$3) AND page_id=$4 AND page_version_id=$5)`,
-		s.Site, s.Operation, s.Hours, page, version).Scan(&valid)
+WHERE (site_id,operation_id,hours_after,revision)=($1,$2,$3,$4) AND page_id=$5 AND page_version_id=$6)`,
+		s.Site, s.Operation, s.Hours, s.Revision, page, version).Scan(&valid)
 	if err == nil && !valid {
 		err = ErrSEOReleaseAuthority
 	}
@@ -208,16 +261,16 @@ func (x *SEOBridgeTx) LatestReleaseOperation(op *SEOReleaseExecution) (bool, err
 
 func (d *DB) LoadSEOReleaseMonitor(ctx context.Context, site, task string) (SEOReleaseMonitorSchedule, error) {
 	s := SEOReleaseMonitorSchedule{Site: site}
-	err := d.QueryRowContext(ctx, `SELECT run.operation_id,run.hours_after,op.target_path
+	err := d.QueryRowContext(ctx, `SELECT run.operation_id,run.hours_after,op.target_path,run.revision
 FROM seo.release_monitor_runs run JOIN seo.release_operations op ON (op.site_id,op.id)=(run.site_id,run.operation_id)
-WHERE (run.site_id,run.task_id)=($1,$2)`, site, task).Scan(&s.Operation, &s.Hours, &s.Path)
+WHERE (run.site_id,run.task_id)=($1,$2)`, site, task).Scan(&s.Operation, &s.Hours, &s.Path, &s.Revision)
 	return s, err
 }
 
 func (x *SEOBridgeTx) ReleaseMonitorObservation(s SEOReleaseMonitorSchedule) (*SEOReleaseMonitor, error) {
 	var body []byte
 	err := x.q.QueryRowContext(x.ctx, `SELECT record FROM seo.release_monitor_observations
-WHERE (site_id,operation_id,hours_after)=($1,$2,$3)`, x.Site.ID, s.Operation, s.Hours).Scan(&body)
+WHERE (site_id,operation_id,hours_after,revision)=($1,$2,$3,$4)`, x.Site.ID, s.Operation, s.Hours, max(s.Revision, 1)).Scan(&body)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -234,6 +287,7 @@ func (x *SEOBridgeTx) RecordSEOReleaseMonitor(s SEOReleaseMonitor, original *SEO
 	}
 	var err error
 	var page, version string
+	s.Revision = max(s.Revision, 1)
 	if original != nil && s.Public != nil && s.WordPress != nil {
 		page, version, err = x.archiveMonitorPage(s, original)
 		if err != nil {
@@ -245,8 +299,8 @@ func (x *SEOBridgeTx) RecordSEOReleaseMonitor(s SEOReleaseMonitor, original *SEO
 		return err
 	}
 	_, err = x.q.ExecContext(x.ctx, `INSERT INTO seo.release_monitor_observations
-(site_id,operation_id,hours_after,observed_at,record,page_id,page_version_id,replan_ready)
-VALUES($1,$2,$3,$4,$5,NULLIF($6,''),NULLIF($7,''),$8)`, s.Site, s.Operation, s.Hours, s.At, record, page, version, s.ReplanReady)
+(site_id,operation_id,hours_after,revision,observed_at,record,page_id,page_version_id,replan_ready)
+VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,''),NULLIF($8,''),$9)`, s.Site, s.Operation, s.Hours, s.Revision, s.At, record, page, version, s.ReplanReady)
 	return err
 }
 

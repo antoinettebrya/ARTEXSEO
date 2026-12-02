@@ -193,6 +193,19 @@ check Read_persistent_object_cache wp eval 'if (wp_cache_get("persistent", "arte
 docker exec "$prefix-wp" mkdir -p /var/www/html/wp-content/mu-plugins
 docker cp integrations/wordpress/test/release-observer.php "$prefix-wp:/var/www/html/wp-content/mu-plugins/"
 check PHP_release_observer_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/mu-plugins/release-observer.php
+install_german_core_translations() {
+  local archive="$fixture/de_DE.zip"
+  curl --fail --silent --show-error --location --retry 3 --max-time 40 \
+    'https://downloads.wordpress.org/translation/core/7.1.5/de_DE.zip' --output "$archive" || return
+  test "$(openssl dgst -sha256 -r "$archive" | cut -d ' ' -f1)" = \
+    '8dac3d6215248a43050989b6eebb73f2cb4db10bc464e5783140a6760b87c0d1' || return 1
+  unzip -p "$archive" de_DE.mo > "$fixture/de_DE.mo" || return
+  docker exec "$prefix-wp" mkdir -p /var/www/html/wp-content/languages || return
+  docker cp "$fixture/de_DE.mo" "$prefix-wp:/var/www/html/wp-content/languages/" || return
+  wp eval 'wp_cache_delete(md5(WP_LANG_DIR . "/"), "translation_files");
+if (!in_array("de_DE", get_available_languages(), true)) { WP_CLI::error("Missing German translations"); }'
+}
+check German_core_translations install_german_core_translations
 {
   printf '#!/usr/bin/env bash\nset -euo pipefail\nprefix=%q\nwp_cli_image=%q\n' "$prefix" "$wp_cli_image"
   declare -f wp
@@ -225,6 +238,7 @@ check V3_generated_request python3 integrations/wordpress/test/schema.py --schem
 
 # Count persisted Bridge mutations by protocol. Idempotent requests and the
 # seeded V1 historical receipt do not contribute to this acceptance total.
+# shellcheck disable=SC2016
 wp eval '
 global $wpdb;
 $table = artexseo_bridge_table();

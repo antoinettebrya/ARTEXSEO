@@ -24,8 +24,8 @@ func (s *Server) scheduleSEOReleaseMonitoring(ctx context.Context) {
 		return
 	}
 	for _, item := range pending {
-		if item.Replan && currentWPReleasePilot().Site != item.Site {
-			_ = s.m.pg.RecordReleaseMonitorAdmission(ctx, item, "wrt30_blocked", 0)
+		if (item.Replan || item.Revision > 1) && currentWPReleasePilot().Site != item.Site {
+			_ = s.m.pg.RecordReleaseMonitorAdmission(ctx, item, "wrt30_blocked", 0, nil)
 			continue
 		}
 		s.concMu.Lock()
@@ -34,27 +34,29 @@ func (s *Server) scheduleSEOReleaseMonitoring(ctx context.Context) {
 			s.m.registerTask(task)
 		}
 		s.concMu.Unlock()
-		if err != nil && ctx.Err() == nil {
-			reason, delay := monitorAdmissionRetry(err)
-			if err := s.m.pg.RecordReleaseMonitorAdmission(ctx, item, reason, delay); err != nil && ctx.Err() == nil {
+		if err != nil && !errors.Is(err, db.ErrSEOReleaseMonitorNotDue) && ctx.Err() == nil {
+			reason, delay, reset := monitorAdmissionRetry(err)
+			if err := s.m.pg.RecordReleaseMonitorAdmission(ctx, item, reason, delay, reset); err != nil && ctx.Err() == nil {
 				log.Printf("[seo] could not record release monitoring admission for site %s: %v", item.Site, err)
 			}
 		}
 	}
 }
 
-func monitorAdmissionRetry(err error) (string, time.Duration) {
+func monitorAdmissionRetry(err error) (string, time.Duration, *time.Time) {
+	var quota *db.SEOProposalQuotaError
 	switch {
+	case errors.As(err, &quota):
+		return "daily_quota", 0, &quota.ResetAt
 	case errors.Is(err, db.ErrSEOTaskBusy), errors.Is(err, db.ErrSEOSitePaused):
-		return "site_unavailable", 30 * time.Second
-	case errors.Is(err, db.ErrSEOReleaseAuthority), errors.Is(err, db.ErrSEOTaskInput), errors.Is(err, db.ErrSEOTaskNotFound):
-		return "authority_changed", 0
-	case errors.Is(err, db.ErrSEOAutonomousQuota):
-		return "daily_quota", 15 * time.Minute
-	case errors.Is(err, db.ErrSEOModelUnavailable), errors.Is(err, db.ErrSEOModelIndependence), errors.Is(err, db.ErrSEOAutonomousPolicy):
-		return "monitor_followup_unavailable", 5 * time.Minute
+		return "site_unavailable", 30 * time.Second, nil
+	case errors.Is(err, db.ErrSEOReleaseAuthority), errors.Is(err, db.ErrSEOTaskInput), errors.Is(err, db.ErrSEOTaskNotFound),
+		errors.Is(err, db.ErrSEOAutonomousPolicy):
+		return "authority_changed", 0, nil
+	case errors.Is(err, db.ErrSEOModelUnavailable), errors.Is(err, db.ErrSEOModelIndependence):
+		return "monitor_followup_unavailable", 5 * time.Minute, nil
 	default:
-		return "monitor_admission_unavailable", time.Minute
+		return "monitor_admission_unavailable", time.Minute, nil
 	}
 }
 
@@ -186,8 +188,20 @@ func (s *Server) collectSEOReleaseMonitor(ctx context.Context, tx *db.SEOBridgeT
 	record.Sources = map[string]json.RawMessage{}
 	if evidence, err := pg.ReleaseSearchWindows(ctx, tx.Site.ID, target, op.Summary.Observed.At, record.At); err == nil && len(evidence) > 0 {
 		record.Sources["search_console_windows"], _ = json.Marshal(evidence)
-		record.DataStatus = "available"
-		record.ReplanReady = record.Hours >= 168 && public.Canonical == target && sustainedSEODecline(evidence)
+		fresh := true
+		if record.Revision > 1 {
+			previous := record.SEOReleaseMonitorSchedule
+			previous.Revision--
+			prior, err := tx.ReleaseMonitorObservation(previous)
+			if err != nil {
+				return nil, err
+			}
+			fresh = prior != nil && evidence[0].Captured.After(prior.At)
+		}
+		if fresh {
+			record.DataStatus = "available"
+			record.ReplanReady = record.Hours >= 168 && public.Canonical == target && sustainedSEODecline(evidence)
+		}
 	}
 	if evidence, err := pg.SEOWorkflowSearchConsole(ctx, tx.Site.ID, scope, record.At); err == nil {
 		record.Sources["search_console_queries"] = evidence

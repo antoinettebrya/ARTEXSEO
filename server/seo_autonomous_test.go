@@ -28,7 +28,7 @@ func editorialTestDraft(input db.SEOEditorialInput, revised bool) db.SEOArticleD
 		Brief: "Explain the evidence in this test capture", Title: "Captured topic", Description: "Scope of the captured topic",
 		H1: "Captured topic", Intent: "informational", Keywords: []string{"captured topic"}, Schema: []string{"Article"},
 		Sections: []db.SEOArticleSection{
-			{Level: 2, Heading: "Overview", Paragraphs: []string{"The capture describes the topic."}},
+			{Level: 2, Heading: "Overview", Paragraphs: []string{"The capture describes the topic. Wait... 12x34 -- A & B. 1990--1999 --- Straße."}},
 			{Level: 2, Heading: "Details", Paragraphs: []string{"Review the stored evidence before drawing conclusions."}},
 		},
 		FAQ:       []db.SEOArticleFAQ{},
@@ -433,6 +433,17 @@ WHERE op.site_id=$1 AND op.task_id=$2 AND op.action='create_reviewed_draft'`, si
 			if _, err := pg.ReleaseSearchWindows(ctx, site.ID, site.Origin+newPath, releaseOutput.Observed.At, time.Now().UTC()); err != nil {
 				t.Fatal(err)
 			}
+			t.Run("NativeTypographyEntersMonitoring", func(t *testing.T) {
+				if releaseOutput.Public == nil || releaseOutput.Public.BodyComparison != "wordpress-texturize-v1" ||
+					releaseOutput.Public.BodyStatus != "matched" {
+					t.Fatalf("native typography did not verify the published page: %+v", releaseOutput.Public)
+				}
+				var checks int
+				if err := pg.QueryRowContext(ctx, `SELECT count(*) FROM seo.release_execution_events
+WHERE (site_id,operation_id)=($1,$2) AND event IN ('readback_pending','delivery_unknown')`, site.ID, releaseOutput.ID).Scan(&checks); err != nil || checks != 0 {
+					t.Fatalf("native typography consumed a publish recovery attempt: %d %v", checks, err)
+				}
+			})
 			s.scheduleSEOReleaseMonitoring(ctx)
 			s.reconcileConcurrency()
 			deadline := time.Now().Add(20 * time.Second)

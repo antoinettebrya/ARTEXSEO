@@ -67,3 +67,5 @@ R5-04 追加 Bridge V3 发布、回执和独立回读，以及专用账号、机
 R5-05 在固定的 WordPress、PHP、MariaDB 和 PostgreSQL 隔离环境通过真实草稿创建、发布、同对象正文更新、独立回读、丢失响应对账及人工编辑冲突验收。原 `wordpress` 作业同时要求 V2、V3 和双尺寸 Chromium 用例取得实际结果。写入计数来自远端事务回执及两次隔离原生 REST 编辑。WRT-30 保持 **BLOCKED**，外部写入 **0 次**。 [R5-05 验收记录](R5_05_ACCEPTANCE.md)
 
 R6-01 通过已持久化的发送证据和原 Intent 追加重试阶段。Bridge 3.1 将内容事务与可恢复的分类、缓存和保存生命周期处理联系起来，发布验证增加独立公网正文比较。 [R6-01 调用链与验证边界](R6_01_RECOVERY_AND_RELEASE_INTEGRITY.md)
+
+R6-01.1 的公网比较保留原摘要，并记录 `wordpress-texturize-v1`，以兼容 WordPress 默认的有限排版转换。监控重规划的每日额度等待按 UTC 重置，过期证据在原任务运行器内只读复查。 [R6-01.1 排版与额度合同](R6_01_1_RENDERING_AND_DAILY_QUOTA.md)

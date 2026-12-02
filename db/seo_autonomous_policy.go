@@ -201,7 +201,15 @@ type SEOContentRun struct {
 	ReleasePolicy *SEOReleasePolicy   `json:"release_policy,omitempty"`
 }
 
-const seoUTCDay = "(date_trunc('day',clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')"
+const seoUTCDay = "date_trunc('day',statement_timestamp(),'UTC')"
+
+// SEOProposalQuotaError carries the reset for the UTC day actually checked.
+// Recording the wait after midnight still refers to the exhausted day.
+type SEOProposalQuotaError struct{ ResetAt time.Time }
+
+func (e *SEOProposalQuotaError) Error() string { return ErrSEOAutonomousQuota.Error() }
+
+func (e *SEOProposalQuotaError) Unwrap() error { return ErrSEOAutonomousQuota }
 
 func admitSEOContent(ctx context.Context, tx *sql.Tx, profile SEOSiteProfile, paths []string, request SEOContentRequest) (*SEOContentRun, error) {
 	p, err := readAutonomousPolicy(ctx, tx, profile.ID)
@@ -228,11 +236,13 @@ func admitSEOContent(ctx context.Context, tx *sql.Tx, profile SEOSiteProfile, pa
 		return nil, ErrSEOAutonomousPolicy
 	}
 	var proposals int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM seo.autonomous_content_runs WHERE site_id=$1 AND created_at>=`+seoUTCDay, profile.ID).Scan(&proposals); err != nil {
+	var reset time.Time
+	if err := tx.QueryRowContext(ctx, `SELECT count(*), `+seoUTCDay+`+INTERVAL '24 hours'
+FROM seo.autonomous_content_runs WHERE site_id=$1 AND created_at>=`+seoUTCDay, profile.ID).Scan(&proposals, &reset); err != nil {
 		return nil, err
 	}
 	if proposals >= p.Settings.MaxDailyProposals {
-		return nil, ErrSEOAutonomousQuota
+		return nil, &SEOProposalQuotaError{ResetAt: reset}
 	}
 	run := &SEOContentRun{ProposalID: uuid.NewString(), SiteID: profile.ID, SEOContentRequest: request,
 		TargetURL: profile.Origin + request.TargetPath, Market: profile.Market, ContentType: "article", Action: action, Policy: *p}

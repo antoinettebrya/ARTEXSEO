@@ -304,14 +304,14 @@ VALUES ($1,$2,$3,$10,'queued',1,now(),now(),
 			err = insertSEOWorkflowStage(ctx, tx, request.SiteID, id, shared.ID, shared.ExplorationID, intentID,
 				SEOMonitorStage, 1, 1, spec, SEOModelSnapshot{})
 			if err == nil {
-				_, err = tx.ExecContext(ctx, `INSERT INTO seo.release_monitor_runs(site_id,task_id,operation_id,hours_after)
-VALUES($1,$2,$3,$4)`, request.SiteID, id, monitor.Operation, monitor.Hours)
+				_, err = tx.ExecContext(ctx, `INSERT INTO seo.release_monitor_runs(site_id,task_id,operation_id,hours_after,revision)
+VALUES($1,$2,$3,$4,$5)`, request.SiteID, id, monitor.Operation, monitor.Hours, monitor.Revision)
 			}
 		} else {
 			err = seedSEOWorkflow(ctx, tx, request.SiteID, id, shared, intentID, paths, models)
 			if err == nil && monitor != nil {
-				_, err = tx.ExecContext(ctx, `INSERT INTO seo.release_monitor_replans(site_id,operation_id,hours_after,task_id)
-VALUES($1,$2,$3,$4)`, request.SiteID, monitor.Operation, monitor.Hours, id)
+				_, err = tx.ExecContext(ctx, `INSERT INTO seo.release_monitor_replans(site_id,operation_id,hours_after,observation_revision,task_id)
+VALUES($1,$2,$3,$4,$5)`, request.SiteID, monitor.Operation, monitor.Hours, monitor.Revision, id)
 			}
 		}
 		if err != nil {

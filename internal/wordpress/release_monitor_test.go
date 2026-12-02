@@ -92,3 +92,43 @@ func TestWordPressApprovedPublicBody(t *testing.T) {
 		})
 	}
 }
+
+func TestWordPressPublicBodyTypography(t *testing.T) {
+	const approved = `<h2>Wait...</h2><p>A &amp; B -- check 12x34 and 1990--1999.</p><p>Keep &#34;Straße&#34; &#39;intact&#39; --- yes - now (tm). Keep 0x12, Ax34 and xn--domain.</p>`
+	const rendered = `<h2>Wait&#8230;</h2><p>A&nbsp;&amp; B &mdash; check 12&times;34 and 1990&ndash;1999.</p><p>Keep &quot;Straße&quot; 'intact' — yes – now ™. Keep 0x12, Ax34 and xn--domain.</p>`
+	base, err := url.Parse("https://site.example/article/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, source, public, want string }{
+		{"core typography", approved, rendered, "matched"},
+		{"unchanged renderer", approved, approved, "matched"},
+		{"missing word", approved, strings.Replace(rendered, "check ", "", 1), "stale"},
+		{"different digit", approved, strings.Replace(rendered, "12&times;34", "12&times;35", 1), "stale"},
+		{"changed punctuation", approved, strings.Replace(rendered, "Wait&#8230;", "Wait!", 1), "stale"},
+		{"changed case", approved, strings.Replace(rendered, "check", "Check", 1), "stale"},
+		{"replaced block", approved, strings.Replace(rendered, "Keep &quot;Straße&quot;", "Try this", 1), "stale"},
+		{"reordered blocks", approved, strings.TrimPrefix(rendered, "<h2>Wait&#8230;</h2>") + "<h2>Wait&#8230;</h2>", "stale"},
+		{"changed block type", approved, strings.ReplaceAll(rendered, "h2>", "h3>"), "stale"},
+		{"hex notation", approved, strings.Replace(rendered, "0x12", "0×12", 1), "stale"},
+		{"letters surrounding x", approved, strings.Replace(rendered, "Ax34", "A×34", 1), "stale"},
+		{"reverse substitutions", rendered, approved, "stale"},
+		{"entity encoded dots", `<p>Wait&#46;&#46;&#46;</p>`, `<p>Wait…</p>`, "stale"},
+		{"non-plain approved block", `<p><code>Wait...</code></p>`, `<p><code>Wait…</code></p>`, "stale"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, err := html.Parse(strings.NewReader(`<div class="entry-content">` + tc.public + `</div>`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var observation PublicPage
+			(Connector{}).releaseHTML(doc, base, &observation)
+			hash := observation.ContentHash
+			observation.VerifyBody(tc.source)
+			if observation.BodyStatus != tc.want || observation.BodyComparison != "wordpress-texturize-v1" || observation.ContentHash != hash {
+				t.Fatalf("comparison=%s status=%s digest=%s, want %s with original digest", observation.BodyComparison,
+					observation.BodyStatus, observation.ContentHash, tc.want)
+			}
+		})
+	}
+}
