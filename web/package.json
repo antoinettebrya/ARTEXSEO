@@ -21,7 +21,8 @@
     "test:i18n": "node scripts/check-i18n.mjs && node --test scripts/i18n.test.mjs scripts/seo-navigation.test.mjs",
     "test:bash": "node --test src/lib/bash-exit-status.test.mjs",
     "test:sse": "node --test scripts/sse.test.mjs",
-    "test:auth": "node --test scripts/auth.test.mjs"
+    "test:auth": "node --test scripts/auth.test.mjs",
+    "test:seo-workflow": "node --experimental-strip-types --test scripts/seo-workflow.test.mjs"
   },
   "lint-staged": {
     "*.{js,ts,jsx,tsx}": [

@@ -91,7 +91,11 @@ func (d *DB) RecordSEOToolResult(ctx context.Context, sharedTask, intent int64, 
 	_, err := d.ExecContext(ctx, `INSERT INTO seo.tool_invocations(id, site_id, task_id, started_at, record)
 SELECT gen_random_uuid()::text, site_id, id, $5,
        jsonb_build_object('tool_key', $3::text, 'status', $4::text, 'shared_intent_id', $2::bigint)
-FROM seo.tasks WHERE shared_task_id=$1 AND shared_intent_id=$2`, sharedTask, intent, name, state, started)
+FROM seo.tasks seo WHERE seo.shared_task_id=$1 AND (
+    seo.kind='analysis' AND seo.shared_intent_id=$2 OR
+    seo.kind='workflow' AND EXISTS (SELECT 1 FROM seo.task_stages stage
+        WHERE stage.shared_task_id=$1 AND stage.shared_intent_id=$2 AND stage.current_attempt)
+)`, sharedTask, intent, name, state, started)
 	return err
 }
 

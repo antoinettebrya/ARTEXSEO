@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -1362,12 +1363,18 @@ func (s *ExplorationStore) ClaimIntent(id int64, owner string) (bool, error) {
 // starts its lease (last_heartbeat_at) in the same statement; the claimer must
 // present the token to HeartbeatIntentClaim and to the SettleIntentClaim* writes.
 func (s *ExplorationStore) ClaimIntentToken(id int64, owner string) (string, error) {
+	return claimOpenIntent(context.Background(), s.db, s.expID, id, owner)
+}
+
+func claimOpenIntent(ctx context.Context, executor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, explorationID, id int64, owner string) (string, error) {
 	token, err := newUnclaimToken()
 	if err != nil {
 		return "", err
 	}
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='running', owner=$1, unclaim_token=$4, last_heartbeat_at=now()
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id, s.expID, token)
+	res, err := executor.ExecContext(ctx, `UPDATE exploration_nodes SET state='running', owner=$1, unclaim_token=$4, last_heartbeat_at=now()
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id, explorationID, token)
 	if err != nil {
 		return "", err
 	}

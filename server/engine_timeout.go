@@ -221,6 +221,16 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 			}
 			continue
 		}
+		if t.Domain == db.TaskDomainSEO {
+			expired, err := e.expireSEOWorkflow(ctx, t)
+			if err != nil && ctx.Err() == nil {
+				log.Printf("[seo] task %s deadline: %v", t.ID, err)
+			}
+			if expired || sleepCtx(ctx, deadlinePollInterval) {
+				return
+			}
+			continue
+		}
 		e.settleTask(ctx, t, false)
 		return
 	}

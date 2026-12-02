@@ -81,3 +81,17 @@ R2 Worker 用共享任务和阶段 ID 读取已有不可变模型快照及站点
 ## R4-01 WordPress 执行
 
 R3 当前只开放 `seo_planning` 路径。SEO 站点任务仍关联 `public.tasks`，模型快照与现有租约继续由共享运行器维护。R4-01 从已有 `Approval@1` 数据执行经过独立 QA、个人批准和站点授权的操作。WordPress 执行以审批的 `qa_task_id` 绑定站点任务，有共享任务映射的记录在派发前锁定并核验 `public.tasks`。Execution Engine 使用原审批事件、成员会话、CMS 执行租约和 fence。执行结果不明时，由同一域 API 对账。 [WordPress 接口与验证](07_WORDPRESS_BRIDGE_STANDARD.md)
+
+## R5-01 只读工作流
+
+`workflow` 与原 `analysis` 共享站点校验、幂等受理、顶层 `public.tasks` 和队列。追加迁移 `0031_shared_workflow.sql` 保留旧任务映射，记录同一顶层任务的阶段、共享 Intent、依赖、历史尝试、输入输出摘要及角色模型快照。
+
+Master 使用 ARTEX MainAgent 的受限阶段入口理解目标，Planner 使用同一 Agent 会话机制输出严格 JSON 合同。服务端验证角色、路径、预算和依赖以及环路后，在同一事务中登记专业阶段。Research、Keyword、Technical 使用同一个共享 Worker，按当前角色从 Agent Registry 装配技能和工具。Engine 根据依赖领取 Intent，继续使用原心跳、租约和 fence。主控汇总各阶段的可引用结果和证据缺口。
+
+角色工具在模型调用前通过 Shared Assembly 读取并保存证据。站点配置和页面版本限定受理范围及捕获时间。GSC 仅查询已连接属性在获准路径上的历史数据。DataForSEO 仅复用已验证连接与同站记录中可对应这些查询的历史指标。MCP 沿用站点连接、发现结果和角色可见性，仅调用已授权的摘要合同。证据不足时保存缺口。后续阶段接入实时数据链、内容提案及外部执行。
+
+启用沿用 `ARTEX_SEO_SHARED_TASKS=1`。原 LLM Profile 页面绑定 `seo_master`、`seo_planner` 及至少一个支持的专业角色。受理时冻结已绑定角色的原 Profile 修订及备选。模型健康、速率限制和用量记录沿用原设施，阶段账本记录派发版本和冻结费率下的成本。默认任务额度为 120000 Token、20 分钟，每阶段最多 10000 Token、60 秒。单任务使用最多三个已配置的共享 Worker。
+
+暂停和恢复沿用原控制，取消及超时撤销未完成的 Intent。明确失败可重试为新阶段尝试，主控请求重新规划时由操作者发起下一图版本，保留原阶段及已完成的分析。模型派发结果未知时保留未确认状态及预算记录，停止重复发送。只读成员沿用站点查询权限，创建和控制沿用工作空间操作者权限。
+
+任务页 `/function/tasks` 支持提交工作流和分析任务、查看依赖与真实阶段结果、模型用量、证据来源和失败原因。R5-01 的自动化用例留到 R5-05 执行。WRT-30 保持 BLOCKED，外部 WordPress 写入仍需单独授权。

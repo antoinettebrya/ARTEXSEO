@@ -1,0 +1,196 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"slices"
+)
+
+func (d *DB) getSEOWorkflowView(ctx context.Context, task *SEOSharedTask) (*SEOWorkflowView, error) {
+	rows, err := d.QueryContext(ctx, `SELECT `+workflowStageColumns+`,seo.workflow_revision
+FROM seo.task_stages stage JOIN seo.tasks seo ON seo.shared_task_id=stage.shared_task_id
+WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.stage_key,stage.revision`, task.SiteID, task.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	view := &SEOWorkflowView{Stages: []SEOWorkflowStage{}}
+	var hasUnknown, hasFailure, needsReplan bool
+	for rows.Next() {
+		stage, input, err := scanSEOWorkflowStage(rows, &view.Revision)
+		if err != nil {
+			return nil, err
+		}
+		if input != nil {
+			stage.Tools = input.Tools
+			for i := range stage.Tools {
+				stage.Tools[i].Data = nil
+			}
+			for name := range input.Skills {
+				stage.Skills = append(stage.Skills, name)
+			}
+			slices.Sort(stage.Skills)
+		}
+		if stage.Output != nil {
+			usage := stage.Output.Usage
+			view.Usage.InputTokens += usage.InputTokens
+			view.Usage.OutputTokens += usage.OutputTokens
+			view.Usage.CacheReadTokens += usage.CacheReadTokens
+			view.Usage.CacheWriteTokens += usage.CacheWriteTokens
+			if usage.CostEUR != nil {
+				if view.Usage.CostEUR == nil {
+					view.Usage.CostEUR = new(float64)
+				}
+				*view.Usage.CostEUR += *usage.CostEUR
+			}
+		}
+		if stage.Current {
+			hasUnknown = hasUnknown || stage.State == "unknown"
+			hasFailure = hasFailure || stage.State == "failed"
+			if stage.Type == "summary" && stage.State == "succeeded" && stage.Output != nil {
+				view.Report = stage.Output.Result
+				needsReplan = stage.Output.NeedsReplan
+			}
+		}
+		view.Stages = append(view.Stages, stage)
+	}
+	switch {
+	case hasUnknown:
+		view.Recovery = "model_delivery_unknown"
+	case task.State == "failed" || task.State == "completed":
+		// Terminal tasks have no recovery actions.
+	case hasFailure:
+		view.Recovery = "stage_failed"
+	case needsReplan:
+		view.Recovery = "replan_requested"
+	}
+	return view, rows.Err()
+}
+
+// ReviseSEOWorkflow changes the graph only at a quiescent boundary. It never
+// retries an uncertain dispatch, changes a completed stage, or creates a new
+// top-level task. The shared scheduler retains ownership of pause and resume.
+func (d *DB) ReviseSEOWorkflow(ctx context.Context, site, task string, shared int64, action, stageID string, expected int) error {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	w, err := lockSEOWorkflow(ctx, tx, shared)
+	if err != nil {
+		return err
+	}
+	if w.site != site || w.task != task {
+		return ErrSEOTaskNotFound
+	}
+	if w.generation != expected || w.status != "running" || w.queued || w.due {
+		return ErrSEOTaskInactive
+	}
+	var active, unsettled, needsAction bool
+	err = tx.QueryRowContext(ctx, `SELECT site.status='active',
+EXISTS(SELECT 1 FROM seo.task_stages WHERE shared_task_id=$2 AND current_attempt AND state IN ('running','unknown')),
+EXISTS(SELECT 1 FROM seo.task_stages WHERE shared_task_id=$2 AND current_attempt
+       AND (state='failed' OR output_snapshot->>'needs_replan'='true'))
+FROM seo.sites site WHERE id=$1 FOR SHARE`, site, shared).Scan(&active, &unsettled, &needsAction)
+	if err != nil {
+		return err
+	}
+	if !active {
+		return ErrSEOSitePaused
+	}
+	if unsettled || !needsAction {
+		return ErrSEOTaskInactive
+	}
+	switch action {
+	case "retry_stage":
+		err = retrySEOWorkflowStage(ctx, tx, w, stageID)
+	case "replan":
+		err = replanSEOWorkflow(ctx, tx, w)
+	default:
+		err = ErrSEOTaskInput
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func retrySEOWorkflowStage(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, stageID string) error {
+	if !seoWorkflowUUID.MatchString(stageID) {
+		return ErrSEOTaskInput
+	}
+	old, _, err := scanSEOWorkflowStage(tx.QueryRowContext(ctx, `SELECT `+workflowStageColumns+` FROM seo.task_stages stage
+WHERE stage.shared_task_id=$1 AND stage.id=$2 AND stage.current_attempt AND stage.state='failed' AND stage.revision<3
+FOR UPDATE`, w.shared, stageID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrSEOTaskInactive
+	}
+	if err != nil {
+		return err
+	}
+	if old.Model == nil || old.Output == nil || old.Output.Error == "task_budget_exhausted" {
+		return ErrSEOTaskInactive
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE seo.task_stages SET current_attempt=false WHERE id=$1`, old.ID); err != nil {
+		return err
+	}
+	return insertSEOWorkflowStage(ctx, tx, w.site, w.task, w.shared, w.exploration, 0,
+		old.Type, old.Generation, old.Revision+1, old.Definition, *old.Model)
+}
+
+func replanSEOWorkflow(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow) error {
+	if w.generation >= 3 {
+		return ErrSEOTaskInactive
+	}
+	var modelsJSON, record []byte
+	if err := tx.QueryRowContext(ctx, `SELECT workflow_models,record FROM seo.tasks WHERE shared_task_id=$1`,
+		w.shared).Scan(&modelsJSON, &record); err != nil {
+		return err
+	}
+	var models map[string]SEOModelSnapshot
+	var task SEOTaskDetails
+	if err := json.Unmarshal(modelsJSON, &models); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(record, &task); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT stage_key FROM seo.task_stages WHERE shared_task_id=$1 AND current_attempt
+AND state='succeeded' AND stage_type IN ('master','specialist') ORDER BY stage_key`, w.shared)
+	if err != nil {
+		return err
+	}
+	var dependencies []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			rows.Close()
+			return err
+		}
+		dependencies = append(dependencies, key)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(dependencies, "master") {
+		return ErrSEOTaskInactive
+	}
+	if err := stopSEOWorkflowStages(ctx, tx, w.shared, w.exploration, "superseded"); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE seo.task_stages SET current_attempt=false
+WHERE shared_task_id=$1 AND current_attempt AND (state<>'succeeded' OR stage_type IN ('plan','summary'))`, w.shared); err != nil {
+		return err
+	}
+	generation := w.generation + 1
+	if _, err := tx.ExecContext(ctx, `UPDATE seo.tasks SET workflow_revision=$2 WHERE shared_task_id=$1`, w.shared, generation); err != nil {
+		return err
+	}
+	plan := workflowSystemStage("plan", SEOPlanningRole, "Replan work around completed stages and missing evidence",
+		task.Scope.Paths, generation, dependencies)
+	return insertSEOWorkflowStage(ctx, tx, w.site, w.task, w.shared, w.exploration, 0, "plan", generation, 1, plan, models[plan.Role])
+}

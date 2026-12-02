@@ -1,0 +1,210 @@
+"use client";
+
+import { useState } from "react";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { t } from "@/i18n";
+
+import { stageColumns } from "./workflow-graph";
+
+interface Usage {
+  input_tokens: number;
+  output_tokens: number;
+  cost_eur?: number;
+}
+
+interface Result {
+  summary?: string;
+  objectives?: string[];
+  roles?: string[];
+  observations?: { path: string; text: string; evidence_ids: string[] }[];
+  recommendations?: string[];
+  gaps?: string[];
+}
+
+interface WorkflowStage {
+  id: string;
+  key: string;
+  role: string;
+  type: string;
+  state: string;
+  graph_revision: number;
+  revision: number;
+  current_attempt: boolean;
+  depends_on: string[];
+  definition: { purpose: string; acceptance: string; paths: string[] };
+  output?: { result?: Result; error?: string; usage: Usage };
+  tools?: { name: string; status: string; evidence_id?: string; paths?: string[] }[];
+  skills?: string[];
+  dispatched_model?: { model: string; provider: string; profile_id: number; profile_revision: number };
+  budget_snapshot: { stage_tokens: number; task_tokens: number };
+}
+
+export interface Workflow {
+  revision: number;
+  stages: WorkflowStage[];
+  usage: Usage;
+  report?: Result;
+  recovery?: string;
+}
+
+function ResultText({ result }: { result: Result }) {
+  return (
+    <div className="space-y-3 text-sm">
+      {result.summary && <p className="whitespace-pre-wrap break-words">{result.summary}</p>}
+      {result.roles?.length ? <p className="break-words">{result.roles.map((role) => t(role)).join(", ")}</p> : null}
+      {result.observations?.length ? (
+        <ul className="space-y-2">
+          {result.observations.map((item, index) => (
+            <li className="break-words" key={index}>
+              <code className="mr-2">{item.path}</code>{item.text}
+              <div className="break-all text-xs text-muted-foreground">{item.evidence_ids.join(" · ")}</div>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {([
+        ["Objectives", result.objectives],
+        ["Recommendations", result.recommendations],
+        ["Missing evidence", result.gaps],
+      ] as const).map(([label, items]) => items?.length ? (
+        <div key={label}>
+          <p className="font-medium">{t(label)}</p>
+          <ul className="ml-5 list-disc">
+            {items.map((item, index) => <li className="break-words" key={index}>{item}</li>)}
+          </ul>
+        </div>
+      ) : null)}
+    </div>
+  );
+}
+
+function stageState(stage: WorkflowStage, byKey: Map<string, WorkflowStage>) {
+  if (stage.state !== "waiting") return stage.state;
+  return stage.depends_on.some((dependency) => byKey.get(dependency)?.state !== "succeeded")
+    ? "Waiting for dependencies"
+    : "Ready to run";
+}
+
+export function WorkflowDetails({
+  workflow,
+  canControl,
+  working,
+  onControl,
+}: {
+  workflow: Workflow;
+  canControl: boolean;
+  working: boolean;
+  onControl: (action: "retry_stage" | "replan", stage?: string) => void;
+}) {
+  const [selection, setSelection] = useState("");
+  const stages = workflow.stages.filter((stage) => stage.current_attempt);
+  const history = workflow.stages.filter((stage) => !stage.current_attempt);
+  const active = stages.find((stage) => stage.state === "running");
+  const selected = workflow.stages.find((stage) => stage.id === selection) ?? active ?? stages.find((stage) => stage.state === "failed") ?? stages[0];
+  const byKey = new Map(stages.map((stage) => [stage.key, stage]));
+  const columns = stageColumns(stages);
+  const completed = stages.filter((stage) => stage.state === "succeeded").length;
+  const canRecover = canControl && (workflow.recovery === "stage_failed" || workflow.recovery === "replan_requested") && !active;
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap gap-x-4 gap-y-2 text-sm">
+        <span>{t("{done} of {total} stages complete", { done: completed, total: stages.length })}</span>
+        <span>{t("Workflow revision {revision}", { revision: workflow.revision })}</span>
+        <span>{t("{count} reported tokens", { count: workflow.usage.input_tokens + workflow.usage.output_tokens })}</span>
+        {typeof workflow.usage.cost_eur === "number" && <span>{t("Recorded model cost")} €{workflow.usage.cost_eur.toFixed(4)}</span>}
+      </div>
+      {workflow.recovery && <p role="status" className="text-sm text-muted-foreground">{t(workflow.recovery)}</p>}
+      {canRecover && workflow.revision < 3 && (
+        <Button variant="outline" size="sm" disabled={working} onClick={() => onControl("replan")}>{t("Replan workflow")}</Button>
+      )}
+      <div className="space-y-2">
+        <h3 className="font-medium text-sm">{t("Stage dependencies")}</h3>
+        <div className="overflow-x-auto pb-2" aria-label={t("Stage dependencies")}>
+          <div className="flex min-w-max items-start gap-3">
+            {columns.map((column, index) => (
+              <div className="flex items-center gap-2" key={index}>
+                {index > 0 && <span aria-hidden="true" className="text-muted-foreground">→</span>}
+                <div className="flex w-48 flex-col gap-2">
+                  {column.map((stage) => (
+                    <button
+                      key={stage.id}
+                      type="button"
+                      aria-pressed={selected?.id === stage.id}
+                      className="rounded-md border bg-background p-2 text-left text-sm hover:bg-muted focus-visible:ring-2 aria-pressed:border-primary"
+                      onClick={() => setSelection(stage.id)}
+                    >
+                      <span className="block font-medium">{t(stage.role)}</span>
+                      <span className="block text-xs text-muted-foreground">{stage.key}</span>
+                      <Badge variant="outline" className="mt-1">{t(stageState(stage, byKey))}</Badge>
+                      {stage.depends_on.length > 0 && (
+                        <span className="mt-1 block break-words text-xs text-muted-foreground">{stage.depends_on.join(" · ")}</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+      {selected && (
+        <section className="space-y-3 rounded-md border p-3" aria-label={t("Stage details")}>
+          <h3 className="font-medium">{t(selected.role)} · {selected.key}</h3>
+          <p className="break-words text-sm">{selected.definition.purpose}</p>
+          {selected.definition.acceptance && <p className="break-words text-sm text-muted-foreground">{selected.definition.acceptance}</p>}
+          <div className="flex flex-wrap gap-1">{selected.definition.paths.map((path) => <code className="break-all rounded bg-muted px-1 text-xs" key={path}>{path}</code>)}</div>
+          {selected.dispatched_model && (
+            <p className="break-words text-xs text-muted-foreground">
+              {selected.dispatched_model.provider} · {selected.dispatched_model.model} · #{selected.dispatched_model.profile_id} / {selected.dispatched_model.profile_revision}
+            </p>
+          )}
+          <p className="text-xs text-muted-foreground">
+            {t("{count} reported tokens", { count: (selected.output?.usage?.input_tokens ?? 0) + (selected.output?.usage?.output_tokens ?? 0) })}
+            {" / "}{selected.budget_snapshot.stage_tokens}
+          </p>
+          {selected.skills?.length ? <p className="break-words text-xs">{t("Skills")} · {selected.skills.join(", ")}</p> : null}
+          {selected.tools?.length ? (
+            <ul className="space-y-1 text-xs">
+              {selected.tools.map((tool) => (
+                <li className="break-all" key={tool.name}>
+                  {t(tool.name)} · {t(tool.status)}
+                  {tool.evidence_id ? <span className="text-muted-foreground"> · {tool.evidence_id}</span> : null}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {selected.output?.result && selected.type !== "plan" && <ResultText result={selected.output.result} />}
+          {selected.output?.error && <p className="text-sm text-destructive">{t(selected.output.error)}</p>}
+          {canRecover && selected.current_attempt && selected.state === "failed" && selected.revision < 3 &&
+            selected.output?.error !== "task_budget_exhausted" && (
+              <Button variant="outline" size="sm" disabled={working} onClick={() => onControl("retry_stage", selected.id)}>
+                {t("Retry stage")}
+              </Button>
+            )}
+        </section>
+      )}
+      {history.length > 0 && (
+        <details className="space-y-2 text-sm">
+          <summary className="cursor-pointer font-medium">{t("Stage history")}</summary>
+          <ul className="space-y-1">
+            {history.map((stage) => (
+              <li key={stage.id}>
+                <button type="button" className="underline" onClick={() => setSelection(stage.id)}>
+                  {stage.key} · {t("Attempt {revision}", { revision: stage.revision })} · {t(stage.state)}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {workflow.report && (
+        <section className="space-y-2 border-t pt-3">
+          <h3 className="font-medium">{t("Workflow report")}</h3>
+          <ResultText result={workflow.report} />
+        </section>
+      )}
+    </div>
+  );
+}

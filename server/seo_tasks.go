@@ -23,6 +23,7 @@ func (s *Server) enableSEOSharedTasks(provider seoPlanProvider) error {
 		}
 	}
 	s.engine.seoPlanProvider = provider
+	s.engine.seoHealth = s.llmHealth
 	s.engine.onSEOTerminal = s.reconcileConcurrency
 	return nil
 }
@@ -63,6 +64,9 @@ func (s *Server) registerSEOSite(w http.ResponseWriter, r *http.Request) {
 func (s *Server) createSEOSharedTask(w http.ResponseWriter, r *http.Request) {
 	var request db.SEOTaskRequest
 	if !decodeSEORequest(w, r, &request) {
+		return
+	}
+	if request.Kind == db.SEOWorkflowKind && s.requireSEORegistry(w) == nil {
 		return
 	}
 	keys := r.Header.Values("Idempotency-Key")
@@ -119,7 +123,13 @@ func (s *Server) getSEOSharedTask(w http.ResponseWriter, r *http.Request) {
 		task.Record, _ = json.Marshal(public)
 		task.ReadOnly = true
 		task.ModelSnapshot, task.DispatchedProfile = nil, nil
+		if task.Workflow != nil {
+			for i := range task.Workflow.Stages {
+				task.Workflow.Stages[i].Model, task.Workflow.Stages[i].Dispatch = nil, nil
+			}
+		}
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, task)
 }
 
@@ -129,13 +139,16 @@ func (s *Server) readSEOSharedTask(r *http.Request) (db.SEOSharedTask, error) {
 
 func (s *Server) controlSEOSharedTask(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		Action string `json:"action"`
+		Action   string `json:"action"`
+		StageID  string `json:"stage_id,omitempty"`
+		Revision int    `json:"workflow_revision,omitempty"`
 	}
 	if !decodeSEORequest(w, r, &request) {
 		return
 	}
-	if request.Action != "pause" && request.Action != "resume" && request.Action != "cancel" {
-		writeErr(w, http.StatusBadRequest, "SEO action must be pause, resume, or cancel")
+	review := request.Action == "retry_stage" || request.Action == "replan"
+	if !review && request.Action != "pause" && request.Action != "resume" && request.Action != "cancel" {
+		writeErr(w, http.StatusBadRequest, "invalid SEO task action")
 		return
 	}
 	task, err := s.readSEOSharedTask(r)
@@ -147,12 +160,19 @@ func (s *Server) controlSEOSharedTask(w http.ResponseWriter, r *http.Request) {
 		writeSEOTaskError(w, db.ErrSEOTaskInactive)
 		return
 	}
+	if review && (task.Kind != db.SEOWorkflowKind || request.Revision < 1 ||
+		(request.Action == "retry_stage") != (request.StageID != "")) {
+		writeSEOTaskError(w, db.ErrSEOTaskInput)
+		return
+	}
 	shared, ok := s.m.runtimeTask(i64s(*task.SharedTaskID))
 	if !ok || shared.Domain != db.TaskDomainSEO {
 		writeSEOTaskError(w, db.ErrSEOTaskInactive)
 		return
 	}
-	if request.Action == "cancel" {
+	if review {
+		err = s.m.pg.ReviseSEOWorkflow(r.Context(), task.SiteID, task.ID, *task.SharedTaskID, request.Action, request.StageID, request.Revision)
+	} else if request.Action == "cancel" {
 		err = s.cancelSEOSharedTask(r.Context(), shared, task)
 	} else {
 		_, err = s.applyTaskControl(shared, request.Action)

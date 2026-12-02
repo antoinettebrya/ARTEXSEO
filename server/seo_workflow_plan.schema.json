@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ARTEXSEO read-only workflow plan",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["stages"],
+  "properties": {
+    "stages": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 6,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "role", "purpose", "acceptance", "paths", "depends_on", "priority", "token_budget"],
+        "properties": {
+          "key": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,23}$" },
+          "role": { "type": "string", "enum": ["seo_researcher", "seo_keyword_research", "seo_technical"] },
+          "purpose": { "type": "string", "minLength": 1, "maxLength": 360 },
+          "acceptance": { "type": "string", "minLength": 1, "maxLength": 360 },
+          "paths": { "type": "array", "minItems": 1, "maxItems": 12, "uniqueItems": true, "items": { "type": "string" } },
+          "depends_on": { "type": "array", "maxItems": 5, "uniqueItems": true, "items": { "type": "string" } },
+          "priority": { "type": "integer", "minimum": 0, "maximum": 10 },
+          "token_budget": { "type": "integer", "minimum": 2048, "maximum": 10000 }
+        }
+      }
+    }
+  }
+}

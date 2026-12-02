@@ -14,6 +14,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -100,6 +101,7 @@ type Engine struct {
 	bc *Broadcaster // live activity pub/sub (SSE)
 
 	seoPlanProvider seoPlanProvider
+	seoHealth       *llmpool.Registry
 	onSEOTerminal   func()
 
 	started  sync.Map // taskID -> bool, so Run is idempotent per task
@@ -852,7 +854,12 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		if !e.ReadyFor(t) {
 			return
 		}
-		workers, routines = 1, 2
+		if t.TimeoutSeconds > 0 {
+			workers = min(3, max(1, workers))
+			routines = 1 + workers
+		} else {
+			workers, routines = 1, 2
+		}
 	}
 	e.deleteMu.RLock()
 	if e.IsDeleting(t.ID) {
@@ -879,10 +886,10 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		name := fmt.Sprintf("work#%d", i+1)
 		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })
 	}
+	e.startDeadlineCoordinator(ctx, t) // task-level timeout timer (only when timeout>0; deduplicated)
 	if t.Domain == db.TaskDomainSEO {
 		return
 	}
-	e.startDeadlineCoordinator(ctx, t) // task-level timeout timer (only when timeout>0; deduplicated)
 	// Kick the first planning round only when there are no active intents at all
 	// (open+running). For a task with seeded intents: the seed is already open, or the
 	// worker just started above has claimed it as running first — both count as "work

@@ -60,7 +60,23 @@ func ToolAugment() ToolAugmentFunc {
 // DeferredInfo, and a cleanup func the caller must defer (closes MCP clients).
 // Built-in base tools are kept as-is — never filtered (built-in tools stay at the code layer, no visibility filtering).
 func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) ([]actool.CoreTool, DeferredInfo, func()) {
+	if scoped, ok := ctx.Value(scopedAssemblyKey{}).(scopedAssembly); ok {
+		return AssembleTools(ctx, agentKey, base, scoped.augment, scoped.resolve)
+	}
 	return AssembleTools(ctx, agentKey, base, ToolAugment(), ToolResolve())
+}
+
+type scopedAssemblyKey struct{}
+
+type scopedAssembly struct {
+	augment ToolAugmentFunc
+	resolve ToolResolveFunc
+}
+
+// WithScopedToolAssembly selects domain hooks before assembly. Filtering after
+// the process-wide augmenter runs would be too late to prevent its MCP dials.
+func WithScopedToolAssembly(ctx context.Context, augment ToolAugmentFunc, resolve ToolResolveFunc) context.Context {
+	return context.WithValue(ctx, scopedAssemblyKey{}, scopedAssembly{augment, resolve})
 }
 
 // AssembleTools applies the same tool assembly pipeline with the hooks of the

@@ -63,6 +63,7 @@ type SEOSharedTask struct {
 	ReadOnly           bool              `json:"read_only"`
 	ModelSnapshot      *SEOModelSnapshot `json:"model_snapshot,omitempty"`
 	DispatchedProfile  *SEOProfileRef    `json:"dispatched_profile,omitempty"`
+	Workflow           *SEOWorkflowView  `json:"workflow,omitempty"`
 	Record             json.RawMessage   `json:"record"`
 	CreatedAt          time.Time         `json:"created_at"`
 	UpdatedAt          time.Time         `json:"updated_at"`
@@ -111,7 +112,8 @@ func (d *DB) CreateSEOSharedTask(ctx context.Context, request SEOTaskRequest, ke
 		request.Kind = "analysis"
 	}
 	if !seoSiteID.MatchString(request.SiteID) || !seoIdempotencyKey.MatchString(key) ||
-		request.Goal == "" || len(request.Goal) > 2400 || request.Kind != "analysis" || !validSEOPaths(request.Paths) {
+		request.Goal == "" || len(request.Goal) > 2400 ||
+		(request.Kind != "analysis" && request.Kind != SEOWorkflowKind) || !validSEOPaths(request.Paths) {
 		return "", nil, ErrSEOTaskInput
 	}
 	body, err := json.Marshal(request)
@@ -184,7 +186,23 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 	}
 
 	budget := SEOModelBudget{TaskTokens: 12288, StageTokens: 12288, MaxOutputTokens: 768, TimeoutSeconds: 60}
-	snapshot, err := freezeSEOModelBinding(ctx, tx, SEOPlanningRole, budget, policy)
+	var snapshot SEOModelSnapshot
+	var models map[string]SEOModelSnapshot
+	var workflowJSON []byte
+	var workflowRevision, timeout int
+	description, summary := "SEO plan", "Prepare a read-only SEO plan"
+	if request.Kind == SEOWorkflowKind {
+		models, err = freezeSEOWorkflow(ctx, tx, policy)
+		if err != nil {
+			return "", nil, err
+		}
+		workflowJSON, err = json.Marshal(models)
+		workflowRevision, timeout = 1, SEOWorkflowTimeout
+		description, summary = "SEO workflow", "Understand the site goal and identify evidence needs"
+		snapshot = models[SEOMasterRole]
+	} else {
+		snapshot, err = freezeSEOModelBinding(ctx, tx, SEOPlanningRole, budget, policy)
+	}
 	if err != nil {
 		return "", nil, err
 	}
@@ -193,7 +211,8 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 		return "", nil, err
 	}
 	coverage := false
-	shared, err := createTaskTx(tx, "SEO plan", request.Goal, TaskDomainSEO, TaskCreateOptions{CoverageEnabled: &coverage})
+	shared, err := createTaskTx(tx, description, request.Goal, TaskDomainSEO,
+		TaskCreateOptions{CoverageEnabled: &coverage, TimeoutSeconds: timeout})
 	if err != nil {
 		return "", nil, err
 	}
@@ -205,7 +224,7 @@ WHERE id=$1 RETURNING status, queued, queued_at, queue_mode`, shared.ID).
 	}
 	var intentID int64
 	if err := tx.QueryRowContext(ctx, `INSERT INTO public.exploration_nodes(exploration_id,kind,payload,priority,state,origin)
-VALUES ($1,'intent','{"summary":"Prepare a read-only SEO plan"}',0,'open','system') RETURNING id`, shared.ExplorationID).Scan(&intentID); err != nil {
+VALUES ($1,'intent',jsonb_build_object('summary',$2::text),0,'open','system') RETURNING id`, shared.ExplorationID, summary).Scan(&intentID); err != nil {
 		return "", nil, err
 	}
 	record, err := json.Marshal(SEOTaskDetails{Goal: request.Goal, Scope: SEOTaskScope{Origin: origin, Paths: paths}})
@@ -214,13 +233,19 @@ VALUES ($1,'intent','{"summary":"Prepare a read-only SEO plan"}',0,'open','syste
 	}
 	id = uuid.NewString()
 	_, err = tx.ExecContext(ctx, `INSERT INTO seo.tasks(id, site_id, site_profile_version, kind, state, revision, created_at, updated_at,
-record, shared_task_id, shared_intent_id, idempotency_key, request_hash, model_snapshot)
-VALUES ($1,$2,$3,'analysis','queued',1,now(),now(),
-        $4::jsonb || jsonb_build_object('id',$1::text,'site_id',$2::text,'kind','analysis','state','queued',
+record, shared_task_id, shared_intent_id, idempotency_key, request_hash, model_snapshot, workflow_models, workflow_revision)
+VALUES ($1,$2,$3,$10,'queued',1,now(),now(),
+        $4::jsonb || jsonb_build_object('id',$1::text,'site_id',$2::text,'kind',$10::text,'state','queued',
                                        'revision',1,'created_at',now(),'updated_at',now(),'paths',$4::jsonb->'scope'->'paths'),
-        $5,$6,$7,$8,$9)`, id, request.SiteID, siteVersion, record, shared.ID, intentID, key, hash, snapshotJSON)
+        $5,$6,$7,$8,$9,$11,$12)`, id, request.SiteID, siteVersion, record, shared.ID, intentID, key, hash, snapshotJSON,
+		request.Kind, workflowJSON, workflowRevision)
 	if err != nil {
 		return "", nil, err
+	}
+	if request.Kind == SEOWorkflowKind {
+		if err := seedSEOWorkflow(ctx, tx, request.SiteID, id, shared, intentID, paths, models); err != nil {
+			return "", nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return "", nil, err
@@ -251,6 +276,9 @@ WHERE seo.site_id=$1 AND seo.id=$2`, siteID, id).
 	if profileID.Valid && profileRevision.Valid {
 		task.DispatchedProfile = &SEOProfileRef{ProfileID: profileID.Int64, ProfileRevision: profileRevision.Int64}
 	}
+	if err == nil && task.Kind == SEOWorkflowKind {
+		task.Workflow, err = d.getSEOWorkflowView(ctx, &task)
+	}
 	return task, err
 }
 
@@ -261,7 +289,7 @@ func (d *DB) SEOClaimableIntent(ctx context.Context, taskID int64) (int64, error
 	err := d.QueryRowContext(ctx, `SELECT node.id FROM seo.tasks seo
 JOIN public.tasks task ON task.id=seo.shared_task_id
 JOIN public.exploration_nodes node ON node.id=seo.shared_intent_id AND node.exploration_id=task.exploration_id
-WHERE task.id=$1 AND task.task_domain='seo' AND task.status='running' AND NOT task.queued AND NOT task.paused
+WHERE task.id=$1 AND seo.kind='analysis' AND task.task_domain='seo' AND task.status='running' AND NOT task.queued AND NOT task.paused
 AND task.deleted_at IS NULL AND task.archived_at IS NULL AND node.kind='intent' AND node.state='open'`, taskID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
@@ -290,7 +318,7 @@ func lockSEOSharedTask(ctx context.Context, tx *sql.Tx, taskID, intentID int64) 
 	var explorationID int64
 	err := tx.QueryRowContext(ctx, `SELECT task.exploration_id FROM public.tasks task
 JOIN seo.tasks seo ON seo.shared_task_id=task.id
-WHERE task.id=$1 AND task.task_domain='seo' AND seo.shared_intent_id=$2 AND task.status='running'
+WHERE task.id=$1 AND task.task_domain='seo' AND seo.kind='analysis' AND seo.shared_intent_id=$2 AND task.status='running'
 AND NOT task.queued AND NOT task.paused AND task.deleted_at IS NULL AND task.archived_at IS NULL
 FOR UPDATE OF task`, taskID, intentID).Scan(&explorationID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -414,20 +442,27 @@ func (d *DB) CancelSEOSharedTask(ctx context.Context, siteID, id string) (SEOTer
 	}
 	defer tx.Rollback()
 	state := SEOTerminalState{Status: "failed"}
-	var expID, intentID int64
+	var expID, intentID, sharedID int64
+	var kind string
 	err = tx.QueryRowContext(ctx, `UPDATE public.tasks task
 SET status='failed', end_reason='cancelled', paused=false, paused_at=NULL,
     queued=false, queued_at=NULL, queue_mode='', completed_at=now()
 FROM seo.tasks seo
 WHERE seo.site_id=$1 AND seo.id=$2 AND task.id=seo.shared_task_id AND task.task_domain='seo'
 AND task.deleted_at IS NULL AND task.archived_at IS NULL AND task.status NOT IN ('done','failed','timeout')
-RETURNING task.exploration_id, seo.shared_intent_id, task.completed_at`, siteID, id).
-		Scan(&expID, &intentID, &state.CompletedAt)
+RETURNING task.exploration_id, seo.shared_intent_id, task.completed_at, task.id, seo.kind`, siteID, id).
+		Scan(&expID, &intentID, &state.CompletedAt, &sharedID, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SEOTerminalState{}, ErrSEOTaskInactive
 	}
 	if err != nil {
 		return SEOTerminalState{}, err
+	}
+	if kind == SEOWorkflowKind {
+		if err := stopSEOWorkflowStages(ctx, tx, sharedID, expID, "cancelled"); err != nil {
+			return SEOTerminalState{}, err
+		}
+		return state, tx.Commit()
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE public.exploration_nodes
 SET state='stopped', owner=NULL, unclaim_token=NULL, last_heartbeat_at=NULL, completed_at=now(), content_version=content_version+1

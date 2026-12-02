@@ -20,15 +20,17 @@ const (
 	seoReadProfile   = "seo_read_site_profile"
 	seoReadPages     = "seo_read_page_versions"
 	seoReadMCP       = "seo_read_mcp_summary"
+	seoReadGSC       = "seo_read_workflow_gsc"
+	seoReadMarket    = "seo_read_workflow_market"
 )
 
 var seoAgents = []db.SEOAgentSeed{
-	{Key: "seo_master", Name: "SEO Master", Role: "main", Description: "Coordinate scoped objectives, evidence and independent review.", Skills: []string{seoPlanningSkill}},
+	{Key: db.SEOMasterRole, Name: "SEO Master", Role: "main", Description: "Coordinate scoped objectives, evidence and independent review.", Skills: []string{seoPlanningSkill}, Enabled: true},
 	{Key: "seo_goal_analyzer", Name: "SEO Goal Analyst", Role: "goals", Description: "Translate goals into testable SEO objectives.", Skills: []string{"search-intent-analysis"}},
 	{Key: db.SEOPlanningRole, Name: "SEO Planner", Role: "planner", Description: "Prepare a read-only plan from the site's frozen scope and recorded evidence.", Skills: []string{seoPlanningSkill}, Enabled: true},
-	{Key: "seo_researcher", Name: "SEO Researcher", Role: "worker", Description: "Identify evidence and research gaps for the approved site.", Skills: []string{"keyword-research", "serp-analysis"}},
-	{Key: "seo_keyword_research", Name: "Keyword Researcher", Role: "worker", Description: "Assess query candidates and intent with attributed source data.", Skills: []string{"keyword-research", "search-intent-analysis"}},
-	{Key: "seo_technical", Name: "Technical SEO", Role: "worker", Description: "Review crawl and structured-data signals from permitted pages.", Skills: []string{"technical-seo-audit", "schema-analysis"}},
+	{Key: db.SEOResearchRole, Name: "SEO Researcher", Role: "worker", Description: "Identify evidence and research gaps for the approved site.", Skills: []string{"keyword-research", "serp-analysis"}, Enabled: true},
+	{Key: db.SEOKeywordRole, Name: "Keyword Researcher", Role: "worker", Description: "Assess query candidates and intent with attributed source data.", Skills: []string{"keyword-research", "search-intent-analysis"}, Enabled: true},
+	{Key: db.SEOTechnicalRole, Name: "Technical SEO", Role: "worker", Description: "Review crawl and structured-data signals from permitted pages.", Skills: []string{"technical-seo-audit", "schema-analysis"}, Enabled: true},
 	{Key: "seo_content", Name: "SEO Content", Role: "worker", Description: "Prepare evidence-backed briefs and editorial proposals.", Skills: []string{"content-brief", "content-writing", "content-refresh"}},
 	{Key: "seo_on_page", Name: "On-page SEO", Role: "worker", Description: "Propose revisions to page-level search signals.", Skills: []string{"technical-seo-audit", "schema-analysis", "content-refresh"}},
 	{Key: "seo_internal_link", Name: "Internal Linking", Role: "worker", Description: "Propose links between approved pages.", Skills: []string{"internal-link-analysis"}},
@@ -49,6 +51,8 @@ var seoTools = []seoToolContract{
 	{seoReadProfile, "Read the task's frozen site-profile metadata.", "Profile version, market and language.", "seo.site_profile_versions", 3},
 	{seoReadPages, "Read captured versions of the task's approved paths.", "Path, version ID and capture timestamp.", "seo.page_versions", 3},
 	{seoReadMCP, "Read page status from the site's approved MCP connection.", "Site, origin and approved page status codes.", "Site MCP", 8},
+	{seoReadGSC, "Read archived Search Console query observations for the stage paths.", "Version, date range and measured query metrics.", "seo.gsc_versions", 3},
+	{seoReadMarket, "Read authorized archived keyword metrics for queries observed on the stage paths.", "Version, observation time and measured search volume.", "seo.market_versions", 3},
 }
 
 func seoEmptyInputSchema() map[string]any {
@@ -74,8 +78,8 @@ func (s *Server) prepareSEORegistry() error {
 		}
 	}
 	input, _ := json.Marshal(seoEmptyInputSchema())
-	keys, _ := json.Marshal([]string{db.SEOPlanningRole})
 	for _, contract := range seoTools {
+		keys, _ := json.Marshal(seoToolRoles(contract.Key))
 		if err := r.pg.SeedTool(contract.Key, contract.Summary, input, keys); err != nil {
 			return err
 		}

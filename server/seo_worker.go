@@ -50,13 +50,20 @@ func (e *Engine) runSEOWorkerStep(ctx context.Context, t *Task, name string) boo
 	if err != nil {
 		return false
 	}
-	intentID, err := e.m.pg.SEOClaimableIntent(ctx, taskID)
-	if err != nil || intentID == 0 {
+	intentID, token, err := e.m.pg.ClaimSEOWorkflowIntent(ctx, taskID, name)
+	if err != nil {
 		return false
 	}
-	token, err := t.Store.ClaimIntentToken(intentID, name)
-	if err != nil || token == "" {
-		return false
+	workflow := token != ""
+	if !workflow {
+		intentID, err = e.m.pg.SEOClaimableIntent(ctx, taskID)
+		if err != nil || intentID == 0 {
+			return false
+		}
+		token, err = t.Store.ClaimIntentToken(intentID, name)
+		if err != nil || token == "" {
+			return false
+		}
 	}
 	// The shared pause barrier cancels execution. Releasing a claim after pause
 	// lets the same mapped stage resume immediately; the dispatch marker stays.
@@ -73,6 +80,31 @@ func (e *Engine) runSEOWorkerStep(ctx context.Context, t *Task, name string) boo
 		}
 	}()
 	e.touch(t.ID)
+	if workflow {
+		e.stampFirstRun(t)
+		if t.TimeoutSeconds > 0 && e.taskDeadline(t) == 0 {
+			return false
+		}
+		result, err := e.executeSEOWorkflowStage(workCtx, t, taskID, intentID, token)
+		if workCtx.Err() != nil {
+			return true
+		}
+		if err == nil {
+			var terminal *db.SEOTerminalState
+			terminal, err = e.m.pg.FinishSEOWorkflowStage(workCtx, taskID, intentID, token, result)
+			if err == nil {
+				settled = true
+				if terminal != nil {
+					e.completeSEOTask(t, *terminal)
+				}
+				return true
+			}
+		}
+		if !errors.Is(err, db.ErrIntentClaimLost) && !errors.Is(err, db.ErrSEOTaskInactive) && workCtx.Err() == nil {
+			log.Printf("[seo] task %s settling workflow stage: %v", t.ID, err)
+		}
+		return false
+	}
 	result, err := e.planSEOStage(workCtx, t, taskID, intentID, token)
 	if err != nil {
 		if workCtx.Err() == nil && !errors.Is(err, db.ErrIntentClaimLost) && !errors.Is(err, db.ErrSEOTaskInactive) {
@@ -91,11 +123,15 @@ func (e *Engine) runSEOWorkerStep(ctx context.Context, t *Task, name string) boo
 		return false
 	}
 	settled = true
+	e.completeSEOTask(t, terminal)
+	return true
+}
+
+func (e *Engine) completeSEOTask(t *Task, terminal db.SEOTerminalState) {
 	applySEOTerminalState(t, terminal)
 	if e.onSEOTerminal != nil {
 		e.onSEOTerminal()
 	}
-	return true
 }
 
 func (e *Engine) planSEOStage(ctx context.Context, t *Task, taskID, intentID int64, token string) (db.SEOPlanResult, error) {

@@ -14,6 +14,7 @@ import { http } from "@/lib/api";
 
 import { type ConsoleRow, Notice, RecordTable, SEOCollection } from "./records";
 import { seoPath, type SEOSite, sitePath, useSEO, useSEORequest } from "./session";
+import { WorkflowDetails, type Workflow } from "./workflow";
 
 interface SEOTask {
   id: string;
@@ -21,6 +22,7 @@ interface SEOTask {
   runtime_state?: string;
   end_reason?: string;
   read_only: boolean;
+  workflow?: Workflow;
   record: {
     goal?: string;
     plan_result?: {
@@ -30,8 +32,21 @@ interface SEOTask {
   };
 }
 
-export function GoalForm({ site, enabled, member }: { site: SEOSite; enabled: boolean; member: boolean }) {
+export function GoalForm({
+  site,
+  enabled,
+  member,
+  defaultKind = "analysis",
+  onAccepted,
+}: {
+  site: SEOSite;
+  enabled: boolean;
+  member: boolean;
+  defaultKind?: "analysis" | "workflow";
+  onAccepted?: (id: string) => void;
+}) {
   const [goal, setGoal] = useState("");
+  const [kind, setKind] = useState(defaultKind);
   const [path, setPath] = useState("");
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
@@ -43,7 +58,7 @@ export function GoalForm({ site, enabled, member }: { site: SEOSite; enabled: bo
     setWorking(true);
     setError("");
     setAccepted("");
-    const request = { site_id: site.id, goal: goal.trim(), paths: path ? [path] : undefined };
+    const request = { site_id: site.id, goal: goal.trim(), kind, paths: path ? [path] : undefined };
     const body = JSON.stringify(request);
     if (retry.current?.fingerprint !== body) retry.current = { fingerprint: body, key: crypto.randomUUID() };
     try {
@@ -53,6 +68,7 @@ export function GoalForm({ site, enabled, member }: { site: SEOSite; enabled: bo
         headers: { "Idempotency-Key": retry.current.key },
       });
       setAccepted(task.id);
+      onAccepted?.(task.id);
       setGoal("");
       retry.current = null;
     } catch (problem) {
@@ -73,6 +89,18 @@ export function GoalForm({ site, enabled, member }: { site: SEOSite; enabled: bo
       </CardHeader>
       <CardContent>
         <form className="space-y-4" onSubmit={submit}>
+          <div className="space-y-2">
+            <Label htmlFor="seo-goal-kind">{t("Task type")}</Label>
+            <select
+              id="seo-goal-kind"
+              value={kind}
+              onChange={(e) => setKind(e.target.value === "workflow" ? "workflow" : "analysis")}
+              className="block h-9 max-w-full rounded-md border bg-background px-2 text-sm"
+            >
+              <option value="workflow">{t("SEO workflow")}</option>
+              <option value="analysis">{t("Read-only analysis")}</option>
+            </select>
+          </div>
           <div className="space-y-2">
             <Label htmlFor="seo-goal">{t("Goal")}</Label>
             <Textarea id="seo-goal" value={goal} onChange={(e) => setGoal(e.target.value)} required maxLength={2400} />
@@ -124,12 +152,14 @@ export function SEOTasksPanel({ site, detail }: { site: SEOSite; detail: boolean
   const { data } = useSEO();
   const [selected, setSelected] = useState("");
   const [revision, setRevision] = useState(0);
+  const [poll, setPoll] = useState(0);
+  const [showForm, setShowForm] = useState(false);
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
   const base = sitePath(site.id);
   const history = useSEORequest<{ rows: ConsoleRow[] }>(base + "/collections/tasks", revision);
   const taskPath = selected ? base + "/tasks/" + encodeURIComponent(selected) : null;
-  const task = useSEORequest<SEOTask>(taskPath, revision);
+  const task = useSEORequest<SEOTask>(taskPath, revision + poll);
   useEffect(() => {
     if (!detail) return;
     const query = new URLSearchParams(window.location.search);
@@ -137,12 +167,16 @@ export function SEOTasksPanel({ site, detail }: { site: SEOSite; detail: boolean
     setSelected(query.get("id") ?? query.get("task") ?? "");
   }, [detail, site.id]);
 
-  async function control(action: "pause" | "resume" | "cancel") {
+  async function control(action: "pause" | "resume" | "cancel" | "retry_stage" | "replan", stageID?: string) {
     if (!taskPath) return;
     setWorking(true);
     setError("");
     try {
-      await http<SEOTask>(taskPath + "/control", { method: "POST", body: JSON.stringify({ action }) });
+      const workflowRevision = action === "retry_stage" || action === "replan" ? task?.value?.workflow?.revision : undefined;
+      await http<SEOTask>(taskPath + "/control", {
+        method: "POST",
+        body: JSON.stringify({ action, stage_id: stageID, workflow_revision: workflowRevision }),
+      });
       setRevision((n) => n + 1);
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : String(problem));
@@ -153,6 +187,14 @@ export function SEOTasksPanel({ site, detail }: { site: SEOSite; detail: boolean
 
   const current = task?.value;
   const status = current?.runtime_state || current?.state || "";
+  const live = status === "queued" || status === "running";
+  useEffect(() => {
+    if (!taskPath || !live) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) setPoll((n) => n + 1);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [taskPath, live]);
   const canControl =
     current &&
     data?.shared_tasks_enabled &&
@@ -162,14 +204,27 @@ export function SEOTasksPanel({ site, detail }: { site: SEOSite; detail: boolean
     <div className="space-y-4">
       <div className="flex flex-wrap gap-2">
         {!data?.member && (
-          <Button asChild>
-            <Link href="/chat">{t("New SEO goal")}</Link>
+          <Button onClick={() => setShowForm((open) => !open)} aria-expanded={showForm}>
+            {t("New SEO goal")}
           </Button>
         )}
         <Button variant="outline" onClick={() => setRevision((n) => n + 1)}>
           {t("Refresh")}
         </Button>
       </div>
+      {showForm && (
+        <GoalForm
+          site={site}
+          enabled={data?.shared_tasks_enabled ?? false}
+          member={data?.member ?? false}
+          defaultKind="workflow"
+          onAccepted={(id) => {
+            setShowForm(false);
+            setSelected(id);
+            setRevision((n) => n + 1);
+          }}
+        />
+      )}
       {history?.error ? (
         <Notice error>{history.error}</Notice>
       ) : history?.value ? (
@@ -194,7 +249,10 @@ export function SEOTasksPanel({ site, detail }: { site: SEOSite; detail: boolean
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
-            {current.record.plan_result?.steps?.length ? (
+            {current.workflow ? (
+              <WorkflowDetails key={current.id} workflow={current.workflow} canControl={Boolean(canControl)}
+                working={working} onControl={control} />
+            ) : current.record.plan_result?.steps?.length ? (
               <ol className="ml-5 list-decimal space-y-2">
                 {current.record.plan_result.steps.map((step, i) => (
                   <li key={step.path + "-" + i} className="text-sm">
