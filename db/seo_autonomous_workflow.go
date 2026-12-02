@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/seoimage"
 )
 
 type SEOEditorialSource struct {
@@ -28,6 +30,8 @@ type SEOEditorialInput struct {
 	SourcePageVersion      string               `json:"source_page_version,omitempty"`
 	Original               *SEOOriginalContent  `json:"original,omitempty"`
 	PreserveWordPressSlots bool                 `json:"preserve_wordpress_slots,omitempty"`
+	ImageCount             *int                 `json:"image_count,omitempty"`
+	ImagePolicy            *SEOImagePolicy      `json:"image_policy,omitempty"`
 	Sources                []SEOEditorialSource `json:"sources"`
 	Prior                  *SEOArticleVersion   `json:"prior,omitempty"`
 	Issues                 []SEOQAIssue         `json:"issues,omitempty"`
@@ -58,24 +62,27 @@ type SEOArticleImage struct {
 	Alt     string `json:"alt"`
 }
 type SEOArticleDraft struct {
-	Brief            string               `json:"brief"`
-	Title            string               `json:"title"`
-	Description      string               `json:"description"`
-	H1               string               `json:"h1"`
-	Sections         []SEOArticleSection  `json:"sections"`
-	FAQ              []SEOArticleFAQ      `json:"faq"`
-	Citations        []SEOArticleCitation `json:"citations"`
-	Links            []SEOArticleLink     `json:"links"`
-	Keywords         []string             `json:"keyword_cluster"`
-	Intent           string               `json:"search_intent"`
-	Schema           []string             `json:"schema_suggestions"`
-	Image            SEOArticleImage      `json:"image_brief"`
-	PageIssues       []string             `json:"page_issues"`
-	IntentGaps       []string             `json:"intent_gaps"`
-	Preserved        []string             `json:"preserved"`
-	RepairTargets    []string             `json:"repair_targets"`
-	ExpectedBenefits []string             `json:"expected_benefits"`
-	Risks            []string             `json:"risks"`
+	Brief             string               `json:"brief"`
+	Title             string               `json:"title"`
+	Description       string               `json:"description"`
+	H1                string               `json:"h1"`
+	Sections          []SEOArticleSection  `json:"sections"`
+	FAQ               []SEOArticleFAQ      `json:"faq"`
+	Citations         []SEOArticleCitation `json:"citations"`
+	Links             []SEOArticleLink     `json:"links"`
+	Keywords          []string             `json:"keyword_cluster"`
+	Intent            string               `json:"search_intent"`
+	Schema            []string             `json:"schema_suggestions"`
+	Image             SEOArticleImage      `json:"image_brief"`
+	ImagePlanContract string               `json:"image_plan_contract,omitempty"`
+	Images            []seoimage.PlanItem  `json:"images,omitempty"`
+	Body              *seoimage.Body       `json:"body_v2,omitempty"`
+	PageIssues        []string             `json:"page_issues"`
+	IntentGaps        []string             `json:"intent_gaps"`
+	Preserved         []string             `json:"preserved"`
+	RepairTargets     []string             `json:"repair_targets"`
+	ExpectedBenefits  []string             `json:"expected_benefits"`
+	Risks             []string             `json:"risks"`
 }
 
 type SEOArticleDiff struct {
@@ -180,6 +187,9 @@ func insertSEOContentStage(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow,
 	spec := SEOWorkflowStageSpec{Key: editorialStageKey(kind, revision), Role: role, Purpose: purpose,
 		Paths: []string{w.content.TargetPath}, DependsOn: deps, Priority: 10, TokenBudget: int(model.Budget.StageTokens),
 		ContractVersion: SEOContentStageContract, ProposalRevision: revision}
+	if w.content.ImageCount != nil {
+		spec.ContractVersion = SEOImageEditorialContract
+	}
 	return insertSEOWorkflowStage(ctx, tx, w.site, w.task, w.shared, w.exploration, 0, kind, w.generation, 1, spec, model)
 }
 
@@ -213,6 +223,12 @@ func (d *DB) BuildSEOEditorialInput(ctx context.Context, stage SEOClaimedWorkflo
 	input := &SEOEditorialInput{Mode: run.Mode, TargetURL: run.TargetURL, TargetPath: run.TargetPath, Language: run.Language,
 		Market: run.Market, ProposalRevision: rev, SourcePageVersion: run.PageVersion, Original: run.Original,
 		PreserveWordPressSlots: run.Original.KeepsWordPressSlots()}
+	if stage.Definition.ContractVersion == SEOImageEditorialContract {
+		if run.ImageCount == nil || run.ReleasePolicy == nil || run.ReleasePolicy.Images == nil {
+			return nil, ErrSEOAutonomousConflict
+		}
+		input.ImageCount, input.ImagePolicy = run.ImageCount, run.ReleasePolicy.Images
+	}
 	if stage.Type == "write" {
 		sources, err := d.editorialSources(ctx, stage)
 		input.Sources = sources
@@ -419,6 +435,12 @@ func sealSEOEditorialOutput(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow
 	if input == nil || input.ProposalRevision != stage.Definition.ProposalRevision || len(input.Sources) == 0 ||
 		input.TargetURL != w.content.TargetURL || input.TargetPath != w.content.TargetPath || input.SourcePageVersion != w.content.PageVersion ||
 		!sameSEOOriginalContent(input.Original, w.content.Original) {
+		return nil, ErrSEOAutonomousConflict
+	}
+	if stage.Definition.ContractVersion == SEOImageEditorialContract &&
+		(input.ImageCount == nil || w.content.ImageCount == nil || *input.ImageCount != *w.content.ImageCount ||
+			input.ImagePolicy == nil || w.content.ReleasePolicy == nil || w.content.ReleasePolicy.Images == nil ||
+			*input.ImagePolicy != *w.content.ReleasePolicy.Images) {
 		return nil, ErrSEOAutonomousConflict
 	}
 	sourceJSON, err := json.Marshal(struct {

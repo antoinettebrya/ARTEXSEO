@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/internal/seoimage"
 	"github.com/Autumn-27/artex/internal/wordpress"
 	"github.com/google/uuid"
 	"golang.org/x/text/language"
@@ -171,6 +172,7 @@ type SEOContentRequest struct {
 	Mode       string `json:"mode"`
 	TargetPath string `json:"target_path"`
 	Language   string `json:"language,omitempty"`
+	ImageCount *int   `json:"image_count,omitempty"`
 }
 
 type SEOOriginalBlock struct {
@@ -180,11 +182,12 @@ type SEOOriginalBlock struct {
 }
 
 type SEOOriginalContent struct {
-	Title             string             `json:"title"`
-	Description       string             `json:"description"`
-	Blocks            []SEOOriginalBlock `json:"blocks"`
-	WordPressBodyHash string             `json:"wordpress_body_sha256,omitempty"`
-	WordPressEditMode string             `json:"wordpress_edit_mode,omitempty"`
+	Title             string                    `json:"title"`
+	Description       string                    `json:"description"`
+	Blocks            []SEOOriginalBlock        `json:"blocks"`
+	WordPressBodyHash string                    `json:"wordpress_body_sha256,omitempty"`
+	WordPressEditMode string                    `json:"wordpress_edit_mode,omitempty"`
+	ProtectedBlocks   []seoimage.ProtectedBlock `json:"protected_blocks,omitempty"`
 }
 
 const (
@@ -203,7 +206,8 @@ func sameSEOOriginalContent(a, b *SEOOriginalContent) bool {
 		return a == b
 	}
 	return a.Title == b.Title && a.Description == b.Description && slices.Equal(a.Blocks, b.Blocks) &&
-		a.WordPressBodyHash == b.WordPressBodyHash && a.WordPressEditMode == b.WordPressEditMode
+		a.WordPressBodyHash == b.WordPressBodyHash && a.WordPressEditMode == b.WordPressEditMode &&
+		slices.Equal(a.ProtectedBlocks, b.ProtectedBlocks)
 }
 
 type SEOContentRun struct {
@@ -234,6 +238,9 @@ func (e *SEOProposalQuotaError) Error() string { return ErrSEOAutonomousQuota.Er
 func (e *SEOProposalQuotaError) Unwrap() error { return ErrSEOAutonomousQuota }
 
 func admitSEOContent(ctx context.Context, tx *sql.Tx, profile SEOSiteProfile, paths []string, request SEOContentRequest) (*SEOContentRun, error) {
+	if request.ImageCount != nil {
+		return nil, ErrSEOAutonomousPolicy
+	}
 	p, err := readAutonomousPolicy(ctx, tx, profile.ID)
 	if err != nil {
 		return nil, err
@@ -332,11 +339,12 @@ func originalSEOContent(raw []byte, target string) (*SEOOriginalContent, error) 
 		Response int    `json:"response_status"`
 		URL      string `json:"final_url"`
 		Content  struct {
-			Status            string             `json:"status"`
-			Truncated         bool               `json:"truncated"`
-			Blocks            []SEOOriginalBlock `json:"blocks"`
-			WordPressBodyHash string             `json:"wordpress_body_sha256"`
-			WordPressEditMode string             `json:"wordpress_edit_mode"`
+			Status            string                    `json:"status"`
+			Truncated         bool                      `json:"truncated"`
+			Blocks            []SEOOriginalBlock        `json:"blocks"`
+			WordPressBodyHash string                    `json:"wordpress_body_sha256"`
+			WordPressEditMode string                    `json:"wordpress_edit_mode"`
+			ProtectedBlocks   []seoimage.ProtectedBlock `json:"protected_blocks"`
 			Metadata          struct {
 				Title       string `json:"title"`
 				Description string `json:"description"`
@@ -354,7 +362,8 @@ func originalSEOContent(raw []byte, target string) (*SEOOriginalContent, error) 
 		return nil, ErrSEOContentSource
 	}
 	content := &SEOOriginalContent{Title: capture.Content.Metadata.Title, Description: capture.Content.Metadata.Description,
-		Blocks: capture.Content.Blocks, WordPressBodyHash: capture.Content.WordPressBodyHash, WordPressEditMode: capture.Content.WordPressEditMode}
+		Blocks: capture.Content.Blocks, WordPressBodyHash: capture.Content.WordPressBodyHash, WordPressEditMode: capture.Content.WordPressEditMode,
+		ProtectedBlocks: capture.Content.ProtectedBlocks}
 	snapshot, err := json.Marshal(content)
 	if err != nil || len(snapshot) > 20000 {
 		return nil, ErrSEOContentSource

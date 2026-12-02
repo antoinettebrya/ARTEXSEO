@@ -46,7 +46,7 @@ var workflowSpecialists = map[string]workflowSpecialistContract{
 			"aspect_ratio": specialistChoice("1:1", "4:3", "3:2", "16:9", "9:16", "flexible"),
 			"alt_text":     map[string]any{"type": "string", "maxLength": 125}, "rights_requirements": specialistText(160)}),
 	db.SEOWordPressRole: specialistContract(
-		"Assess the recorded Bridge connection, mapping or saved object version for the approved path. Explain what an operator needs to verify before a future change can be reviewed.",
+		"Assess the recorded Bridge connection, mapping or saved object version for the approved path. Describe what the automated release preflight must verify.",
 		map[string]any{"review_focus": specialistChoice("connection", "page_mapping", "recorded_version"), "review_note": specialistText(220)}),
 }
 

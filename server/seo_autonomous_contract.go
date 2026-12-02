@@ -2,12 +2,14 @@ package server
 
 import (
 	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/seoimage"
 )
 
 func editorialArray(max int, items map[string]any) map[string]any {
@@ -36,6 +38,36 @@ var editorialDraftSchema = specialistObject(map[string]any{
 	"expected_benefits": editorialArray(6, specialistText(220)), "risks": editorialArray(8, specialistText(220)),
 })
 
+var imageEditorialDraftSchema = func() map[string]any {
+	fields := maps.Clone(editorialDraftSchema["properties"].(map[string]any))
+	delete(fields, "image_brief")
+	optionalText := func(max int) map[string]any {
+		return map[string]any{"type": "string", "maxLength": max}
+	}
+	inline := specialistObject(map[string]any{
+		"text": specialistText(1400), "href": optionalText(256), "emphasis": specialistChoice("", "strong", "em"),
+	})
+	inline["required"] = []any{"text"}
+	node := specialistObject(map[string]any{
+		"id": specialistText(32), "kind": specialistChoice("paragraph", "heading", "list"),
+		"level":   map[string]any{"type": "integer", "enum": []int{0, 2, 3}},
+		"inlines": editorialArray(24, inline), "ordered": map[string]any{"type": "boolean"},
+		"items": editorialArray(12, editorialArray(24, inline)),
+	})
+	node["required"] = []any{"id", "kind"}
+	fields["body_v2"] = specialistObject(map[string]any{
+		"contract": specialistChoice(seoimage.BodyVersion), "nodes": editorialArray(128, node),
+	})
+	fields["image_plan_contract"] = specialistChoice(seoimage.PlanVersion)
+	fields["images"] = editorialArray(8, specialistObject(map[string]any{
+		"id": specialistText(32), "purpose": specialistText(280),
+		"aspect_ratio": specialistChoice("1:1", "4:3", "3:2", "16:9", "9:16", "flexible"),
+		"usage":        specialistChoice("informative", "decorative"), "alt": optionalText(125), "after": optionalText(32),
+		"featured": map[string]any{"type": "boolean"}, "required": map[string]any{"type": "boolean"},
+	}))
+	return specialistObject(fields)
+}()
+
 var editorialReviewSchema = buildEditorialReviewSchema(false)
 var editorialFinalSchema = buildEditorialReviewSchema(true)
 
@@ -59,7 +91,7 @@ func buildEditorialReviewSchema(final bool) map[string]any {
 	})
 }
 
-func editorialSystemPrompt(kind string) []string {
+func editorialSystemPrompt(kind string, version int) []string {
 	var text string
 	var schema map[string]any
 	switch kind {
@@ -76,6 +108,14 @@ func editorialSystemPrompt(kind string) []string {
 		schema = editorialFinalSchema
 		text = "Independently recheck the entire final draft, frozen sources, original page and the changes. Use earlier issues only as test cases. Verify every cited claim, review each dimension, and block when evidence, originality or quality is insufficient. Return your own verdict."
 	}
+	if version == db.SEOImageEditorialContract {
+		if kind == "write" || kind == "repair" {
+			schema = imageEditorialDraftSchema
+			text += " Use SEOArticleBody@2 and SEOImages@1. Keep the same headings and paragraph text in sections and body_v2. Use distinct node IDs and anchor images after specific nodes, or leave after empty for a featured-only image. Create exactly editorial.image_count plans. Review image policy limits. Use scoped relative links and typed emphasis or lists where useful. In fixed slots use plain text only. Original protected blocks are read-only."
+		} else {
+			text += " Review the full body_v2 and images plan for source fidelity, site scope, intended position, accessibility, and fit with the protected list, alt and caption context. Judge the plan before images are generated."
+		}
+	}
 	body, _ := json.Marshal(schema)
 	return []string{workflowBoundary, text, "Keep the same ordered paragraph, H2 and H3 slots in original.blocks when preserve_wordpress_slots is true, or when a legacy original has wordpress_body_sha256 and omits wordpress_edit_mode. Rewrite text within those slots. The publishing system retains existing lists, images and separators.",
 		"Return only the JSON object below. Use plain text, up to 14 KB. Never invent facts, experience, observations, traffic, or source IDs. Distinguish observed evidence from expected benefits.", string(body)}
@@ -87,7 +127,11 @@ func parseEditorialOutput(raw string, stage db.SEOClaimedWorkflowStage, input db
 	}
 	if stage.Type == "write" || stage.Type == "repair" {
 		var draft db.SEOArticleDraft
-		if err := decodeWorkflowContract(raw, editorialDraftSchema, &draft); err != nil {
+		schema := editorialDraftSchema
+		if stage.Definition.ContractVersion == db.SEOImageEditorialContract {
+			schema = imageEditorialDraftSchema
+		}
+		if err := decodeWorkflowContract(raw, schema, &draft); err != nil {
 			return nil, false, err
 		}
 		if !validEditorialDraft(draft, input) {
@@ -127,8 +171,11 @@ func editorialList(items []string, minItems, maxItems, limit int) bool {
 func validEditorialDraft(d db.SEOArticleDraft, input db.SEOWorkflowInput) bool {
 	if !editorialText(d.Brief, 800) || !editorialText(d.Title, 140) || !editorialText(d.Description, 260) || !editorialText(d.H1, 160) ||
 		len(d.Sections) < 2 || len(d.Sections) > 12 || d.Sections[0].Level != 2 || len(d.FAQ) > 6 || len(d.Citations) < 1 || len(d.Citations) > 20 ||
-		len(d.Links) > 8 || !editorialText(d.Image.Purpose, 280) || !editorialText(d.Image.Alt, 125) ||
+		len(d.Links) > 8 ||
 		!editorialList(d.Keywords, 1, 12, 120) || !slices.Contains([]string{"informational", "navigational", "commercial", "transactional", "mixed"}, d.Intent) {
+		return false
+	}
+	if !validEditorialImages(d, input) {
 		return false
 	}
 	for _, section := range d.Sections {
@@ -181,6 +228,31 @@ func validEditorialDraft(d db.SEOArticleDraft, input db.SEOWorkflowInput) bool {
 		}
 	}
 	return true
+}
+
+func validEditorialImages(d db.SEOArticleDraft, input db.SEOWorkflowInput) bool {
+	if input.Definition.ContractVersion != db.SEOImageEditorialContract {
+		return d.Body == nil && d.ImagePlanContract == "" && d.Images == nil &&
+			editorialText(d.Image.Purpose, 280) && editorialText(d.Image.Alt, 125)
+	}
+	policy, count := input.Editorial.ImagePolicy, input.Editorial.ImageCount
+	if policy == nil || count == nil || *count < 0 || *count > policy.MaxAssets || d.Body == nil ||
+		d.ImagePlanContract != seoimage.PlanVersion || !wpValidateBodySpine(d) ||
+		input.Editorial.Original.KeepsWordPressSlots() && !seoimage.FixedSpine(*d.Body) {
+		return false
+	}
+	maxFeatured := 0
+	if policy.AllowFeatured {
+		maxFeatured = 1
+	}
+	bodyUses := 0
+	for _, item := range d.Images {
+		if item.After != "" {
+			bodyUses++
+		}
+	}
+	return bodyUses <= policy.MaxBodyUses && seoimage.ValidateBody(*d.Body, input.Scope.Paths) == nil &&
+		seoimage.ValidatePlan(d.Images, *d.Body, *count, maxFeatured) == nil
 }
 
 func validEditorialReview(report db.SEOArticleReview, draft db.SEOArticleDraft, final bool) bool {

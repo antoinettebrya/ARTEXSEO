@@ -240,7 +240,7 @@ func validWorkflowList(items []string, minItems, maxItems, maxBytes int) bool {
 }
 
 func parseWorkflowOutput(raw string, stage db.SEOClaimedWorkflowStage, input db.SEOWorkflowInput) (json.RawMessage, bool, error) {
-	if stage.Definition.ContractVersion == db.SEOContentStageContract {
+	if db.IsSEOEditorialContract(stage.Definition.ContractVersion) {
 		return parseEditorialOutput(raw, stage, input)
 	}
 	switch stage.Type {

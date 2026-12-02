@@ -24,8 +24,8 @@ const workflowFindingsPrompt = `Return {"summary":"","observations":[{"path":"/"
 const workflowSpecialistRolesPrompt = "Research reports evidence and research gaps. Keyword classifies captured queries. Technical diagnoses recorded SEO signals. Content returns editorial briefs. On-page advises on title, description or H1. Internal Link recommends edges between approved captured paths. Image specifies requirements and alt text. WordPress reviews the recorded Bridge connection and object versions."
 
 func workflowSystemPrompt(stage db.SEOClaimedWorkflowStage) []string {
-	if stage.Definition.ContractVersion == db.SEOContentStageContract {
-		return editorialSystemPrompt(stage.Type)
+	if db.IsSEOEditorialContract(stage.Definition.ContractVersion) {
+		return editorialSystemPrompt(stage.Type, stage.Definition.ContractVersion)
 	}
 	switch stage.Type {
 	case "master":
@@ -133,7 +133,7 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 		return failure("invalid_workflow_snapshot")
 	}
 	if version := stage.Definition.ContractVersion; version != 0 && version != db.SEOSpecialistContractVersion &&
-		(version != db.SEOContentStageContract || stage.Content == nil) {
+		(!db.IsSEOEditorialContract(version) || stage.Content == nil) {
 		return failure("invalid_workflow_snapshot")
 	}
 	deadline := time.Now().Add(time.Duration(stage.Budget.TimeoutSeconds) * time.Second)

@@ -195,6 +195,7 @@ func wpReleaseCapturedSource(fields wordpress.ReleaseFields) *db.SEOOriginalCont
 	content.WordPressEditMode = db.SEOBodyPlain
 	if layout.preserved {
 		content.WordPressEditMode = db.SEOBodyPreserveSlots
+		content.ProtectedBlocks = wpProtectedImageContext(fields.Content)
 	}
 	raw, err := json.Marshal(content)
 	if err != nil || len(raw) > 20000 {

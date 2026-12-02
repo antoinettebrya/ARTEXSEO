@@ -26,23 +26,24 @@ func isSEOHostStage(kind string) bool {
 var ErrSEOReleaseAuthority = errors.New("autonomous release authority changed or is disabled")
 
 type SEOReleaseSettings struct {
-	Enabled           bool     `json:"auto_publish_enabled"`
-	Types             []string `json:"allowed_post_types"`
-	Paths             []string `json:"allowed_paths"`
-	Actions           []string `json:"allowed_actions"`
-	Statuses          []string `json:"allowed_statuses"`
-	DailyPublishes    int      `json:"max_daily_publishes"`
-	DailyUpdates      int      `json:"max_daily_updates"`
-	DailyOperations   int      `json:"max_daily_operations"`
-	TaskTokens        int64    `json:"max_task_tokens"`
-	DailyTokens       int64    `json:"max_daily_tokens"`
-	DailyCost         int64    `json:"max_daily_cost"`
-	FinalQA           bool     `json:"require_final_qa"`
-	IndependentModels bool     `json:"require_independent_models"`
-	Readback          bool     `json:"require_readback"`
-	Rollback          bool     `json:"rollback_if_unchanged"`
-	MonitorHours      []int    `json:"monitor_intervals_hours"`
-	Replan            bool     `json:"auto_replan_enabled"`
+	Enabled           bool            `json:"auto_publish_enabled"`
+	Types             []string        `json:"allowed_post_types"`
+	Paths             []string        `json:"allowed_paths"`
+	Actions           []string        `json:"allowed_actions"`
+	Statuses          []string        `json:"allowed_statuses"`
+	DailyPublishes    int             `json:"max_daily_publishes"`
+	DailyUpdates      int             `json:"max_daily_updates"`
+	DailyOperations   int             `json:"max_daily_operations"`
+	TaskTokens        int64           `json:"max_task_tokens"`
+	DailyTokens       int64           `json:"max_daily_tokens"`
+	DailyCost         int64           `json:"max_daily_cost"`
+	FinalQA           bool            `json:"require_final_qa"`
+	IndependentModels bool            `json:"require_independent_models"`
+	Readback          bool            `json:"require_readback"`
+	Rollback          bool            `json:"rollback_if_unchanged"`
+	MonitorHours      []int           `json:"monitor_intervals_hours"`
+	Replan            bool            `json:"auto_replan_enabled"`
+	Images            *SEOImagePolicy `json:"images,omitempty"`
 }
 
 type SEOReleasePolicy struct {
@@ -83,7 +84,7 @@ func validSEOReleaseSettings(s SEOReleaseSettings, paths []string) bool {
 	if !s.Enabled {
 		return true
 	}
-	if !s.FinalQA || !s.IndependentModels || !s.Readback || !slices.Equal(s.Types, []string{"post"}) ||
+	if !s.Images.valid() || !s.FinalQA || !s.IndependentModels || !s.Readback || !slices.Equal(s.Types, []string{"post"}) ||
 		!slices.Equal(s.Statuses, []string{"publish"}) || len(s.Paths) == 0 || !validSEOPaths(s.Paths) ||
 		len(s.Actions) < 1 || len(s.Actions) > 2 || s.DailyOperations < 1 || s.DailyOperations > 120 ||
 		s.DailyPublishes < 0 || s.DailyPublishes > s.DailyOperations ||
@@ -128,7 +129,7 @@ func (x *SEOBridgeTx) SaveReleasePolicy(owner SEOBridgeMember, change SEORelease
 	if p.Revision != change.Revision {
 		return nil, ErrSEOAutonomousConflict
 	}
-	if change.Settings.Enabled && x.Site.Status != "active" || !validSEOReleaseSettings(change.Settings, x.Site.Paths) {
+	if change.Settings.Images != nil || change.Settings.Enabled && x.Site.Status != "active" || !validSEOReleaseSettings(change.Settings, x.Site.Paths) {
 		return nil, ErrSEOTaskInput
 	}
 	// Disabling creates a new immutable revision and needs no current path scope.

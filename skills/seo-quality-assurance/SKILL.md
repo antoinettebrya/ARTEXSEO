@@ -27,3 +27,5 @@ Rate each `dimension_results` key `passed`, `conditional` or `rejected`.
 - `seo_final_qa` / `final_qa` uses `blocked` or `rejected` when the draft cannot pass. Keep the same dimension values and independently verify the cited source, original and final changes.
 
 Set `overall_status: "passed"` only when all 13 dimensions pass, `verified_facts` matches every citation, and `blocking_issues`, `unsupported_claims` and `source_gaps` are empty. The backend evaluates machine authorization; the Bridge executes and verifies eligible releases.
+
+For `SEOArticleBody@2`, review stable slots, allowed links, preserved lists, Alt and captions, and the planned image uses against the frozen version. Text Final QA covers the plan. The subsequent visual QA independently checks the actual sanitized asset for intended subject, readable text, accessibility and fitness next to the reviewed copy.

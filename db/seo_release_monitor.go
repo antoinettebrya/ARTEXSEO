@@ -316,7 +316,8 @@ func (x *SEOBridgeTx) archiveMonitorPage(s SEOReleaseMonitor, content *SEOOrigin
 func wordpressPageContent(content *SEOOriginalContent) map[string]any {
 	return map[string]any{"status": "complete", "truncated": false, "blocks": content.Blocks,
 		"wordpress_body_sha256": content.WordPressBodyHash, "wordpress_edit_mode": content.WordPressEditMode,
-		"metadata": map[string]string{"title": content.Title, "description": content.Description}}
+		"protected_blocks": content.ProtectedBlocks,
+		"metadata":         map[string]string{"title": content.Title, "description": content.Description}}
 }
 
 func (x *SEOBridgeTx) archiveWordPressPage(path string, at time.Time, capture map[string]any) (string, string, error) {

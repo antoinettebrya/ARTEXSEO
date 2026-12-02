@@ -64,7 +64,7 @@ func (r *seoRegistry) workflowAgent(ctx context.Context, role string) (*db.Agent
 
 func (r *seoRegistry) workflowInputs(ctx context.Context, stage db.SEOClaimedWorkflowStage) (db.SEOWorkflowInput, error) {
 	input := db.SEOWorkflowInput{SEOTaskDetails: stage.SEOTaskDetails, Definition: stage.Definition}
-	editorial := stage.Definition.ContractVersion == db.SEOContentStageContract
+	editorial := db.IsSEOEditorialContract(stage.Definition.ContractVersion)
 	if !editorial {
 		input.Scope.Paths = stage.Definition.Paths
 	}
