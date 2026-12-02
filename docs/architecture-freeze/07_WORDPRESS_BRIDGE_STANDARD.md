@@ -54,10 +54,10 @@ WordPress 测试安装需设置 `ARTEXSEO_PILOT_USER_ID`、`ARTEXSEO_BRIDGE_SITE
 
 V1 的 REST 兼容范围为身份和 V1 历史执行回执读取。已认证的 V1 POST 固定返回 `artexseo_legacy_write_disabled` 和 HTTP 403。测试覆盖缺失及无效站点 ID、有效站点 ID，以及旧开关缺失、为 false 和为 true 的情况。V1 身份明确返回只读能力。V2 派发及回执继续使用 V2 端点。
 
-当前批准人来自 `approval.status=approved` 对应的精确版本。批准决策、个人回执、站点角色和成员权限版本必须匹配。执行前再次检查审批版本、申请人与批准人的身份和当前权限、任务与 QA。V2、V3、V4 的历史样本保留原决策回执。正常重新审批沿用 `0021` 的新审批记录合同。
+当前批准人来自 `approval.status=approved` 对应的精确版本。批准决策、个人回执、站点角色和成员权限版本必须匹配。执行前再次检查审批版本、申请人与批准人的身份和当前权限、任务与 QA。R4-02 使用隔离的合成 V4 样本验证版本查询。R4-03 回归按 `0020` 和 `0021` 完成撤销、独立 QA 和新子审批，并核对原决策回执。
 
 GitHub Actions 的 `wordpress` 作业调用 `integrations/wordpress/test/isolated.sh`，使用按摘要固定的 PostgreSQL 16.16、WordPress 7.1.5 与 PHP 8.3.37、MariaDB 11.4.13、WP-CLI，以及 `go.mod` 固定的 Go。作业要求真实 HTTPS fixture、迁移回归、两版 Schema、生成的 V2 请求和两个 Chromium 尺寸。日志按命名检查项列出 PASS、FAIL 和 SKIPPED，必要用例缺失或跳过时作业失败。Chromium 执行同一隔离 WordPress 和 ARTEX API，包括批准信息、预检、确认、写入、回执刷新和真实版本冲突。
 
 R4-02 本地以 CI 必需模式运行同一脚本，共 21 项 PASS、0 项 FAIL、0 项 SKIPPED。远端结论以对应提交的 Actions 运行记录为准。
 
-WRT-30 保持 **BLOCKED**，待获得专用测试站和明确授权。R4-01 与 R4-02 的外部站点写入次数为 **0**。
+WRT-30 保持 **BLOCKED**，待获得专用测试站和明确授权。R4-01 与 R4-02 的外部站点写入次数为 **0**。R4-03 的试点条件、最小权限、操作流程和证据格式见 [外部试点手册](R4_03_EXTERNAL_PILOT.md)。

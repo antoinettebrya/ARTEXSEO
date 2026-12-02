@@ -38,9 +38,13 @@ type wpFixtureTransport struct {
 	hide   atomic.Bool
 	tamper atomic.Bool
 	sends  atomic.Int32
+	posts  atomic.Int32
 }
 
 func (f *wpFixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodPost {
+		f.posts.Add(1)
+	}
 	post := r.Method == "POST" && strings.HasSuffix(r.URL.Path, "artexseo/v2/executions")
 	if post {
 		f.sends.Add(1)
@@ -231,15 +235,14 @@ func (f *wpFixture) arm(c db.SEOBridgeConnection) {
 	f.t.Setenv("ARTEX_SEO_WORDPRESS_WRITE_PILOT", "1")
 }
 
-func (f *wpFixture) approvalBasis(typ, proposal, task, content, inputs string, scope db.SEOBridgeScope) string {
-	f.t.Helper()
-	id := uuid.NewString()
-	event := uuid.NewString()
-	return f.insertApproval(id, event, typ, proposal, task, content, inputs, scope)
+type wpFixtureApprovalSubject struct {
+	kind, proposal, task, stage, content, inputs string
+	revision                                     int
 }
 
-func (f *wpFixture) insertApproval(id, event, typ, proposal, task, content, inputs string, scope db.SEOBridgeScope) string {
+func (f *wpFixture) insertApproval(subject wpFixtureApprovalSubject, scope db.SEOBridgeScope, parent string) string {
 	f.t.Helper()
+	id := uuid.NewString()
 	tx, err := f.pg.BeginTx(f.t.Context(), nil)
 	if err != nil {
 		f.t.Fatal(err)
@@ -253,14 +256,16 @@ func (f *wpFixture) insertApproval(id, event, typ, proposal, task, content, inpu
 	}
 	e(`INSERT INTO seo.approvals(id,site_id,proposal_type,proposal_id,proposal_revision,proposal_content_hash,proposal_inputs_hash,
 qa_task_id,qa_stage_id,action_count,dependency_count,created_at,expires_at,record)
-VALUES($1,$2,$3,$4,1,$5,$6,$7,'qa-stage',1,1,now(),now()+interval '2 hours',
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,1,1,now(),now()+interval '2 hours',
 jsonb_build_object('contract_version','Approval@1','site_id',$2::text,'approval_id',$1::uuid::text,
-'subject',jsonb_build_object('proposal_type',$3::text,'proposal_id',$4::text,'proposal_revision',1,
-'proposal_content_hash',$5::text,'proposal_inputs_hash',$6::text),
-'qa_binding',jsonb_build_object('qa_task_id',$7::text,'qa_stage_id','qa-stage','qa_status','passed',
-'qa_inputs_hash',$6::text,'qa_native_inputs_hash',$6::text,'qa_content_hash',$5::text,'qa_revision',1,'qa_mode','live'),
-'requester',jsonb_build_object('kind','account','id',$8::text),
-'policy_snapshot',jsonb_build_object('requester_approver_separation',true)))`, id, wpFixtureSite, typ, proposal, content, inputs, task, f.requester)
+'subject',jsonb_build_object('proposal_type',$3::text,'proposal_id',$4::text,'proposal_revision',$5::integer,
+'proposal_content_hash',$6::text,'proposal_inputs_hash',$7::text),
+'qa_binding',jsonb_build_object('qa_task_id',$8::text,'qa_stage_id',$9::text,'qa_status','passed',
+'qa_inputs_hash',$7::text,'qa_native_inputs_hash',$7::text,'qa_content_hash',$6::text,'qa_revision',$5::integer,'qa_mode','live',
+'qa_created_at',(SELECT updated_at FROM seo.tasks WHERE site_id=$2 AND id=$8)),
+'requester',jsonb_build_object('kind','account','id',$10::text),
+'policy_snapshot',jsonb_build_object('requester_approver_separation',true)))`,
+		id, wpFixtureSite, subject.kind, subject.proposal, subject.revision, subject.content, subject.inputs, subject.task, subject.stage, f.requester)
 	raw, _ := json.Marshal(map[string]any{"action_id": scope.ID, "action_type": scope.Type, "locator": scope.Locator,
 		"target_page_id": wpNil(scope.PageID), "target_page_version_id": wpNil(scope.PageVersion), "planned_path": wpNil(scope.PlannedPath),
 		"link_destination_page_id": wpNil(scope.DestinationID), "link_destination_page_version_id": wpNil(scope.DestinationVersion),
@@ -269,9 +274,21 @@ jsonb_build_object('contract_version','Approval@1','site_id',$2::text,'approval_
 VALUES($1,$2,$3,1,$4,NULLIF($5,''),NULLIF($6,''),NULLIF($7,''),NULLIF($8,''),NULLIF($9,''),$10)`,
 		scope.ID, wpFixtureSite, id, scope.Type, scope.PageID, scope.PageVersion, scope.PlannedPath, scope.DestinationID, scope.DestinationVersion, string(raw))
 	e(`INSERT INTO seo.approval_dependencies(site_id,approval_id,ordinal,kind,object_id,version_id,revision,content_hash)
-VALUES($1,$2,1,'qa',$3,'',1,$4)`, wpFixtureSite, id, task, content)
+VALUES($1,$2,1,'qa',$3,'',$4,$5)`, wpFixtureSite, id, subject.task, subject.revision, subject.content)
 	e(`INSERT INTO seo.approval_events(id,site_id,approval_id,version,event_type,status,actor_kind,actor_id,reason_code,created_at)
-VALUES($1,$2,$3,1,'requested','pending','account',$4,'requested',now())`, event, wpFixtureSite, id, f.requester)
+VALUES($1,$2,$3,1,'requested','pending','account',$4,'requested',now())`, uuid.NewString(), wpFixtureSite, id, f.requester)
+	if parent != "" {
+		result, err := tx.Exec(`INSERT INTO seo.approval_reapprovals
+(site_id,approval_id,supersedes_approval_id,parent_status,parent_version,parent_content_hash,reason_code,review_note)
+SELECT site_id,$1,id,status,version,proposal_content_hash,'proposal_updated','Reviewed by an independent QA stage'
+FROM seo.approvals WHERE site_id=$2 AND id=$3`, id, wpFixtureSite, parent)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		if count, err := result.RowsAffected(); err != nil || count != 1 {
+			f.t.Fatalf("reapproval must record one parent: %d %v", count, err)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		f.t.Fatal(err)
 	}
@@ -285,16 +302,18 @@ func wpNil(s string) any {
 	return s
 }
 
-func (f *wpFixture) seedTask(id, kind string) {
+const wpFixtureQAStage = "qa-stage"
+
+func (f *wpFixture) seedTask(id, kind, stage string) {
 	f.t.Helper()
 	f.exec(`INSERT INTO seo.tasks(id,site_id,kind,state,revision,created_at,updated_at,record)
 VALUES($1,$2,$3,'completed',1,now(),now(),jsonb_build_object('stages',
- jsonb_build_array(jsonb_build_object('id','qa-stage','role','seo_qa','task_id',$1::text,'state','completed'))))`, id, wpFixtureSite, kind)
+ jsonb_build_array(jsonb_build_object('id',$4::text,'role','seo_qa','task_id',$1::text,'state','completed'))))`, id, wpFixtureSite, kind, stage)
 }
 
 func (f *wpFixture) seedReport() {
 	f.t.Helper()
-	f.seedTask("report-task", "analysis")
+	f.seedTask("report-task", "analysis", wpFixtureQAStage)
 	// The report's current revision reference is deferred during creation.
 	tx, err := f.pg.Begin()
 	if err != nil {
@@ -316,9 +335,15 @@ VALUES('report-v1',$1,'report','report-task',1,1,now(),'{}')`, wpFixtureSite)
 
 func (f *wpFixture) seedTitle(c db.SEOBridgeConnection, o wordpress.Object, next string, typ string) string {
 	f.t.Helper()
+	subject, scope := f.seedTitleProposal(c, o, next, typ)
+	return f.insertApproval(subject, scope, "")
+}
+
+func (f *wpFixture) seedTitleProposal(c db.SEOBridgeConnection, o wordpress.Object, next, action string) (wpFixtureApprovalSubject, db.SEOBridgeScope) {
+	f.t.Helper()
 	base := uuid.NewString()
 	page, version, task, proposal := base+"-page", base+"-page-version", base+"-task", base+"-proposal"
-	f.seedTask(task, "page_proposal")
+	f.seedTask(task, "page_proposal", wpFixtureQAStage)
 	content, inputs := wordpress.Hash([]byte(proposal)), wordpress.Hash([]byte("inputs"))
 	signals := map[string]string{"wp_connection": c.ID, "wp_id": strconv.FormatInt(o.ID, 10), "wp_version": o.Version(), "wp_fields_hash": wordpress.Digest(o.Values())}
 	raw, _ := json.Marshal(map[string]any{"source_type": "wordpress_edit_draft", "signals": signals})
@@ -331,20 +356,30 @@ ON CONFLICT(site_id,url_key) DO NOTHING`, page, wpFixtureSite)
 	f.exec(`UPDATE seo.pages SET latest_version_id=$2 WHERE id=$1`, page, version)
 	f.exec(`INSERT INTO seo.change_proposals(id,site_id,created_task_id,latest_task_id,source_task_id,report_id,report_version,page_id,base_version_id,latest_revision,created_at,record)
 VALUES($1,$2,$3,$3,'report-task','report',1,$4,$5,1,now(),'{}')`, proposal, wpFixtureSite, task, page, version)
+	subject := wpFixtureApprovalSubject{
+		kind: "page_proposal", proposal: proposal, task: task, stage: wpFixtureQAStage, content: content, inputs: inputs, revision: 1,
+	}
+	f.seedTitleRevision(subject, *o.Title.Raw, next)
+	return subject, db.SEOBridgeScope{Type: action, ID: uuid.NewString(), Locator: "head/title",
+		PageID: page, PageVersion: version, BeforeHash: wordpress.Digest(o.Title.Raw), AfterHash: wordpress.Digest(next), PayloadHash: content}
+}
+
+func (f *wpFixture) seedTitleRevision(subject wpFixtureApprovalSubject, before, after string) {
+	f.t.Helper()
 	f.exec(`INSERT INTO seo.change_proposal_revisions(site_id,proposal_id,revision,content_hash,task_id,created_at,record)
-VALUES($1,$2,1,$3,$4,now(),jsonb_build_object('before',jsonb_build_object('title',$5::text),'after',jsonb_build_object('title',$6::text)))`,
-		wpFixtureSite, proposal, content, task, *o.Title.Raw, next)
+VALUES($1,$2,$3,$4,$5,now(),jsonb_build_object('before',jsonb_build_object('title',$6::text),'after',jsonb_build_object('title',$7::text)))`,
+		wpFixtureSite, subject.proposal, subject.revision, subject.content, subject.task, before, after)
 	f.exec(`INSERT INTO seo.change_proposal_qa(site_id,proposal_id,revision,content_hash,task_id,record)
-VALUES($1,$2,1,$3,$4,jsonb_build_object('site_id',$1::text,'content_hash',$3::text,'stage_id','qa-stage','status','passed','mode','live','role','seo_qa','revision',1))`, wpFixtureSite, proposal, content, task)
-	return f.approvalBasis("page_proposal", proposal, task, content, inputs, db.SEOBridgeScope{Type: typ, ID: uuid.NewString(), Locator: "head/title",
-		PageID: page, PageVersion: version, BeforeHash: wordpress.Digest(o.Title.Raw), AfterHash: wordpress.Digest(next), PayloadHash: content})
+VALUES($1,$2,$3,$4,$5,jsonb_build_object('site_id',$1::text,'content_hash',$4::text,'stage_id',$6::text,
+'status','passed','mode','live','role','seo_qa','revision',$3::integer))`,
+		wpFixtureSite, subject.proposal, subject.revision, subject.content, subject.task, subject.stage)
 }
 
 func (f *wpFixture) seedDraft() string {
 	f.t.Helper()
 	const proposal, task, set = "fresh-proposal", "fresh-body-task", "fixture-material"
-	f.seedTask(set, "material_analysis")
-	f.seedTask(task, "body_proposal")
+	f.seedTask(set, "material_analysis", wpFixtureQAStage)
+	f.seedTask(task, "body_proposal", wpFixtureQAStage)
 	contents := wordpress.Hash([]byte("body-revision"))
 	refs := wordpress.Hash([]byte("body-context"))
 	f.exec(`INSERT INTO seo.material_sets(site_id,id,source_task_id,report_id,report_version,idempotency_key,request_hash,created_at,record,manifest)
@@ -358,9 +393,12 @@ VALUES($1,$2,1,$3,$4,$5,now(),$6)`, wpFixtureSite, proposal, contents, refs, tas
 	f.exec(`INSERT INTO seo.body_proposal_qa(site_id,proposal_id,revision,content_hash,context_hash,task_id,record)
 VALUES($1,$2,1,$3,$4,$5,jsonb_build_object('site_id',$1::text,'content_hash',$3::text,'read',jsonb_build_object('stage_id','qa-stage'),
 'status','passed','mode','live','role','seo_qa','revision',1))`, wpFixtureSite, proposal, contents, refs, task)
-	return f.approvalBasis("body_proposal", proposal, task, contents, refs, db.SEOBridgeScope{ID: uuid.NewString(), Type: "create_body_draft",
+	subject := wpFixtureApprovalSubject{
+		kind: "body_proposal", proposal: proposal, task: task, stage: wpFixtureQAStage, content: contents, inputs: refs, revision: 1,
+	}
+	return f.insertApproval(subject, db.SEOBridgeScope{ID: uuid.NewString(), Type: "create_body_draft",
 		Locator: "body", PlannedPath: "/new-draft", BeforeHash: wordpress.Digest(nil), AfterHash: wordpress.Digest(blocks),
-		PayloadHash: wordpress.Digest([]any{"/new-draft", blocks})})
+		PayloadHash: wordpress.Digest([]any{"/new-draft", blocks})}, "")
 }
 
 func (f *wpFixture) approve(id string) {
@@ -514,6 +552,11 @@ func TestWordPressR401(t *testing.T) {
 		fixture := *f
 		fixture.t = t
 		fixture.verifyApprovalVersion(c, client, draft)
+	})
+	t.Run("ApprovalMembership", func(t *testing.T) {
+		fixture := *f
+		fixture.t = t
+		fixture.verifyApprovalMembership(c, client, draft)
 	})
 	t.Run("DailyActionBudget", func(t *testing.T) {
 		fixture := *f

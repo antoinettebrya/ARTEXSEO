@@ -34,9 +34,15 @@ required = {
     "TestWordPressExecutionReadbackKeepsOriginalBytes",
     "TestWordPressR401",
     "TestWordPressR401/ApprovalVersion",
+    "TestWordPressR401/ApprovalMembership",
     "TestWordPressR401/DailyActionBudget",
     "TestWordPressR401/ConcurrentEdits",
 }
+required.update(
+    f"TestWordPressR401/ApprovalMembership/{member}_{change}"
+    for member in ("requester", "reviewer")
+    for change in ("role_changed", "revision_changed", "membership_revoked", "account_disabled")
+)
 
 if os.environ.get("ARTEX_WP_FIXTURE_REQUIRE_BROWSER") == "1":
     required.update({"TestWordPressR401/Chromium_1440", "TestWordPressR401/Chromium_412"})
