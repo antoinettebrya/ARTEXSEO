@@ -108,6 +108,26 @@ func TestSanitizeJPEGOrientation(t *testing.T) {
 	}
 }
 
+func TestSanitizeAspectOccursAfterOrientation(t *testing.T) {
+	before, raw := testRaster(t)
+	raw = appendAfterPNGHeader(raw, pngTestChunk("eXIf", testTIFFOrientation(6)))
+	asset, err := SanitizeAspect(raw, "3:2")
+	if err != nil || asset.Width != 3 || asset.Height != 2 {
+		t.Fatalf("crop was not based on oriented dimensions: %+v %v", asset, err)
+	}
+	cropped, err := SanitizeAspect(raw, "1:1")
+	if err != nil || cropped.Width != 2 || cropped.Height != 2 {
+		t.Fatalf("expected an approved 2x2 square crop: %+v %v", cropped, err)
+	}
+	pixels, err := webp.Decode(bytes.NewReader(cropped.Data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := color.NRGBAModel.Convert(pixels.At(0, 0)); got != before.NRGBAAt(0, 2) {
+		t.Fatalf("the square crop altered source pixels: %v", got)
+	}
+}
+
 func TestSanitizeRejectsInvalidOrOversizedRasters(t *testing.T) {
 	_, valid := testRaster(t)
 	header := append([]byte(nil), valid[16:29]...)

@@ -20,7 +20,7 @@ const (
 )
 
 func isSEOHostStage(kind string) bool {
-	return kind == SEOReleaseStage || kind == SEOMonitorStage
+	return kind == SEOReleaseStage || kind == SEOMonitorStage || kind == SEOImageStage
 }
 
 var ErrSEOReleaseAuthority = errors.New("autonomous release authority changed or is disabled")
@@ -211,6 +211,13 @@ FROM charged`, run.SiteID, run.TaskID).Scan(&task, &daily, &cost, &unpriced)
 	if err != nil {
 		return err
 	}
+	images, err := seoImageSpend(ctx, q, run.SiteID, run.TaskID)
+	if err != nil {
+		return err
+	}
+	task += images.TaskTokens
+	daily += images.DayTokens
+	cost += float64(images.DayMicros)
 	if task+int64(reserve) > p.TaskTokens || daily+int64(reserve) > p.DailyTokens ||
 		cost+extra > float64(p.DailyCost) || unpriced != 0 {
 		return ErrSEOAutonomousQuota

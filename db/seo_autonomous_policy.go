@@ -238,9 +238,6 @@ func (e *SEOProposalQuotaError) Error() string { return ErrSEOAutonomousQuota.Er
 func (e *SEOProposalQuotaError) Unwrap() error { return ErrSEOAutonomousQuota }
 
 func admitSEOContent(ctx context.Context, tx *sql.Tx, profile SEOSiteProfile, paths []string, request SEOContentRequest) (*SEOContentRun, error) {
-	if request.ImageCount != nil {
-		return nil, ErrSEOAutonomousPolicy
-	}
 	p, err := readAutonomousPolicy(ctx, tx, profile.ID)
 	if err != nil {
 		return nil, err
@@ -288,6 +285,23 @@ FROM seo.autonomous_content_runs WHERE site_id=$1 AND created_at>=`+seoUTCDay, p
 			return nil, err
 		}
 		run.ReleasePolicy = releasePolicy
+	}
+	if run.ReleasePolicy != nil && run.ReleasePolicy.Images != nil {
+		images := run.ReleasePolicy.Images
+		count := images.DefaultCount
+		if request.ImageCount != nil {
+			count = *request.ImageCount
+		}
+		maxUses := images.MaxBodyUses
+		if images.AllowFeatured {
+			maxUses++
+		}
+		if !images.valid() || count < 0 || count > min(images.MaxAssets, maxUses) {
+			return nil, ErrSEOTaskInput
+		}
+		run.ImageCount = &count
+	} else if request.ImageCount != nil && *request.ImageCount != 0 {
+		return nil, ErrSEOAutonomousPolicy
 	}
 	record, page, version, err := currentContentPage(ctx, tx, profile.ID, run.TargetPath, run.TargetURL)
 	if err != nil {

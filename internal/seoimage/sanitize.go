@@ -53,9 +53,19 @@ func imageHash(data []byte) string {
 // Sanitize fully decodes a bounded static raster, applies its camera
 // orientation and emits a deterministic single-frame WebP with no metadata.
 func Sanitize(raw []byte) (Asset, error) {
+	return SanitizeAspect(raw, "flexible")
+}
+
+// SanitizeAspect center-crops the oriented raster to the approved ratio.
+// Visual review receives this exact crop, including any clipped content.
+func SanitizeAspect(raw []byte, ratio string) (Asset, error) {
 	var asset Asset
 	if len(raw) > MaxInputBytes {
 		return asset, ErrImageLimit
+	}
+	ratioWidth, ratioHeight, valid := aspectRatio(ratio)
+	if !valid {
+		return asset, ErrContract
 	}
 	config, format, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil || format != "jpeg" && format != "png" && format != "webp" {
@@ -78,6 +88,19 @@ func Sanitize(raw []byte) (Asset, error) {
 		return asset, ErrImageFormat
 	}
 	oriented := orientRaster(decoded, orientation)
+	if ratioWidth != 0 {
+		w, h := oriented.Bounds().Dx(), oriented.Bounds().Dy()
+		scale := min(w/ratioWidth, h/ratioHeight)
+		if scale == 0 {
+			return asset, ErrImageFormat
+		}
+		width, height := scale*ratioWidth, scale*ratioHeight
+		if width != w || height != h {
+			cropped := image.NewNRGBA(image.Rect(0, 0, width, height))
+			draw.Draw(cropped, cropped.Bounds(), oriented, image.Pt((w-width)/2, (h-height)/2), draw.Src)
+			oriented = cropped
+		}
+	}
 	var wire bytes.Buffer
 	if err := nativewebp.Encode(&wire, oriented, &nativewebp.Options{
 		CompressionLevel: nativewebp.DefaultCompression,

@@ -14,35 +14,37 @@ import (
 const SEOAutonomousApprovalContract = "AutonomousApproval@1"
 
 type SEOAutonomousApproval struct {
-	Contract         string                     `json:"contract"`
-	ID               string                     `json:"approval_id"`
-	Version          int                        `json:"approval_version"`
-	ActorType        string                     `json:"actor_type"`
-	Decision         string                     `json:"decision"`
-	SiteID           string                     `json:"site_id"`
-	TaskID           string                     `json:"task_id"`
-	StageID          string                     `json:"stage_id"`
-	ProposalID       string                     `json:"proposal_id"`
-	ProposalRevision int                        `json:"proposal_revision"`
-	QAID             string                     `json:"qa_id"`
-	QARevision       int                        `json:"qa_revision"`
-	PolicyID         string                     `json:"policy_id"`
-	PolicyRevision   int                        `json:"policy_revision"`
-	ContentHash      string                     `json:"content_hash"`
-	SourceHash       string                     `json:"source_hash"`
-	QAHash           string                     `json:"qa_hash"`
-	TargetObject     string                     `json:"target_object"`
-	TargetRevision   string                     `json:"target_revision,omitempty"`
-	AllowedActions   []string                   `json:"allowed_actions"`
-	WriterModel      SEOPerformedContentModel   `json:"writer_model_snapshot"`
-	ReviewerModel    SEOPerformedContentModel   `json:"reviewer_model_snapshot"`
-	RepairModels     []SEOPerformedContentModel `json:"repair_model_snapshots"`
-	RepairModel      *SEOPerformedContentModel  `json:"repair_model_snapshot,omitempty"`
-	FinalModel       SEOPerformedContentModel   `json:"final_qa_model_snapshot"`
-	IssuedAt         time.Time                  `json:"issued_at"`
-	ExpiresAt        time.Time                  `json:"expires_at"`
-	RevokedAt        *time.Time                 `json:"revoked_at,omitempty"`
-	RevocationReason string                     `json:"revocation_reason,omitempty"`
+	ImageManifest     *SEOImageManifest          `json:"image_manifest,omitempty"`
+	ImageManifestHash string                     `json:"image_manifest_sha256,omitempty"`
+	Contract          string                     `json:"contract"`
+	ID                string                     `json:"approval_id"`
+	Version           int                        `json:"approval_version"`
+	ActorType         string                     `json:"actor_type"`
+	Decision          string                     `json:"decision"`
+	SiteID            string                     `json:"site_id"`
+	TaskID            string                     `json:"task_id"`
+	StageID           string                     `json:"stage_id"`
+	ProposalID        string                     `json:"proposal_id"`
+	ProposalRevision  int                        `json:"proposal_revision"`
+	QAID              string                     `json:"qa_id"`
+	QARevision        int                        `json:"qa_revision"`
+	PolicyID          string                     `json:"policy_id"`
+	PolicyRevision    int                        `json:"policy_revision"`
+	ContentHash       string                     `json:"content_hash"`
+	SourceHash        string                     `json:"source_hash"`
+	QAHash            string                     `json:"qa_hash"`
+	TargetObject      string                     `json:"target_object"`
+	TargetRevision    string                     `json:"target_revision,omitempty"`
+	AllowedActions    []string                   `json:"allowed_actions"`
+	WriterModel       SEOPerformedContentModel   `json:"writer_model_snapshot"`
+	ReviewerModel     SEOPerformedContentModel   `json:"reviewer_model_snapshot"`
+	RepairModels      []SEOPerformedContentModel `json:"repair_model_snapshots"`
+	RepairModel       *SEOPerformedContentModel  `json:"repair_model_snapshot,omitempty"`
+	FinalModel        SEOPerformedContentModel   `json:"final_qa_model_snapshot"`
+	IssuedAt          time.Time                  `json:"issued_at"`
+	ExpiresAt         time.Time                  `json:"expires_at"`
+	RevokedAt         *time.Time                 `json:"revoked_at,omitempty"`
+	RevocationReason  string                     `json:"revocation_reason,omitempty"`
 }
 
 type SEOPerformedContentModel struct {
@@ -224,11 +226,20 @@ func issueSEOAutonomousApproval(ctx context.Context, tx *sql.Tx, w lockedSEOWork
 	if tokens > int64(run.Policy.Settings.MaxTaskTokens) || daily > run.Policy.Settings.MaxDailyTokens || count >= run.Policy.Settings.MaxDailyOperations {
 		return ErrSEOAutonomousQuota
 	}
+	approvalID := uuid.NewString()
+	manifest, err := buildSEOImageManifest(ctx, tx, run, approvalID, ev)
+	if err != nil {
+		return err
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO seo.autonomous_approvals(site_id,task_id,id,proposal_id,proposal_revision,
 policy_id,policy_revision,content_stage_id,reviewer_stage_id,final_stage_id,content_hash,source_hash,qa_hash,allowed_actions,issued_at,expires_at)
 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,ARRAY[$14::text],statement_timestamp(),statement_timestamp()+INTERVAL '24 hours')`,
-		w.site, w.task, uuid.NewString(), run.ProposalID, revision, run.Policy.ID, run.Policy.Revision, ev.content.ID, ev.reviewer.ID, ev.final.ID,
+		w.site, w.task, approvalID, run.ProposalID, revision, run.Policy.ID, run.Policy.Revision, ev.content.ID, ev.reviewer.ID, ev.final.ID,
 		ev.article.ContentHash, ev.article.SourceHash, ev.final.OutputHash, run.Action)
+	if err == nil && manifest != nil {
+		_, err = tx.ExecContext(ctx, `INSERT INTO seo.image_manifests(site_id,task_id,approval_id,sha256,record)
+VALUES($1,$2,$3,$4,$5)`, run.SiteID, run.TaskID, approvalID, seoDigest(manifest), manifest)
+	}
 	return err
 }
 
@@ -291,6 +302,10 @@ WHERE a.site_id=$1 AND a.task_id=$2`, run.SiteID, run.TaskID).Scan(&a.ID, &a.Ver
 	}
 	if len(a.RepairModels) > 0 {
 		a.RepairModel = &a.RepairModels[len(a.RepairModels)-1]
+	}
+	a.ImageManifest, a.ImageManifestHash, err = readSEOImageManifest(x.ctx, x.q, run, &a)
+	if err != nil {
+		return nil, err
 	}
 	return &a, nil
 }

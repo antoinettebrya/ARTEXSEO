@@ -656,6 +656,9 @@ type LLMProfileDTO struct {
 	PriceOutputPerM     float64 `json:"price_output_per_m"`
 	PriceCacheReadPerM  float64 `json:"price_cache_read_per_m"`
 	PriceCacheWritePerM float64 `json:"price_cache_write_per_m"`
+	ImageGeneration     bool    `json:"image_generation"`
+	VisionInput         bool    `json:"vision_input"`
+	PriceImageMicros    int64   `json:"price_image_micros"`
 }
 
 func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
@@ -688,6 +691,9 @@ func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 		PriceOutputPerM:     p.PriceOutputPerM,
 		PriceCacheReadPerM:  p.PriceCacheReadPerM,
 		PriceCacheWritePerM: p.PriceCacheWritePerM,
+		ImageGeneration:     p.ImageGeneration,
+		VisionInput:         p.VisionInput,
+		PriceImageMicros:    p.PriceImageMicros,
 	}
 }
 

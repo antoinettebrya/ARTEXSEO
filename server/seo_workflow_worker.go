@@ -111,11 +111,15 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 		return db.SEOWorkflowOutput{}, err
 	}
 	failure := func(code string) (db.SEOWorkflowOutput, error) { return db.SEOWorkflowOutput{Error: code}, nil }
-	if stage.Type == db.SEOReleaseStage || stage.Type == db.SEOMonitorStage {
+	if stage.Type == db.SEOReleaseStage || stage.Type == db.SEOMonitorStage || stage.Type == db.SEOImageStage {
 		if e.seoHostStage == nil {
 			return failure("host_stage_unavailable")
 		}
-		deadline := time.Now().Add(90 * time.Second)
+		timeout := 90 * time.Second
+		if stage.Type == db.SEOImageStage {
+			timeout = 12 * time.Minute
+		}
+		deadline := time.Now().Add(timeout)
 		if taskDeadline := e.taskDeadline(t); taskDeadline > 0 {
 			deadline = minTime(deadline, time.Unix(taskDeadline, 0))
 		}

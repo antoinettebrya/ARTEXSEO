@@ -351,6 +351,10 @@ function ProfileSheet({
   const [effort, setEffort] = React.useState(NONE);
   const [priority, setPriority] = React.useState("0"); // pool order; higher = tried earlier
   const [poolExclude, setPoolExclude] = React.useState(false);
+  const [imageGeneration, setImageGeneration] = React.useState(false);
+  const [visionInput, setVisionInput] = React.useState(false);
+  const [imagePrice, setImagePrice] = React.useState("0");
+  const canGenerateImages = format === "openai" && imageGeneration;
   const [streaming, setStreaming] = React.useState(true); // true = streaming (default); false = non-streaming
   const [maxTokens, setMaxTokens] = React.useState("0"); // per-reply output cap; 0 = not sent
   const [maxTokensField, setMaxTokensField] = React.useState(NONE); // which field name carries the cap; NONE = max_tokens
@@ -392,6 +396,9 @@ function ProfileSheet({
     setEffort(fromStore(profile?.reasoning_effort));
     setPriority(String(profile?.priority ?? 0));
     setPoolExclude(profile?.pool_exclude ?? false);
+    setImageGeneration(profile?.image_generation ?? false);
+    setVisionInput(profile?.vision_input ?? false);
+    setImagePrice(String((profile?.price_image_micros ?? 0) / 1_000_000));
     setStreaming(profile?.streaming ?? true);
     setMaxTokens(String(profile?.max_tokens ?? 0));
     setMaxTokensField(fromStore(profile?.max_tokens_field));
@@ -478,6 +485,11 @@ function ProfileSheet({
       toast.error(t("Please fill in a name and a model"));
       return;
     }
+    const imagePriceMicros = Math.round(Number(imagePrice) * 1_000_000);
+    if (canGenerateImages && (!Number.isFinite(imagePriceMicros) || imagePriceMicros <= 0 || imagePriceMicros > 100_000_000)) {
+      toast.error("请输入有效的单张图片费用（欧元）");
+      return;
+    }
     if (saving) return;
     setSaving(true);
     try {
@@ -499,7 +511,10 @@ function ProfileSheet({
         thinking_type: toStore(thinkingType),
         reasoning_effort: toStore(effort),
         priority: Number(priority) || 0,
-        pool_exclude: poolExclude,
+        pool_exclude: canGenerateImages || poolExclude,
+        image_generation: canGenerateImages,
+        vision_input: format === "openai" && !canGenerateImages && visionInput,
+        price_image_micros: canGenerateImages ? imagePriceMicros : 0,
         streaming,
         max_tokens: Math.max(0, Number(maxTokens) || 0),
         // The field-name switch only matters for openai (Chat Completions); every other format falls back to the default,
@@ -511,7 +526,8 @@ function ProfileSheet({
         clear_custom_headers: clearCustomHeaders,
         retry,
       });
-      if (isNew) toast.success(t('Created: {name} (use "Set as active" on its card to enable it)', { name: name.trim() }));
+      if (isNew && canGenerateImages) toast.success("生图模型已保存，可在 SEO 模型绑定中选择");
+      else if (isNew) toast.success(t('Created: {name} (use "Set as active" on its card to enable it)', { name: name.trim() }));
       else
         toast.success(
           profile?.is_default ? t("Saved; the active profile takes effect immediately, no restart needed") : t("Saved"),
@@ -589,6 +605,26 @@ function ProfileSheet({
               </Select>
             </div>
           </div>
+
+          {format === "openai" && (
+            <div className="grid gap-3 rounded-md border p-3">
+              <div className="flex items-center justify-between gap-4">
+                <Label htmlFor="p-image-generation">专用生图模型</Label>
+                <Switch id="p-image-generation" checked={canGenerateImages} onCheckedChange={setImageGeneration} disabled={profile?.is_default} />
+              </div>
+              {canGenerateImages ? (
+                <div className="grid gap-2">
+                  <Label htmlFor="p-image-price">单张图片费用（欧元）</Label>
+                  <Input id="p-image-price" type="number" min="0.000001" max="100" step="0.000001" value={imagePrice} onChange={(e) => setImagePrice(e.target.value)} />
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-4">
+                  <Label htmlFor="p-vision-input">支持视觉输入</Label>
+                  <Switch id="p-vision-input" checked={visionInput} onCheckedChange={setVisionInput} />
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="grid gap-2">
             <Label htmlFor="p-model">{t("Model")}</Label>
@@ -838,7 +874,7 @@ function ProfileSheet({
                   )}
                 </p>
               </div>
-              <Switch checked={poolExclude} onCheckedChange={setPoolExclude} aria-label={t("Excluded from pool")} />
+              <Switch checked={canGenerateImages || poolExclude} onCheckedChange={setPoolExclude} disabled={canGenerateImages} aria-label={t("Excluded from pool")} />
             </div>
             <div className="flex items-center justify-between gap-4 border-t pt-3">
               <div className="grid gap-0.5">
@@ -950,7 +986,7 @@ function ProfileSheet({
         </div>
 
         <div className="flex gap-2 border-t px-4 py-3">
-          <Button variant="outline" onClick={testConnection} disabled={testing}>
+          <Button variant="outline" onClick={testConnection} disabled={testing || canGenerateImages}>
             {testing ? <Loader2Icon className="animate-spin" /> : <PlugZapIcon />}
             {testing ? t("Testing…") : t("Test connection")}
           </Button>
@@ -1113,6 +1149,8 @@ export default function LLMPage() {
 
                     <div className="flex flex-wrap gap-x-3 gap-y-0.5 pl-6 text-muted-foreground text-xs">
                       {p.api_key_hint && <span>{p.api_key_hint}</span>}
+                      {p.image_generation && <span>专用生图</span>}
+                      {p.vision_input && <span>视觉输入</span>}
                       <span>
                         {t("{rps}/s · {rpm}/min", { rps: p.rate_per_second, rpm: p.rate_per_minute })}
                       </span>
@@ -1139,7 +1177,7 @@ export default function LLMPage() {
                         size="sm"
                         variant="outline"
                         className="flex-1"
-                        disabled={p.is_default}
+                        disabled={p.is_default || p.image_generation}
                         onClick={(e) => {
                           e.stopPropagation();
                           void activate(p.id, p.name);

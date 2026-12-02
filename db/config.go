@@ -78,6 +78,9 @@ type LLMProfile struct {
 	PriceOutputPerM     float64 `json:"price_output_per_m,omitempty"`
 	PriceCacheReadPerM  float64 `json:"price_cache_read_per_m,omitempty"`
 	PriceCacheWritePerM float64 `json:"price_cache_write_per_m,omitempty"`
+	ImageGeneration     bool    `json:"image_generation"`
+	VisionInput         bool    `json:"vision_input"`
+	PriceImageMicros    int64   `json:"price_image_micros"`
 	// Retry overrides this profile's share of the retry ladder. Zero value =
 	// inherit the global policy (LLMRetryPolicy), so an untouched profile behaves
 	// exactly as before. See RetryOverride.
@@ -97,8 +100,8 @@ type RetryOverride struct {
 // profileCols is the read column list (hint variant, no api key) shared by the
 // list query; profileColsKey is the same with api_key for the single-row loads.
 const profileRetryCols = `COALESCE(retry_connect_attempts,0),COALESCE(retry_connect_interval_ms,0),COALESCE(retry_empty_attempts,0),COALESCE(retry_empty_interval_ms,0),COALESCE(retry_stream_attempts,0),COALESCE(retry_stream_interval_ms,0)`
-const profileCols = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key_hint,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols + `,COALESCE(price_input_per_m,0),COALESCE(price_output_per_m,0),COALESCE(price_cache_read_per_m,0),COALESCE(price_cache_write_per_m,0),COALESCE(user_agent,''),COALESCE(custom_headers,'')`
-const profileColsKey = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols + `,COALESCE(price_input_per_m,0),COALESCE(price_output_per_m,0),COALESCE(price_cache_read_per_m,0),COALESCE(price_cache_write_per_m,0),COALESCE(user_agent,''),COALESCE(custom_headers,'')`
+const profileCols = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key_hint,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols + `,COALESCE(price_input_per_m,0),COALESCE(price_output_per_m,0),COALESCE(price_cache_read_per_m,0),COALESCE(price_cache_write_per_m,0),COALESCE(user_agent,''),COALESCE(custom_headers,''),image_generation,vision_input,price_image_micros`
+const profileColsKey = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols + `,COALESCE(price_input_per_m,0),COALESCE(price_output_per_m,0),COALESCE(price_cache_read_per_m,0),COALESCE(price_cache_write_per_m,0),COALESCE(user_agent,''),COALESCE(custom_headers,''),image_generation,vision_input,price_image_micros`
 
 // scanProfile reads one row in the profileCols / profileColsKey column order. The
 // 7th column lands in APIKeyHint or APIKey depending on which list the caller used.
@@ -110,7 +113,7 @@ func scanProfile(sc interface{ Scan(...any) error }, into *string, p *LLMProfile
 		&p.Retry.Empty.Attempts, &p.Retry.Empty.IntervalMS,
 		&p.Retry.Stream.Attempts, &p.Retry.Stream.IntervalMS,
 		&p.PriceInputPerM, &p.PriceOutputPerM, &p.PriceCacheReadPerM, &p.PriceCacheWritePerM,
-		&p.UserAgent, &p.CustomHeaders}
+		&p.UserAgent, &p.CustomHeaders, &p.ImageGeneration, &p.VisionInput, &p.PriceImageMicros}
 	err := sc.Scan(append(columns, extra...)...)
 	if err != nil {
 		return err
@@ -191,6 +194,14 @@ ORDER BY is_default DESC, priority DESC, id ASC`)
 // SaveProfile inserts (id==0) or updates a profile. A blank key keeps the
 // existing key only when the locked row still has the same outbound route.
 func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
+	if p.ImageGeneration {
+		p.PoolExclude = true
+	}
+	if (p.ImageGeneration || p.VisionInput) && p.Format != "openai" ||
+		p.ImageGeneration && (p.VisionInput || p.PriceImageMicros <= 0) ||
+		!p.ImageGeneration && p.PriceImageMicros != 0 || p.PriceImageMicros > 100_000_000 {
+		return 0, ErrLLMProfileImageCapability
+	}
 	// Pasted keys can carry surrounding whitespace; every reader that goes
 	// through ConfigFrom trims, so store the trimmed form or the raw value
 	// leaks into paths that assign it directly (the llm/test fallback).
@@ -218,14 +229,17 @@ func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 	routeChanged := false
 	if id != 0 {
 		var oldFormat, oldBase, oldProxy string
-		var hasKey bool
-		err := tx.QueryRow(`SELECT format, COALESCE(base_url,''), COALESCE(proxy,''), COALESCE(api_key,'') <> ''
-FROM llm_profiles WHERE id=$1 FOR UPDATE`, id).Scan(&oldFormat, &oldBase, &oldProxy, &hasKey)
+		var hasKey, isDefault bool
+		err := tx.QueryRow(`SELECT format, COALESCE(base_url,''), COALESCE(proxy,''), COALESCE(api_key,'') <> '', is_default
+FROM llm_profiles WHERE id=$1 FOR UPDATE`, id).Scan(&oldFormat, &oldBase, &oldProxy, &hasKey, &isDefault)
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, ErrLLMProfileNotFound
 		}
 		if err != nil {
 			return 0, err
+		}
+		if p.ImageGeneration && isDefault {
+			return 0, ErrLLMProfileImageCapability
 		}
 		oldProxy, err = openSecret(colLLMProxy, oldProxy)
 		if err != nil {
@@ -246,19 +260,19 @@ FROM llm_profiles WHERE id=$1 FOR UPDATE`, id).Scan(&oldFormat, &oldBase, &oldPr
 	}
 	r := p.Retry.Clamped()
 	if id == 0 {
-		err = tx.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms,user_agent,custom_headers)
-VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26) RETURNING id`,
+		err = tx.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms,user_agent,custom_headers,image_generation,vision_input,price_image_micros)
+VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29) RETURNING id`,
 			p.Name, p.Format, p.BaseURL, proxy, p.Model, key, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
-			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.UserAgent, headerValue).Scan(&id)
+			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.UserAgent, headerValue, p.ImageGeneration, p.VisionInput, p.PriceImageMicros).Scan(&id)
 	} else {
 		_, err = tx.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,
 api_key=CASE WHEN $6::text='' THEN api_key ELSE $6 END,api_key_hint=CASE WHEN $6::text='' THEN api_key_hint ELSE $7 END,
 rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,
 thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,
 retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,
-retry_stream_interval_ms=$24,user_agent=$25,custom_headers=CASE WHEN $27 THEN $28 ELSE custom_headers END WHERE id=$26`,
+retry_stream_interval_ms=$24,user_agent=$25,custom_headers=CASE WHEN $27 THEN $28 ELSE custom_headers END,image_generation=$29,vision_input=$30,price_image_micros=$31 WHERE id=$26`,
 			p.Name, p.Format, p.BaseURL, proxy, p.Model, key, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
-			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.UserAgent, p.ID, replaceHeaders, headerValue)
+			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.UserAgent, p.ID, replaceHeaders, headerValue, p.ImageGeneration, p.VisionInput, p.PriceImageMicros)
 	}
 	if err != nil {
 		return id, err
@@ -273,6 +287,7 @@ retry_stream_interval_ms=$24,user_agent=$25,custom_headers=CASE WHEN $27 THEN $2
 }
 
 var (
+	ErrLLMProfileImageCapability   = errors.New("invalid visual input, image generation or per-image price for this profile")
 	ErrActiveLLMProfileDelete      = errors.New("cannot delete the active LLM profile; activate another profile first")
 	ErrLLMProfileReferencesChanged = errors.New("LLM profile references changed while deleting; retry the request")
 	ErrLLMProfileHistoryReference  = errors.New("the LLM profile is referenced by historical records")
@@ -530,11 +545,19 @@ func (d *DB) SetActiveProfile(id int64) error {
 	if _, err := tx.Exec(`UPDATE llm_profiles SET is_default=false WHERE is_default`); err != nil {
 		return err
 	}
-	res, err := tx.Exec(`UPDATE llm_profiles SET is_default=true WHERE id=$1`, id)
+	res, err := tx.Exec(`UPDATE llm_profiles SET is_default=true WHERE id=$1 AND NOT image_generation`, id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
+		var imageOnly bool
+		err := tx.QueryRow(`SELECT image_generation FROM llm_profiles WHERE id=$1`, id).Scan(&imageOnly)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if imageOnly {
+			return ErrLLMProfileImageCapability
+		}
 		return ErrLLMProfileNotFound
 	}
 	return tx.Commit()

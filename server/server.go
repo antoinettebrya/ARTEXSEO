@@ -47,9 +47,11 @@ var BuildVersion = "dev"
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
-	m      *Manager
-	engine *Engine
-	ctx    context.Context
+	m                   *Manager
+	engine              *Engine
+	seoImageProvidersMu sync.Mutex
+	seoImageProviders   map[db.SEOProfileRef]*agent.ImageProvider
+	ctx                 context.Context
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
@@ -649,6 +651,7 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 
 func profileAgentConfig(p *db.LLMProfile) agent.Config {
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+	cfg.ImageGeneration = p.ImageGeneration
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType

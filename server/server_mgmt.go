@@ -2154,6 +2154,9 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		PriceOutputPerM     *float64 `json:"price_output_per_m"`
 		PriceCacheReadPerM  *float64 `json:"price_cache_read_per_m"`
 		PriceCacheWritePerM *float64 `json:"price_cache_write_per_m"`
+		ImageGeneration     *bool    `json:"image_generation"`
+		VisionInput         *bool    `json:"vision_input"`
+		PriceImageMicros    *int64   `json:"price_image_micros"`
 	}
 	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
@@ -2222,6 +2225,16 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	price(body.PriceOutputPerM, &p.PriceOutputPerM, old.PriceOutputPerM)
 	price(body.PriceCacheReadPerM, &p.PriceCacheReadPerM, old.PriceCacheReadPerM)
 	price(body.PriceCacheWritePerM, &p.PriceCacheWritePerM, old.PriceCacheWritePerM)
+	p.ImageGeneration, p.VisionInput, p.PriceImageMicros = old.ImageGeneration, old.VisionInput, old.PriceImageMicros
+	if body.ImageGeneration != nil {
+		p.ImageGeneration = *body.ImageGeneration
+	}
+	if body.VisionInput != nil {
+		p.VisionInput = *body.VisionInput
+	}
+	if body.PriceImageMicros != nil {
+		p.PriceImageMicros = *body.PriceImageMicros
+	}
 	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
 	}
@@ -2251,7 +2264,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := pg.SaveProfile(&p)
 	switch {
-	case errors.Is(err, db.ErrLLMCredentialRouteChanged):
+	case errors.Is(err, db.ErrLLMCredentialRouteChanged), errors.Is(err, db.ErrLLMProfileImageCapability):
 		writeErr(w, 400, err.Error())
 		return
 	case errors.Is(err, db.ErrLLMProfileNotFound):
@@ -2376,7 +2389,11 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := pg.SetActiveProfile(body.ID); err != nil {
-		writeErr(w, 500, err.Error())
+		status := http.StatusInternalServerError
+		if errors.Is(err, db.ErrLLMProfileImageCapability) {
+			status = http.StatusBadRequest
+		}
+		writeErr(w, status, err.Error())
 		return
 	}
 	s.invalidateProfileAgents() // active change may affect pinned-task fallbacks

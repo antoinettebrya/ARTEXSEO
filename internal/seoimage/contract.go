@@ -160,9 +160,10 @@ func ValidatePlan(items []PlanItem, body Body, count, maxFeatured int) error {
 	seen := make(map[string]bool, len(items))
 	featured := 0
 	for _, item := range items {
+		_, _, validRatio := aspectRatio(item.AspectRatio)
 		if !stableID.MatchString(item.ID) || seen[item.ID] || strings.TrimSpace(item.Purpose) == "" ||
 			!editorialText(item.Purpose, 280) || !editorialText(item.Alt, 125) ||
-			!slices.Contains([]string{"1:1", "4:3", "3:2", "16:9", "9:16", "flexible"}, item.AspectRatio) {
+			!validRatio {
 			return ErrContract
 		}
 		if (item.Usage == "informative" && strings.TrimSpace(item.Alt) == "") ||
@@ -182,4 +183,23 @@ func ValidatePlan(items []PlanItem, body Body, count, maxFeatured int) error {
 		return ErrContract
 	}
 	return nil
+}
+
+func aspectRatio(ratio string) (int, int, bool) {
+	switch ratio {
+	case "flexible":
+		return 0, 0, true
+	case "1:1":
+		return 1, 1, true
+	case "4:3":
+		return 4, 3, true
+	case "3:2":
+		return 3, 2, true
+	case "16:9":
+		return 16, 9, true
+	case "9:16":
+		return 9, 16, true
+	default:
+		return 0, 0, false
+	}
 }

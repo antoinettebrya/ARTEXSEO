@@ -19,8 +19,19 @@ type SEOImagePolicy struct {
 }
 
 func (p *SEOImagePolicy) valid() bool {
-	return p == nil || p.DefaultCount >= 0 && p.DefaultCount <= p.MaxAssets &&
+	if p == nil {
+		return true
+	}
+	maxUses := p.MaxBodyUses
+	if p.AllowFeatured {
+		maxUses++
+	}
+	return p.DefaultCount >= 0 && p.DefaultCount <= min(p.MaxAssets, maxUses) &&
 		p.MaxAssets >= 0 && p.MaxAssets <= 8 && p.MaxBodyUses >= 0 && p.MaxBodyUses <= p.MaxAssets &&
 		p.MaxAttempts >= 1 && p.MaxAttempts <= 3 && p.TaskCost >= 1 &&
 		p.DailyCost >= p.TaskCost && p.DailyCost <= 1000000000
+}
+
+func (r *SEOContentRun) HasImagePlan() bool {
+	return r != nil && r.ImageCount != nil && *r.ImageCount > 0
 }

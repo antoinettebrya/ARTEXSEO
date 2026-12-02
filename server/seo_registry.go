@@ -29,6 +29,8 @@ const (
 )
 
 var seoAgents = []db.SEOAgentSeed{
+	{Key: db.SEOImageGenRole, Name: "SEO 图片生成", Role: "worker", Description: "按已审核计划生成受控图片资产。", Skills: []string{"image-brief"}, Enabled: true},
+	{Key: db.SEOVisualQARole, Name: "SEO 独立视觉审核", Role: "worker", Description: "独立审核最终净化图片与文本说明。", Skills: []string{"seo-quality-assurance"}, Enabled: true},
 	{Key: db.SEOMasterRole, Name: "SEO Master", Role: "main", Description: "Coordinate scoped objectives, evidence and independent review.", Skills: []string{seoPlanningSkill}, Enabled: true},
 	{Key: "seo_goal_analyzer", Name: "SEO Goal Analyst", Role: "goals", Description: "Translate goals into testable SEO objectives.", Skills: []string{"search-intent-analysis"}},
 	{Key: db.SEOPlanningRole, Name: "SEO Planner", Role: "planner", Description: "Prepare a read-only plan from the site's frozen scope and recorded evidence.", Skills: []string{seoPlanningSkill}, Enabled: true},

@@ -55,14 +55,22 @@ export function SEOModelBindings({ profiles }: { profiles: LLMProfile[] }) {
   const statuses = new Map(settings.profiles.map((status) => [status.profile_id, status]));
   const primary = statuses.get(draft.primary_profile_id);
   const roleNames = new Set([
+    "seo_image_gen",
+    "seo_visual_qa",
     ...settings.legacy_roles.map((item) => item.role),
     ...settings.bindings.map((item) => item.role),
   ]);
-  const backupIDs = new Set([...draft.backup_profile_ids, ...profiles.filter((p) => !p.pool_exclude).map((p) => p.id)]);
+  const compatible = (p?: LLMProfile) => Boolean(p && (
+    draft.role === "seo_image_gen" ? p.image_generation :
+      draft.role === "seo_visual_qa" ? p.vision_input && !p.image_generation : !p.image_generation
+  ));
+  const usableBackup = (id: string) => {
+    const p = profileByID.get(id);
+    return Boolean(statuses.get(id)?.usable && compatible(p) && (!p?.pool_exclude || draft.role === "seo_image_gen"));
+  };
+  const backupIDs = new Set([...draft.backup_profile_ids, ...profiles.filter((p) => usableBackup(p.id)).map((p) => p.id)]);
   const legacy = settings.legacy_roles.find((item) => item.role === draft.role);
-  const draftBackupsValid = draft.backup_profile_ids.every(
-    (id) => statuses.get(id)?.usable && profileByID.has(id) && !profileByID.get(id)?.pool_exclude,
-  );
+  const draftBackupsValid = draft.backup_profile_ids.every(usableBackup);
 
   function chooseRole(role: string) {
     const stored = settings?.bindings.find((binding) => binding.role === role);
@@ -172,7 +180,7 @@ export function SEOModelBindings({ profiles }: { profiles: LLMProfile[] }) {
               </option>
             )}
             {profiles.map((profile) => (
-              <option key={profile.id} value={profile.id} disabled={!statuses.get(profile.id)?.usable}>
+              <option key={profile.id} value={profile.id} disabled={!statuses.get(profile.id)?.usable || !compatible(profile)}>
                 {profile.name} · {profile.model}
                 {statuses.get(profile.id)?.revoked ? ` · ${t("Revoked for SEO")}` : ""}
               </option>
@@ -193,7 +201,7 @@ export function SEOModelBindings({ profiles }: { profiles: LLMProfile[] }) {
                     <input
                       type="checkbox"
                       checked={selected}
-                      disabled={!selected && (!profile || profile.pool_exclude || !statuses.get(id)?.usable)}
+                      disabled={!selected && !usableBackup(id)}
                       onChange={(event) => {
                         const checked = event.target.checked;
                         setDraft((value) => ({
@@ -220,7 +228,7 @@ export function SEOModelBindings({ profiles }: { profiles: LLMProfile[] }) {
           </p>
         )}
         <div className="flex flex-wrap gap-2">
-          <Button type="submit" disabled={!draft.role || !primary?.usable || !draftBackupsValid}>
+          <Button type="submit" disabled={!draft.role || !primary?.usable || !compatible(profileByID.get(draft.primary_profile_id)) || !draftBackupsValid}>
             {t("Save")}
           </Button>
           {primary && !primary.revoked && (

@@ -368,7 +368,8 @@ func (d *DB) FinishSEOWorkflowStage(ctx context.Context, shared, intent int64, t
 	if out.Error != "" {
 		state, node = "failed", "exhausted"
 	}
-	if out.Error == "model_delivery_unknown" || out.Error == "wordpress_delivery_unknown" || out.Error == "wordpress_readback_pending" {
+	if out.Error == "model_delivery_unknown" || out.Error == "wordpress_delivery_unknown" ||
+		out.Error == "wordpress_readback_pending" || out.Error == ErrSEOImageDeliveryUnknown.Error() {
 		state = "unknown"
 	}
 	body, err := json.Marshal(out)
@@ -400,6 +401,13 @@ output_hash=encode(sha256(convert_to(($3::jsonb)::text,'UTF8')),'hex'),completed
 				return nil, err
 			}
 			return nil, tx.Commit()
+		}
+		if stage.Type == SEOImageStage && out.Error == "" {
+			terminal, err = finalizeSEOImageStage(ctx, tx, w, stage)
+			if err != nil {
+				return nil, err
+			}
+			return terminal, tx.Commit()
 		}
 		status := "done"
 		if out.Error != "" {

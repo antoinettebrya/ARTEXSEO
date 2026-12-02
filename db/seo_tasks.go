@@ -251,6 +251,9 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 			if err := freezeSEOContentModels(ctx, tx, models, content.Policy, policy); err != nil {
 				return "", nil, err
 			}
+			if err := FreezeSEOImageModels(ctx, tx, models, content, policy); err != nil {
+				return "", nil, err
+			}
 			timeout = 1800
 		}
 		workflowJSON, err = json.Marshal(models)

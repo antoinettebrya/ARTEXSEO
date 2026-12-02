@@ -187,7 +187,7 @@ func insertSEOContentStage(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow,
 	spec := SEOWorkflowStageSpec{Key: editorialStageKey(kind, revision), Role: role, Purpose: purpose,
 		Paths: []string{w.content.TargetPath}, DependsOn: deps, Priority: 10, TokenBudget: int(model.Budget.StageTokens),
 		ContractVersion: SEOContentStageContract, ProposalRevision: revision}
-	if w.content.ImageCount != nil {
+	if w.content.HasImagePlan() {
 		spec.ContractVersion = SEOImageEditorialContract
 	}
 	return insertSEOWorkflowStage(ctx, tx, w.site, w.task, w.shared, w.exploration, 0, kind, w.generation, 1, spec, model)
@@ -570,20 +570,14 @@ func advanceSEOContent(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, sta
 		if result.QA == nil || result.QA.Report.Status != "passed" {
 			return closeSEOWorkflow(ctx, tx, w, "failed", "auto_review_blocked")
 		}
-		if err := issueSEOAutonomousApproval(ctx, tx, w, stage); errors.Is(err, ErrSEOAutonomousConflict) ||
-			errors.Is(err, ErrSEOAutonomousQuota) || errors.Is(err, ErrSEOAutonomousPolicy) || errors.Is(err, ErrSEOModelIndependence) {
-			return closeSEOWorkflow(ctx, tx, w, "failed", "auto_review_blocked")
-		} else if err != nil {
-			return nil, err
-		}
-		if w.content.ReleasePolicy != nil {
-			spec := workflowSystemStage(SEOReleaseStage, SEOWordPressRole, "Verify approved content and execute the site release policy",
+		if w.content.HasImagePlan() {
+			spec := workflowSystemStage(SEOImageStage, SEOImageGenRole, "Generate and independently review approved article images",
 				[]string{w.content.TargetPath}, w.generation, []string{stage.Key})
 			spec.ContractVersion, spec.TokenBudget = seoHostStageContract, 0
 			return nil, insertSEOWorkflowStage(ctx, tx, w.site, w.task, w.shared, w.exploration, 0,
-				SEOReleaseStage, w.generation, 1, spec, SEOModelSnapshot{})
+				SEOImageStage, w.generation, 1, spec, SEOModelSnapshot{})
 		}
-		return closeSEOWorkflow(ctx, tx, w, "done", "")
+		return finalizeSEOContent(ctx, tx, w, stage, stage.Key)
 	}
 	next, deps := "review", []string{stage.Key}
 	if kind == "review" {
@@ -607,6 +601,44 @@ func advanceSEOContent(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, sta
 	}
 	role, _ := seoEditorialStage(next)
 	return nil, insertSEOContentStage(ctx, tx, w, next, revision, deps, models[role])
+}
+
+func finalizeSEOImageStage(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, stage SEOWorkflowStage) (*SEOTerminalState, error) {
+	if !w.content.HasImagePlan() || len(stage.Dependencies) != 1 {
+		return nil, ErrSEOAutonomousConflict
+	}
+	final, _, err := readEditorialStage(ctx, tx, w.site, w.task, stage.Dependencies[0])
+	if err != nil {
+		return nil, err
+	}
+	return finalizeSEOContent(ctx, tx, w, final, stage.Key)
+}
+
+func finalizeSEOContent(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, final SEOWorkflowStage, after string) (*SEOTerminalState, error) {
+	if err := requireSEOContentPolicy(ctx, tx, w.content); errors.Is(err, ErrSEOAutonomousPolicy) {
+		return closeSEOWorkflow(ctx, tx, w, "failed", "auto_review_blocked")
+	} else if err != nil {
+		return nil, err
+	}
+	if err := issueSEOAutonomousApproval(ctx, tx, w, final); errors.Is(err, ErrSEOAutonomousConflict) ||
+		errors.Is(err, ErrSEOAutonomousQuota) || errors.Is(err, ErrSEOAutonomousPolicy) ||
+		errors.Is(err, ErrSEOModelIndependence) || errors.Is(err, ErrSEOReleaseAuthority) ||
+		errors.Is(err, ErrSEOImageRequired) || errors.Is(err, ErrSEOImageDeliveryUnknown) {
+		return closeSEOWorkflow(ctx, tx, w, "failed", "auto_review_blocked")
+	} else if err != nil {
+		return nil, err
+	}
+	if w.content.HasImagePlan() {
+		return closeSEOWorkflow(ctx, tx, w, "done", "media_release_pending")
+	}
+	if w.content.ReleasePolicy != nil {
+		spec := workflowSystemStage(SEOReleaseStage, SEOWordPressRole, "Verify approved content and execute the site release policy",
+			[]string{w.content.TargetPath}, w.generation, []string{after})
+		spec.ContractVersion, spec.TokenBudget = seoHostStageContract, 0
+		return nil, insertSEOWorkflowStage(ctx, tx, w.site, w.task, w.shared, w.exploration, 0,
+			SEOReleaseStage, w.generation, 1, spec, SEOModelSnapshot{})
+	}
+	return closeSEOWorkflow(ctx, tx, w, "done", "")
 }
 
 func readSEOContentModels(ctx context.Context, q seoReadRow, site, task string) (map[string]SEOModelSnapshot, error) {

@@ -1194,6 +1194,9 @@ export interface LLMProfile {
   // true (default) = streaming (SSE) | false = genuinely non-streaming (stream:false, one-shot response).
   streaming?: boolean;
   // Cost ledger: EUR per 1M tokens (0/absent = unset).
+  image_generation?: boolean;
+  vision_input?: boolean;
+  price_image_micros?: number;
   price_input_per_m?: number;
   price_output_per_m?: number;
   price_cache_read_per_m?: number;

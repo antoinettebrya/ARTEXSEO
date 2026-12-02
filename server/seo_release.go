@@ -499,6 +499,9 @@ func (s *Server) executeSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 }
 
 func (s *Server) runSEOHostStage(ctx context.Context, stage db.SEOClaimedWorkflowStage, token string) (db.SEOWorkflowOutput, error) {
+	if stage.Type == db.SEOImageStage {
+		return s.runSEOImageStage(ctx, stage, token)
+	}
 	if stage.Type == db.SEOMonitorStage {
 		return s.runSEOReleaseMonitor(ctx, stage, token)
 	}

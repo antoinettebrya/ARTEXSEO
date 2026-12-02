@@ -82,6 +82,7 @@ type SEOModelPrice struct {
 	OutputPerM     float64 `json:"output_per_m,omitempty"`
 	CacheReadPerM  float64 `json:"cache_read_per_m,omitempty"`
 	CacheWritePerM float64 `json:"cache_write_per_m,omitempty"`
+	ImageMicros    int64   `json:"image_micros,omitempty"`
 }
 
 type SEOModelCandidate struct {
@@ -90,6 +91,8 @@ type SEOModelCandidate struct {
 	Model           string        `json:"model"`
 	MaxOutputTokens int           `json:"max_output_tokens"`
 	ContextWindowK  int           `json:"context_window_k"`
+	ImageGeneration bool          `json:"image_generation,omitempty"`
+	VisionInput     bool          `json:"vision_input,omitempty"`
 	RatePerSecond   float64       `json:"rate_per_second"`
 	RatePerMinute   float64       `json:"rate_per_minute"`
 	Retry           RetryOverride `json:"retry"`
@@ -208,6 +211,11 @@ func (d *DB) SaveSEOModelBinding(ctx context.Context, binding SEOModelBinding) (
 	if len(profiles) != len(ids) {
 		return SEOModelBinding{}, ErrSEOModelUnavailable
 	}
+	for _, candidate := range profiles {
+		if !profileSupportsSEORole(candidate.Profile, binding.Role) {
+			return SEOModelBinding{}, ErrSEOModelBindingInvalid
+		}
+	}
 	if binding.LegacyRoleRevision > 0 && binding.LegacyRoleRevision != old.LegacyRoleRevision {
 		var exists bool
 		if err := tx.QueryRowContext(ctx, `SELECT to_regclass('seo.agents') IS NOT NULL`).Scan(&exists); err != nil {
@@ -270,7 +278,7 @@ func lockSEOModelProfiles(ctx context.Context, tx *sql.Tx, ids []int64) (map[int
 		err := scanProfile(tx.QueryRowContext(ctx, `SELECT `+profileColsKey+`,config_revision,seo_revoked_at
 FROM llm_profiles WHERE id=$1 FOR SHARE`, id), &profile.APIKey, &profile, &revision, &revoked)
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && (revoked.Valid || strings.TrimSpace(profile.Model) == "" ||
-			(profile.Format != "ollama" && profile.APIKey == "") || (id != ids[0] && profile.PoolExclude))) {
+			(profile.Format != "ollama" && profile.APIKey == "") || (id != ids[0] && profile.PoolExclude && !profile.ImageGeneration))) {
 			continue
 		}
 		if err != nil {
@@ -282,6 +290,17 @@ FROM llm_profiles WHERE id=$1 FOR SHARE`, id), &profile.APIKey, &profile, &revis
 		}
 	}
 	return profiles, nil
+}
+
+func profileSupportsSEORole(profile LLMProfile, role string) bool {
+	switch role {
+	case SEOImageGenRole:
+		return profile.ImageGeneration
+	case SEOVisualQARole:
+		return profile.VisionInput && !profile.ImageGeneration
+	default:
+		return !profile.ImageGeneration
+	}
 }
 
 func (d *DB) FreezeSEOModelBinding(ctx context.Context, role string, budget SEOModelBudget) (SEOModelSnapshot, error) {
@@ -319,6 +338,11 @@ func freezeSEOModelBinding(ctx context.Context, tx *sql.Tx, role string, budget 
 		return SEOModelSnapshot{}, err
 	}
 
+	for id, frozen := range profiles {
+		if !profileSupportsSEORole(frozen.Profile, role) {
+			delete(profiles, id)
+		}
+	}
 	if len(profiles) == 0 {
 		return SEOModelSnapshot{}, ErrSEOModelUnavailable
 	}
@@ -356,10 +380,11 @@ VALUES($1,$2,$3) ON CONFLICT (profile_id,config_revision) DO NOTHING`, id, froze
 		snapshot.Candidates = append(snapshot.Candidates, SEOModelCandidate{
 			SEOProfileRef: frozen.SEOProfileRef, Provider: p.Format, Model: p.Model,
 			MaxOutputTokens: maxOutput, ContextWindowK: p.ContextWindowK,
+			ImageGeneration: p.ImageGeneration, VisionInput: p.VisionInput,
 			RatePerSecond: p.RatePerSecond, RatePerMinute: p.RatePerMinute,
 			Retry: RetryOverride{Connect: p.Retry.Connect.Or(policy.Connect), Empty: p.Retry.Empty.Or(policy.Empty), Stream: p.Retry.Stream.Or(policy.Stream)},
 			Price: SEOModelPrice{Currency: "EUR", InputPerM: p.PriceInputPerM, OutputPerM: p.PriceOutputPerM,
-				CacheReadPerM: p.PriceCacheReadPerM, CacheWritePerM: p.PriceCacheWritePerM},
+				CacheReadPerM: p.PriceCacheReadPerM, CacheWritePerM: p.PriceCacheWritePerM, ImageMicros: p.PriceImageMicros},
 		})
 	}
 	return snapshot, nil
