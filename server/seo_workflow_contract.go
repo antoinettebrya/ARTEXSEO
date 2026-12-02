@@ -127,6 +127,7 @@ type workflowPrior struct {
 	Roles        []string              `json:"suggested_roles,omitempty"`
 	Observations []workflowObservation `json:"observations,omitempty"`
 	Gaps         []string              `json:"gaps,omitempty"`
+	Artifact     *workflowObservation  `json:"specialist_result,omitempty"`
 }
 
 func workflowPriorResults(stages []db.SEOWorkflowStage, paths []string) (json.RawMessage, error) {
@@ -152,7 +153,7 @@ func workflowPriorResults(stages []db.SEOWorkflowStage, paths []string) (json.Ra
 				row.Summary, row.Objectives, row.Gaps = result.Summary, result.Objectives, result.Gaps
 			}
 		} else {
-			var result workflowFindings
+			var result workflowSpecialistResult
 			if err := json.Unmarshal(stage.Output.Result, &result); err != nil {
 				return nil, err
 			}
@@ -172,13 +173,49 @@ func workflowPriorResults(stages []db.SEOWorkflowStage, paths []string) (json.Ra
 					break
 				}
 			}
+			for _, artifact := range result.Artifacts {
+				target := artifact.text("target_path")
+				if slices.Contains(visible, artifact.Path) && (target == "" || slices.Contains(paths, target)) {
+					row.Artifact = workflowArtifactExcerpt(artifact)
+					break
+				}
+			}
 		}
 		prior = append(prior, row)
 	}
 	if len(prior) == 0 {
 		return nil, nil
 	}
+	full, err := json.Marshal(prior)
+	if err != nil || len(full) <= 4200 {
+		return full, err
+	}
+	// Keep a short record for each dependency when the full excerpts are large.
+	for i := range prior {
+		row := &prior[i]
+		row.Summary = workflowSnippet(row.Summary, 72)
+		row.Gaps = nil
+		row.Observations = row.Observations[:min(1, len(row.Observations))]
+		if row.Artifact != nil {
+			row.Observations = nil
+		}
+	}
 	return json.Marshal(prior)
+}
+
+func workflowArtifactExcerpt(artifact workflowArtifact) *workflowObservation {
+	for _, key := range []string{"query", "finding", "working_title", "suggestion", "anchor", "purpose", "review_note"} {
+		if value := artifact.text(key); value != "" {
+			if intent := artifact.text("intent"); intent != "" {
+				value += " (" + intent + ")"
+			}
+			if target := artifact.text("target_path"); target != "" {
+				value += " → " + target
+			}
+			return &workflowObservation{Path: artifact.Path, Text: workflowSnippet(value, 120), Evidence: artifact.Evidence[:min(2, len(artifact.Evidence))]}
+		}
+	}
+	return nil
 }
 
 func workflowSnippet(value string, length int) string {
@@ -241,8 +278,13 @@ func parseWorkflowOutput(raw string, stage db.SEOClaimedWorkflowStage, input db.
 		}
 		body, err := json.Marshal(plan)
 		return body, false, err
-	case "specialist", "summary":
-		return parseWorkflowFindings(raw, stage.Type == "summary", input)
+	case "specialist":
+		if stage.Definition.ContractVersion == db.SEOSpecialistContractVersion {
+			return parseWorkflowSpecialist(raw, stage.Role, input)
+		}
+		return parseWorkflowFindings(raw, false, input)
+	case "summary":
+		return parseWorkflowFindings(raw, true, input)
 	default:
 		return nil, false, db.ErrSEOWorkflowPlan
 	}
@@ -250,19 +292,29 @@ func parseWorkflowOutput(raw string, stage db.SEOClaimedWorkflowStage, input db.
 
 func parseWorkflowFindings(raw string, summary bool, input db.SEOWorkflowInput) (json.RawMessage, bool, error) {
 	var result workflowFindings
-	if err := decodeWorkflowContract(raw, workflowFindingSchema, &result); err != nil ||
-		!validWorkflowText(result.Summary, 1800) || !validWorkflowList(result.Recommendations, 0, 6, 280) ||
+	if err := decodeWorkflowContract(raw, workflowFindingSchema, &result); err != nil {
+		return nil, false, err
+	}
+	if err := validateWorkflowFindings(result, summary, input); err != nil {
+		return nil, false, err
+	}
+	if len(result.Observations) == 0 && len(result.Gaps) == 0 {
+		return nil, false, errors.New("report must identify missing evidence when there are no observations")
+	}
+	body, err := json.Marshal(result)
+	return body, summary && *result.NeedsReplan, err
+}
+
+func validateWorkflowFindings(result workflowFindings, summary bool, input db.SEOWorkflowInput) error {
+	if !validWorkflowText(result.Summary, 1800) || !validWorkflowList(result.Recommendations, 0, 6, 280) ||
 		!validWorkflowList(result.Gaps, 0, 6, 280) || len(result.Observations) > 6 || summary != (result.NeedsReplan != nil) {
-		return nil, false, db.ErrSEOWorkflowPlan
+		return db.ErrSEOWorkflowPlan
 	}
 	var prior []workflowPrior
 	if len(input.Context) > 0 {
 		if err := json.Unmarshal(input.Context, &prior); err != nil {
-			return nil, false, err
+			return err
 		}
-	}
-	if len(result.Observations) == 0 && len(result.Gaps) == 0 {
-		return nil, false, errors.New("report must identify missing evidence when there are no observations")
 	}
 	approved := map[string]map[string]bool{}
 	for _, tool := range input.Tools {
@@ -275,7 +327,11 @@ func parseWorkflowFindings(raw string, summary bool, input db.SEOWorkflowInput) 
 		}
 	}
 	for _, stage := range prior {
-		for _, item := range stage.Observations {
+		observations := stage.Observations
+		if stage.Artifact != nil {
+			observations = append(observations, *stage.Artifact)
+		}
+		for _, item := range observations {
 			for _, id := range item.Evidence {
 				if approved[id] == nil {
 					approved[id] = map[string]bool{}
@@ -287,14 +343,13 @@ func parseWorkflowFindings(raw string, summary bool, input db.SEOWorkflowInput) 
 	for _, observation := range result.Observations {
 		if !slices.Contains(input.Scope.Paths, observation.Path) || !validWorkflowText(observation.Text, 320) ||
 			len(observation.Evidence) < 1 || len(observation.Evidence) > 3 {
-			return nil, false, db.ErrSEOWorkflowPlan
+			return db.ErrSEOWorkflowPlan
 		}
 		for _, id := range observation.Evidence {
 			if !approved[id][observation.Path] {
-				return nil, false, db.ErrSEOWorkflowPlan
+				return db.ErrSEOWorkflowPlan
 			}
 		}
 	}
-	body, err := json.Marshal(result)
-	return body, summary && *result.NeedsReplan, err
+	return nil
 }

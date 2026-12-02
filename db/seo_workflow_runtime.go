@@ -419,7 +419,7 @@ func materializeSEOWorkflow(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow
 	if err := ValidateSEOWorkflowPlan(plan, task.Scope, models, completed); err != nil {
 		return err
 	}
-	for _, role := range []string{SEOResearchRole, SEOKeywordRole, SEOTechnicalRole} {
+	for _, role := range seoSpecialistRoles {
 		if !slices.ContainsFunc(plan.Stages, func(spec SEOWorkflowStageSpec) bool { return spec.Role == role }) {
 			continue
 		}
@@ -432,6 +432,7 @@ func materializeSEOWorkflow(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow
 	prefix := fmt.Sprintf("g%d-", w.generation)
 	for _, spec := range plan.Stages {
 		spec.Key = prefix + spec.Key
+		spec.ContractVersion = SEOSpecialistContractVersion
 		needs := []string{planner.Key}
 		for _, dep := range spec.DependsOn {
 			needs = append(needs, prefix+dep)

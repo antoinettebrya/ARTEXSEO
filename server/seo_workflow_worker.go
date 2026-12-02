@@ -21,15 +21,22 @@ const workflowBoundary = "Perform only read-only SEO work for the given task and
 
 const workflowFindingsPrompt = `Return {"summary":"","observations":[{"path":"/","text":"","evidence_ids":["given ID"]}],"recommendations":[],"gaps":[]}. Cite only supplied evidence IDs and paths. Separate observations from recommendations. If observations are unavailable use an empty observations array and explain the missing data in gaps. Keep summaries and lists concise.`
 
+const workflowSpecialistRolesPrompt = "Research reports evidence and research gaps. Keyword classifies captured queries. Technical diagnoses recorded SEO signals. Content returns editorial briefs. On-page advises on title, description or H1. Internal Link recommends edges between approved captured paths. Image specifies requirements and alt text. WordPress reviews the recorded Bridge connection and object versions."
+
 func workflowSystemPrompt(stage db.SEOClaimedWorkflowStage) []string {
 	switch stage.Type {
 	case "master":
-		return []string{workflowBoundary, `Understand the goal, establish measurable objectives, select one or more roles from available_roles, and identify missing data. Return {"summary":"","objectives":[],"roles":[],"gaps":[]}.`}
+		return []string{workflowBoundary, workflowSpecialistRolesPrompt, `Understand the goal, establish measurable objectives, select one or more roles from available_roles, and identify missing data. Return {"summary":"","objectives":[],"roles":[],"gaps":[]}.`}
 	case "plan":
-		return []string{workflowBoundary, "Build a dependency graph from available_roles and scoped paths. Do not repeat a role/path already completed in prior_results. Keep independent steps parallel, prefer meaningful dependencies and specify an acceptance criterion. Use at least 4096 tokens for stages with evidence. Validate against this JSON Schema:", seoWorkflowPlanSchema}
+		return []string{workflowBoundary, workflowSpecialistRolesPrompt, "Build a dependency graph from available_roles and scoped paths. Do not repeat a role/path already completed in prior_results. Keep independent steps parallel, prefer meaningful dependencies and specify an acceptance criterion. Give Internal Link at least two approved paths. Use at least 4096 tokens for stages with evidence. Validate against this JSON Schema:", seoWorkflowPlanSchema}
 	case "summary":
-		return []string{workflowBoundary, "Summarize the completed specialist stages and explain remaining evidence gaps. Include a boolean needs_replan to indicate whether further scoped work is necessary and can materially improve the conclusion.", workflowFindingsPrompt}
+		return []string{workflowBoundary, "Summarize the completed specialist stages and explain remaining evidence gaps. Treat specialist_result excerpts as findings or recommendations for review. Include a boolean needs_replan to indicate whether further scoped work is necessary and can materially improve the conclusion.", workflowFindingsPrompt}
 	default:
+		if stage.Definition.ContractVersion == db.SEOSpecialistContractVersion {
+			contract := workflowSpecialists[stage.Role]
+			return []string{workflowBoundary, "Act as " + stage.Role + ". " + contract.Instructions,
+				workflowFindingsPrompt, `Add "artifacts":[{"path":"/","evidence_ids":["direct tool evidence ID"],"details":{}}]. Return up to four. A supported artifact can stand on its own when observations is empty. Use [] and explain the gap if evidence is insufficient. Use this schema for details:`, contract.PromptSchema}
+		}
 		return []string{workflowBoundary, "Act as " + stage.Role + " and evaluate the stage purpose and acceptance against the supplied evidence.", workflowFindingsPrompt}
 	}
 }
@@ -102,6 +109,9 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 		return failure("site_paused")
 	}
 	if stage.Model == nil || stage.Model.Version != 1 || stage.Model.Role != stage.Role || e.seoRegistry == nil {
+		return failure("invalid_workflow_snapshot")
+	}
+	if version := stage.Definition.ContractVersion; version != 0 && version != db.SEOSpecialistContractVersion {
 		return failure("invalid_workflow_snapshot")
 	}
 	deadline := time.Now().Add(time.Duration(stage.Budget.TimeoutSeconds) * time.Second)

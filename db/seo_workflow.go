@@ -17,15 +17,21 @@ import (
 )
 
 const (
-	SEOWorkflowKind      = "workflow"
-	SEOMasterRole        = "seo_master"
-	SEOResearchRole      = "seo_researcher"
-	SEOKeywordRole       = "seo_keyword_research"
-	SEOTechnicalRole     = "seo_technical"
-	SEOWorkflowStageCap  = 10000
-	SEOWorkflowTaskCap   = 120000
-	SEOWorkflowMaxOutput = 1600
-	SEOWorkflowTimeout   = 1200
+	SEOWorkflowKind              = "workflow"
+	SEOMasterRole                = "seo_master"
+	SEOResearchRole              = "seo_researcher"
+	SEOKeywordRole               = "seo_keyword_research"
+	SEOTechnicalRole             = "seo_technical"
+	SEOContentRole               = "seo_content"
+	SEOOnPageRole                = "seo_on_page"
+	SEOInternalLinkRole          = "seo_internal_link"
+	SEOImageRole                 = "seo_image"
+	SEOWordPressRole             = "seo_wordpress"
+	SEOSpecialistContractVersion = 2
+	SEOWorkflowStageCap          = 10000
+	SEOWorkflowTaskCap           = 120000
+	SEOWorkflowMaxOutput         = 1600
+	SEOWorkflowTimeout           = 1200
 )
 
 var (
@@ -33,10 +39,12 @@ var (
 	ErrSEOWorkflowBudget = errors.New("SEO workflow token budget exhausted")
 	seoWorkflowUUID      = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 	seoWorkflowStepKey   = regexp.MustCompile("^[a-z][a-z0-9_-]{0,23}$")
+	seoSpecialistRoles   = []string{SEOResearchRole, SEOKeywordRole, SEOTechnicalRole, SEOContentRole,
+		SEOOnPageRole, SEOInternalLinkRole, SEOImageRole, SEOWordPressRole}
 )
 
 func SEOSpecialistRole(role string) bool {
-	return role == SEOResearchRole || role == SEOKeywordRole || role == SEOTechnicalRole
+	return slices.Contains(seoSpecialistRoles, role)
 }
 
 type SEOWorkflowStageSpec struct {
@@ -48,6 +56,8 @@ type SEOWorkflowStageSpec struct {
 	DependsOn   []string `json:"depends_on"`
 	Priority    int      `json:"priority"`
 	TokenBudget int      `json:"token_budget"`
+	// Set by stage admission, never by a plan. Omitted on R5-01 stages.
+	ContractVersion int `json:"contract_version,omitempty"`
 }
 
 type SEOWorkflowPlan struct {
@@ -57,7 +67,7 @@ type SEOWorkflowPlan struct {
 // ValidateSEOWorkflowPlan checks the site's frozen scope and the graph after
 // the model response has been validated against the JSON contract.
 func ValidateSEOWorkflowPlan(plan SEOWorkflowPlan, scope SEOTaskScope, models map[string]SEOModelSnapshot, completed []SEOWorkflowStageSpec) error {
-	if len(plan.Stages) < 1 || len(plan.Stages) > 6 {
+	if len(plan.Stages) < 1 || len(plan.Stages) > len(seoSpecialistRoles) {
 		return ErrSEOWorkflowPlan
 	}
 	type rolePath struct{ role, path string }
@@ -74,7 +84,9 @@ func ValidateSEOWorkflowPlan(plan SEOWorkflowPlan, scope SEOTaskScope, models ma
 			!validSEOStageText(stage.Purpose) || !validSEOStageText(stage.Acceptance) ||
 			stage.Priority < 0 || stage.Priority > 10 || stage.TokenBudget < 2048 ||
 			stage.TokenBudget > int(snapshot.Budget.StageTokens) ||
-			stage.DependsOn == nil || len(stage.DependsOn) > 5 || len(stage.Paths) == 0 || !validSEOPaths(stage.Paths) {
+			stage.ContractVersion != 0 || stage.DependsOn == nil || len(stage.DependsOn) >= len(plan.Stages) ||
+			stage.Role == SEOInternalLinkRole && len(stage.Paths) < 2 ||
+			len(stage.Paths) == 0 || !validSEOPaths(stage.Paths) {
 			return ErrSEOWorkflowPlan
 		}
 		if _, exists := specs[stage.Key]; exists {
@@ -135,11 +147,12 @@ func (u SEOWorkflowUsage) Total() int64 {
 }
 
 type SEOWorkflowTool struct {
-	Name   string          `json:"name"`
-	Status string          `json:"status"`
-	ID     string          `json:"evidence_id,omitempty"`
-	Paths  []string        `json:"paths,omitempty"`
-	Data   json.RawMessage `json:"data,omitempty"`
+	Name    string          `json:"name"`
+	Status  string          `json:"status"`
+	ID      string          `json:"evidence_id,omitempty"`
+	Paths   []string        `json:"paths,omitempty"`
+	Partial bool            `json:"partial,omitempty"`
+	Data    json.RawMessage `json:"data,omitempty"`
 }
 
 type SEOWorkflowInput struct {
@@ -202,11 +215,15 @@ type SEOClaimedWorkflowStage struct {
 	Previous     []SEOWorkflowStage
 }
 
-func freezeSEOWorkflow(ctx context.Context, tx *sql.Tx, policy LLMRetryPolicy) (map[string]SEOModelSnapshot, error) {
+func freezeSEOWorkflow(ctx context.Context, tx *sql.Tx, policy LLMRetryPolicy, paths []string) (map[string]SEOModelSnapshot, error) {
 	budget := SEOModelBudget{TaskTokens: SEOWorkflowTaskCap, StageTokens: SEOWorkflowStageCap,
 		MaxOutputTokens: SEOWorkflowMaxOutput, TimeoutSeconds: 60}
-	models := make(map[string]SEOModelSnapshot, 5)
-	for _, role := range []string{SEOMasterRole, SEOPlanningRole, SEOResearchRole, SEOKeywordRole, SEOTechnicalRole} {
+	roles := append([]string{SEOMasterRole, SEOPlanningRole}, seoSpecialistRoles...)
+	models := make(map[string]SEOModelSnapshot, len(roles))
+	for _, role := range roles {
+		if role == SEOInternalLinkRole && len(paths) < 2 {
+			continue
+		}
 		snapshot, err := freezeSEOModelBinding(ctx, tx, role, budget, policy)
 		if SEOSpecialistRole(role) && (errors.Is(err, ErrSEOModelBindingMissing) || errors.Is(err, ErrSEOModelUnavailable)) {
 			continue

@@ -192,7 +192,7 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 	var workflowRevision, timeout int
 	description, summary := "SEO plan", "Prepare a read-only SEO plan"
 	if request.Kind == SEOWorkflowKind {
-		models, err = freezeSEOWorkflow(ctx, tx, policy)
+		models, err = freezeSEOWorkflow(ctx, tx, policy, paths)
 		if err != nil {
 			return "", nil, err
 		}

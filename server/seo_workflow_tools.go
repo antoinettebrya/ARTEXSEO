@@ -20,11 +20,19 @@ func seoWorkflowToolKeys(role string) []string {
 	case db.SEOPlanningRole:
 		return []string{seoReadProfile, seoReadPages, seoReadMCP}
 	case db.SEOResearchRole:
-		return []string{seoReadProfile, seoReadPages, seoReadGSC, seoReadMCP}
+		return []string{seoReadProfile, seoReadPages, seoReadGSC, seoReadMCP, seoReadSERP}
 	case db.SEOKeywordRole:
 		return []string{seoReadPages, seoReadGSC, seoReadMarket}
 	case db.SEOTechnicalRole:
 		return []string{seoReadPages, seoReadMCP}
+	case db.SEOContentRole:
+		return []string{seoReadEditorial, seoReadGSC}
+	case db.SEOOnPageRole, db.SEOImageRole:
+		return []string{seoReadEditorial}
+	case db.SEOInternalLinkRole:
+		return []string{seoReadLinks}
+	case db.SEOWordPressRole:
+		return []string{seoReadWordPress}
 	default:
 		return nil
 	}
@@ -101,6 +109,15 @@ func (r *seoRegistry) workflowInputs(ctx context.Context, stage db.SEOClaimedWor
 	ri := agent.RunInfo{TaskID: stage.SharedTaskID, ExplorationID: stage.Exploration, IntentID: stage.Intent}
 	ctx = agent.WithRunInfo(ctx, ri)
 	allowed := seoWorkflowToolKeys(a.Key)
+	evidenceLimit := 3500
+	if stage.Definition.ContractVersion == db.SEOSpecialistContractVersion {
+		// Leave room for the stage contract, goal and completion. Keep valid
+		// rows from large captures so one long page cannot mask all coverage.
+		available := int(stage.Budget.StageTokens) - 2200 - len(input.Context)
+		evidenceLimit = min(1800, max(480, available/max(1, len(allowed))))
+	} else if stage.Role == db.SEOResearchRole {
+		allowed = slices.DeleteFunc(allowed, func(key string) bool { return key == seoReadSERP })
+	}
 	var base []actool.CoreTool
 	for _, contract := range seoTools {
 		if slices.Contains(allowed, contract.Key) {
@@ -144,14 +161,17 @@ func (r *seoRegistry) workflowInputs(ctx context.Context, stage db.SEOClaimedWor
 			switch {
 			case bytes.Equal(raw, []byte("[]")):
 				item.Status = "no_observations"
-			case len(raw) <= 3500:
-				item.Status, item.ID, item.Data = "observed", uuid.NewString(), raw
-				item.Paths = workflowEvidencePaths(item.Name, raw, input.Scope)
+			default:
+				data, partial := boundedWorkflowEvidence(raw, evidenceLimit)
+				if len(data) == 0 {
+					item.Status = "input_limit"
+					break
+				}
+				item.Status, item.ID, item.Data, item.Partial = "observed", uuid.NewString(), data, partial
+				item.Paths = workflowEvidencePaths(item.Name, data, input.Scope)
 				if item.Name != seoReadProfile && len(item.Paths) == 0 {
 					item = db.SEOWorkflowTool{Name: item.Name, Status: "no_observations"}
 				}
-			default:
-				item.Status = "input_limit"
 			}
 		}
 		if err := r.pg.RecordSEOToolResult(ctx, ri.TaskID, ri.IntentID, item.Name, item.Status, started); err != nil {
@@ -170,29 +190,40 @@ func (r *seoRegistry) workflowInputs(ctx context.Context, stage db.SEOClaimedWor
 	return input, nil
 }
 
+func boundedWorkflowEvidence(raw json.RawMessage, limit int) (json.RawMessage, bool) {
+	if len(raw) <= limit {
+		return raw, false
+	}
+	var rows []json.RawMessage
+	if len(raw) == 0 || raw[0] != '[' || json.Unmarshal(raw, &rows) != nil {
+		return nil, true
+	}
+	payload := []byte{'['}
+	for _, row := range rows {
+		extra := 1
+		if len(payload) > 1 {
+			extra++
+		}
+		if len(payload)+len(row)+extra > limit {
+			continue
+		}
+		if len(payload) > 1 {
+			payload = append(payload, ',')
+		}
+		payload = append(payload, row...)
+	}
+	if len(payload) == 1 {
+		return nil, true
+	}
+	return append(payload, ']'), true
+}
+
 func workflowEvidencePaths(name string, raw json.RawMessage, scope db.SEOTaskScope) []string {
-	type reference struct {
-		Path  string   `json:"path"`
-		Page  string   `json:"page"`
-		Pages []string `json:"pages"`
-	}
-	var rows []reference
-	if name == seoReadMCP {
-		var summary struct {
-			Pages []reference `json:"pages"`
-		}
-		if json.Unmarshal(raw, &summary) != nil {
-			return nil
-		}
-		rows = summary.Pages
-	} else if json.Unmarshal(raw, &rows) != nil {
-		return nil
-	}
+	rows := workflowEvidenceRows(name, raw)
 	var observed []string
 	for _, path := range scope.Paths {
 		for _, row := range rows {
-			full := scope.Origin + path
-			if row.Path == path || row.Page == full || slices.Contains(row.Pages, full) {
+			if row.matches(scope.Origin, path) {
 				observed = append(observed, path)
 				break
 			}
@@ -214,6 +245,18 @@ func (r *seoRegistry) workflowReaders(stage db.SEOClaimedWorkflowStage, scope db
 		},
 		seoReadMarket: func(ctx context.Context) (any, error) {
 			return r.pg.SEOWorkflowKeywordMetrics(ctx, stage.SiteID, stage.SiteProfileVersion, scope, stage.SEOTaskStage.CreatedAt)
+		},
+		seoReadSERP: func(ctx context.Context) (any, error) {
+			return r.pg.SEOWorkflowSERP(ctx, stage.SiteID, stage.SiteProfileVersion, scope, stage.SEOTaskStage.CreatedAt)
+		},
+		seoReadEditorial: func(ctx context.Context) (any, error) {
+			return r.pg.SEOWorkflowEditorial(ctx, stage.SiteID, scope, stage.SEOTaskStage.CreatedAt)
+		},
+		seoReadLinks: func(ctx context.Context) (any, error) {
+			return r.pg.SEOWorkflowLinks(ctx, stage.SiteID, scope, stage.SEOTaskStage.CreatedAt)
+		},
+		seoReadWordPress: func(ctx context.Context) (any, error) {
+			return r.pg.SEOWorkflowWordPress(ctx, stage.SiteID, scope, stage.SEOTaskStage.CreatedAt)
 		},
 		seoReadMCP: func(ctx context.Context) (any, error) {
 			m, err := r.pg.SEOMCP(ctx, stage.SiteID, seoMCPSummaryTool, false)

@@ -129,18 +129,46 @@ func TestSEOWorkflowThroughSharedEngineAndAPI(t *testing.T) {
 	if err := s.prepareSEORegistry(); err != nil {
 		t.Fatal(err)
 	}
-	site := db.SEOSite{ID: "alpha", Name: "Alpha", Origin: "https://alpha.example"}
+	site := db.SEOSite{ID: "alpha", Name: "Alpha", Origin: "https://alpha.example", Pages: []string{"/", "/guide", "/unselected"}}
 	if _, err := pg.RegisterSEOSite(ctx, site); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pg.Exec(`INSERT INTO seo.pages(id,site_id,url_key,created_at,captured_at,record)
-VALUES('workflow-page','alpha','https://alpha.example/',now(),now(),'{}');
-INSERT INTO seo.page_versions(id,site_id,page_id,created_at,record)
-VALUES('workflow-version','alpha','workflow-page',now(),'{"response_status":200,"content":{"metadata":{"title":"Known title"}}}')`); err != nil {
+	seedSpecialistWorkflowEvidence(t, pg)
+	roleKeys := make([]string, 0, len(workflowSpecialistFixtures))
+	specs := make(map[string]workflowSpecialistFixture, len(workflowSpecialistFixtures))
+	plan := db.SEOWorkflowPlan{}
+	for i, fixture := range workflowSpecialistFixtures {
+		roleKeys = append(roleKeys, fixture.role)
+		key := strings.TrimPrefix(fixture.role, "seo_")
+		specs["g1-"+key] = fixture
+		stage := db.SEOWorkflowStageSpec{Key: key, Role: fixture.role, Purpose: "Review the captured evidence",
+			Acceptance: "Return the typed role artifact", Paths: []string{"/"}, DependsOn: []string{},
+			Priority: 10 - i, TokenBudget: 8500}
+		switch fixture.role {
+		case db.SEOInternalLinkRole:
+			stage.Paths = append(stage.Paths, "/guide")
+		case db.SEOContentRole:
+			stage.DependsOn = []string{"keyword_research"}
+		case db.SEOWordPressRole:
+			stage.DependsOn = []string{"on_page"}
+		}
+		plan.Stages = append(plan.Stages, stage)
+	}
+	graph, err := json.Marshal(plan)
+	if err != nil {
 		t.Fatal(err)
 	}
+	master, err := json.Marshal(workflowMasterResult{Summary: "Review SEO", Objectives: []string{"Inspect evidence"},
+		Roles: roleKeys, Gaps: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.engine.seoRegistry.connect = func(context.Context, *db.MCPServer) (mcpClient, error) {
+		t.Error("the isolated workflow opened an unconfigured MCP connection")
+		return nil, fmt.Errorf("unexpected connection")
+	}
 	refs := map[string]int64{}
-	for _, role := range []string{db.SEOMasterRole, db.SEOPlanningRole, db.SEOResearchRole, db.SEOTechnicalRole} {
+	for _, role := range append([]string{db.SEOMasterRole, db.SEOPlanningRole}, roleKeys...) {
 		id, err := pg.SaveProfile(&db.LLMProfile{Name: role, Format: "ollama", Model: role + "-model", PriceInputPerM: 1})
 		if err != nil {
 			t.Fatal(err)
@@ -162,7 +190,8 @@ VALUES('workflow-version','alpha','workflow-page',now(),'{"response_status":200,
 			}
 			role := input.Definition.Role
 			if input.Scope.Origin != site.Origin || role == "" || refs[role] != ref.ProfileID ||
-				profile.Model != role+"-model" || len(req.Tools) != 0 || req.MaxTokens <= 0 {
+				profile.Model != role+"-model" || len(req.Tools) != 0 || req.MaxTokens <= 0 ||
+				strings.Contains(string(input.Context), "unselected") {
 				return llm.Message{}, "", llm.Usage{}, fmt.Errorf("actor context did not match the frozen profile and site")
 			}
 			mu.Lock()
@@ -171,19 +200,42 @@ VALUES('workflow-version','alpha','workflow-page',now(),'{"response_status":200,
 			var result string
 			switch input.Definition.Key {
 			case "master":
-				result = `{"summary":"Review SEO","objectives":["Inspect evidence"],"roles":["seo_researcher","seo_technical"],"gaps":[]}`
+				result = string(master)
 			case "plan-1":
-				result = workflowRegressionPlan
+				result = string(graph)
 			case "summary-1":
+				if !strings.Contains(string(input.Context), "Fixture editorial brief") ||
+					!strings.Contains(string(input.Context), "Recheck the latest approved object version") {
+					return llm.Message{}, "", llm.Usage{}, fmt.Errorf("master did not receive the specialist results")
+				}
 				result = `{"summary":"Reviewed the site evidence","observations":[],"recommendations":[],"gaps":["External data unavailable"],"needs_replan":false}`
 			default:
+				fixture, ok := specs[input.Definition.Key]
+				if !ok || input.Definition.ContractVersion != db.SEOSpecialistContractVersion {
+					return llm.Message{}, "", llm.Usage{}, fmt.Errorf("specialist did not receive an admitted contract")
+				}
+				if role == db.SEOContentRole && !strings.Contains(string(input.Context), "fixture query") {
+					return llm.Message{}, "", llm.Usage{}, fmt.Errorf("content did not receive the scoped keyword result")
+				}
+				var evidence, market string
 				for _, source := range input.Tools {
-					if source.Name == seoReadPages && strings.Contains(string(source.Data), "workflow-version") {
-						result = fmt.Sprintf(`{"summary":"Read the page","observations":[{"path":"/","text":"Recorded HTTP signal","evidence_ids":[%q]}],"recommendations":[],"gaps":[]}`, source.ID)
+					if strings.Contains(string(source.Data), "unselected-sentinel") || strings.Contains(string(source.Data), "private-marker") {
+						return llm.Message{}, "", llm.Usage{}, fmt.Errorf("out-of-scope or private fields reached the stage")
+					}
+					if source.Name == fixture.tool && source.Status == "observed" && strings.Contains(string(source.Data), fixture.fact) {
+						evidence = source.ID
+					}
+					if source.Name == seoReadMarket && source.Status == "observed" && strings.Contains(string(source.Data), "search_volume") {
+						market = source.ID
 					}
 				}
-				if result == "" {
-					return llm.Message{}, "", llm.Usage{}, fmt.Errorf("specialist did not receive the scoped page version")
+				if evidence == "" || role == db.SEOKeywordRole && market == "" {
+					return llm.Message{}, "", llm.Usage{}, fmt.Errorf("specialist %s did not receive its captured evidence", role)
+				}
+				if role == db.SEOKeywordRole {
+					result = specialistFixtureOutput(fixture.details, evidence, market)
+				} else {
+					result = specialistFixtureOutput(fixture.details, evidence)
 				}
 			}
 			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(result)}},
@@ -210,13 +262,13 @@ VALUES('workflow-version','alpha','workflow-page',now(),'{"response_status":200,
 		return w.Body.Bytes()
 	}
 	var accepted db.SEOSharedTask
-	raw := request("POST", "/api/seo/v1/tasks", `{"site_id":"alpha","kind":"workflow","goal":"Inspect the known page signals"}`, 202)
+	raw := request("POST", "/api/seo/v1/tasks", `{"site_id":"alpha","kind":"workflow","goal":"Inspect the known page signals","paths":["/","/guide"]}`, 202)
 	if err := json.Unmarshal(raw, &accepted); err != nil || accepted.Kind != db.SEOWorkflowKind || accepted.SharedTaskID == nil {
 		t.Fatalf("workflow admission payload: %v", err)
 	}
 	request("GET", "/api/seo/v1/sites/other/tasks/"+accepted.ID, "", 404)
 	path := "/api/seo/v1/sites/alpha/tasks/" + accepted.ID
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	var result db.SEOSharedTask
 	for time.Now().Before(deadline) {
 		if err := json.Unmarshal(request("GET", path, "", 200), &result); err != nil {
@@ -227,20 +279,32 @@ VALUES('workflow-version','alpha','workflow-page',now(),'{"response_status":200,
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if result.State != "completed" || result.Workflow == nil || len(result.Workflow.Stages) != 5 ||
-		len(result.Workflow.Report) == 0 || result.Workflow.Usage.InputTokens != 200 ||
+	expectStages := len(specs) + 3
+	if result.State != "completed" || result.Workflow == nil || len(result.Workflow.Stages) != expectStages ||
+		len(result.Workflow.Report) == 0 || result.Workflow.Usage.InputTokens != 40*expectStages ||
 		result.Workflow.Usage.CostEUR == nil || *result.Workflow.Usage.CostEUR <= 0 {
 		t.Fatalf("workflow did not reach a metered final report: %+v", result.Workflow)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	for _, node := range []string{"master", "plan-1", "g1-research", "g1-technical", "summary-1"} {
-		if received[node] != 1 {
-			t.Fatalf("%s dispatched %d times", node, received[node])
+	for _, stage := range result.Workflow.Stages {
+		if received[stage.Key] != 1 {
+			t.Fatalf("%s dispatched %d times", stage.Key, received[stage.Key])
+		}
+		if stage.Type == "specialist" {
+			var output workflowSpecialistResult
+			if stage.Output == nil || json.Unmarshal(stage.Output.Result, &output) != nil ||
+				output.ContractVersion != 2 || len(output.Artifacts) != 1 || len(output.Artifacts[0].Basis) == 0 {
+				t.Fatalf("task API lost the typed result for %s", stage.Role)
+			}
+			if stage.Role == db.SEOKeywordRole && (len(output.Artifacts[0].Basis) != 2 ||
+				string(output.Artifacts[0].Basis[1].Facts["search_volume"]) != "250") {
+				t.Fatal("keyword metrics were not attached from the stored version")
+			}
 		}
 	}
 	var metered int
-	if err := pg.QueryRow(`SELECT count(*) FROM public.llm_usage WHERE task_id=$1`, i64s(*accepted.SharedTaskID)).Scan(&metered); err != nil || metered != 5 {
+	if err := pg.QueryRow(`SELECT count(*) FROM public.llm_usage WHERE task_id=$1`, i64s(*accepted.SharedTaskID)).Scan(&metered); err != nil || metered != expectStages {
 		t.Fatalf("shared model usage ledger: %d %v", metered, err)
 	}
 }

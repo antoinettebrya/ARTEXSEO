@@ -22,6 +22,10 @@ const (
 	seoReadMCP       = "seo_read_mcp_summary"
 	seoReadGSC       = "seo_read_workflow_gsc"
 	seoReadMarket    = "seo_read_workflow_market"
+	seoReadSERP      = "seo_read_workflow_serp"
+	seoReadEditorial = "seo_read_workflow_editorial"
+	seoReadLinks     = "seo_read_workflow_links"
+	seoReadWordPress = "seo_read_workflow_wordpress"
 )
 
 var seoAgents = []db.SEOAgentSeed{
@@ -31,11 +35,11 @@ var seoAgents = []db.SEOAgentSeed{
 	{Key: db.SEOResearchRole, Name: "SEO Researcher", Role: "worker", Description: "Identify evidence and research gaps for the approved site.", Skills: []string{"keyword-research", "serp-analysis"}, Enabled: true},
 	{Key: db.SEOKeywordRole, Name: "Keyword Researcher", Role: "worker", Description: "Assess query candidates and intent with attributed source data.", Skills: []string{"keyword-research", "search-intent-analysis"}, Enabled: true},
 	{Key: db.SEOTechnicalRole, Name: "Technical SEO", Role: "worker", Description: "Review crawl and structured-data signals from permitted pages.", Skills: []string{"technical-seo-audit", "schema-analysis"}, Enabled: true},
-	{Key: "seo_content", Name: "SEO Content", Role: "worker", Description: "Prepare evidence-backed briefs and editorial proposals.", Skills: []string{"content-brief", "content-writing", "content-refresh"}},
-	{Key: "seo_on_page", Name: "On-page SEO", Role: "worker", Description: "Propose revisions to page-level search signals.", Skills: []string{"technical-seo-audit", "schema-analysis", "content-refresh"}},
-	{Key: "seo_internal_link", Name: "Internal Linking", Role: "worker", Description: "Propose links between approved pages.", Skills: []string{"internal-link-analysis"}},
-	{Key: "seo_image", Name: "SEO Image Briefs", Role: "worker", Description: "Prepare image requirements and accessibility guidance.", Skills: []string{"image-brief"}},
-	{Key: "seo_wordpress", Name: "WordPress SEO", Role: "worker", Description: "Review WordPress evidence and prepare proposals for approval.", Skills: []string{"wordpress-content-operations"}},
+	{Key: db.SEOContentRole, Name: "SEO Content", Role: "worker", Description: "Prepare an evidence-backed editorial brief.", Skills: []string{"content-brief"}, Enabled: true},
+	{Key: db.SEOOnPageRole, Name: "On-page SEO", Role: "worker", Description: "Recommend changes to captured titles, descriptions and headings.", Skills: []string{"technical-seo-audit", "content-refresh"}, Enabled: true},
+	{Key: db.SEOInternalLinkRole, Name: "Internal Linking", Role: "worker", Description: "Recommend links between captured, approved pages.", Skills: []string{"internal-link-analysis"}, Enabled: true},
+	{Key: db.SEOImageRole, Name: "SEO Image Briefs", Role: "worker", Description: "Prepare image requirements and accessibility guidance.", Skills: []string{"image-brief"}, Enabled: true},
+	{Key: db.SEOWordPressRole, Name: "WordPress SEO", Role: "worker", Description: "Assess recorded Bridge capabilities and object versions for review.", Skills: []string{"wordpress-content-operations"}, Enabled: true},
 	{Key: "seo_qa", Name: "Independent SEO QA", Role: "worker", Description: "Review evidence and proposed changes independently.", Skills: []string{"seo-quality-assurance"}},
 }
 
@@ -53,6 +57,10 @@ var seoTools = []seoToolContract{
 	{seoReadMCP, "Read page status from the site's approved MCP connection.", "Site, origin and approved page status codes.", "Site MCP", 8},
 	{seoReadGSC, "Read archived Search Console query observations for the stage paths.", "Version, date range and measured query metrics.", "seo.gsc_versions", 3},
 	{seoReadMarket, "Read authorized archived keyword metrics for queries observed on the stage paths.", "Version, observation time and measured search volume.", "seo.market_versions", 3},
+	{seoReadSERP, "Read archived search-result observations for queries on the stage paths.", "Version, date, query and captured search-result features.", "seo.market_versions", 3},
+	{seoReadEditorial, "Read captured editorial and image signals for the stage paths.", "Page version, title, description, heading and image coverage.", "seo.page_versions", 3},
+	{seoReadLinks, "Read captured links between the stage's approved pages.", "Page versions, headings and already-observed scoped targets.", "seo.page_versions", 3},
+	{seoReadWordPress, "Read recorded Bridge capabilities and object versions for the stage paths.", "Connection revision, verification time and scoped object evidence.", "seo.cms_capabilities / seo.cms_object_versions", 3},
 }
 
 func seoEmptyInputSchema() map[string]any {

@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { t } from "@/i18n";
 
+import { WorkflowArtifacts, type WorkflowArtifact } from "./workflow-artifacts";
 import { stageColumns } from "./workflow-graph";
 
 interface Usage {
@@ -21,6 +22,8 @@ interface Result {
   observations?: { path: string; text: string; evidence_ids: string[] }[];
   recommendations?: string[];
   gaps?: string[];
+  contract_version?: number;
+  artifacts?: WorkflowArtifact[];
 }
 
 interface WorkflowStage {
@@ -35,7 +38,7 @@ interface WorkflowStage {
   depends_on: string[];
   definition: { purpose: string; acceptance: string; paths: string[] };
   output?: { result?: Result; error?: string; usage: Usage };
-  tools?: { name: string; status: string; evidence_id?: string; paths?: string[] }[];
+  tools?: { name: string; status: string; evidence_id?: string; paths?: string[]; partial?: boolean }[];
   skills?: string[];
   dispatched_model?: { model: string; provider: string; profile_id: number; profile_revision: number };
   budget_snapshot: { stage_tokens: number; task_tokens: number };
@@ -76,6 +79,7 @@ function ResultText({ result }: { result: Result }) {
           </ul>
         </div>
       ) : null)}
+      {result.artifacts?.length ? <WorkflowArtifacts artifacts={result.artifacts} version={result.contract_version} /> : null}
     </div>
   );
 }
@@ -170,6 +174,7 @@ export function WorkflowDetails({
               {selected.tools.map((tool) => (
                 <li className="break-all" key={tool.name}>
                   {t(tool.name)} · {t(tool.status)}
+                  {tool.partial ? <span className="text-muted-foreground"> · {t("Evidence excerpt")}</span> : null}
                   {tool.evidence_id ? <span className="text-muted-foreground"> · {tool.evidence_id}</span> : null}
                 </li>
               ))}
