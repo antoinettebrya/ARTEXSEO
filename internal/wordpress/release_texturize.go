@@ -28,22 +28,37 @@ func EquivalentReleaseBody(source, visible string) bool {
 // wordpress-texturize-v1 projects standard typography from approved V3
 // paragraphs and headings. The observed digest retains its original format.
 func releaseTexturizedBodyDigest(source string) string {
+	return releaseBodyTypography(source, "")
+}
+
+func releaseBodyTypography(source, quoteLocale string) string {
 	var markup strings.Builder
 	tokens := html.NewTokenizer(strings.NewReader(source))
+	quoteDepth := 0
 	for kind := tokens.Next(); kind != html.ErrorToken; kind = tokens.Next() {
 		raw := string(tokens.Raw())
 		switch kind {
 		case html.StartTagToken, html.EndTagToken, html.SelfClosingTagToken:
 			name, _ := tokens.TagName()
 			switch string(name) {
-			case "p", "h2", "h3", "ul", "ol", "li", "figure", "img", "figcaption", "hr", "a", "span", "b", "strong", "i", "em", "br":
+			case "li", "figcaption":
+				if kind == html.StartTagToken {
+					quoteDepth++
+				} else if kind == html.EndTagToken && quoteDepth > 0 {
+					quoteDepth--
+				}
+			case "p", "h2", "h3", "ul", "ol", "figure", "img", "hr", "a", "span", "b", "strong", "i", "em", "br":
 			default:
 				return "" // Unrecognized markup has no typography projection.
 			}
 		case html.TextToken:
 			// Work before entity decoding, as wptexturize does. In particular
 			// the V3 writer escapes quotes and apostrophes as character entities.
-			raw = releaseTexturizeText(raw)
+			locale := ""
+			if quoteDepth > 0 {
+				locale = quoteLocale
+			}
+			raw = releaseTexturizeText(raw, locale)
 		}
 		markup.WriteString(raw)
 	}
@@ -55,8 +70,11 @@ var (
 	releaseTimes      = regexp.MustCompile(`\b(0[0-9.,]+|[1-9][0-9.,]*)x([0-9][0-9.,]*)\b`)
 )
 
-func releaseTexturizeText(text string) string {
+func releaseTexturizeText(text, quoteLocale string) string {
 	text = releaseTypography.Replace(text)
+	if quoteLocale != "" {
+		text = releaseTexturizedQuotes(text, quoteLocale)
+	}
 	text = strings.ReplaceAll(text, "---", "&#8212;")
 	var out strings.Builder
 	for start := 0; start < len(text); {

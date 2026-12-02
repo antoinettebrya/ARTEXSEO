@@ -1,13 +1,64 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"html"
+	"net/http"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/wordpress"
 )
+
+func checkPublicWPReleaseSource(ctx context.Context, client wordpress.Connector, run db.SEOContentRun,
+	fields wordpress.ReleaseFields) (wordpress.PublicPage, error) {
+	page, err := client.ProbeReleasedPage(ctx, run.TargetPath, false)
+	if err != nil {
+		return page, err
+	}
+	if page.Status == http.StatusTooManyRequests || page.Status >= 500 {
+		return page, wordpress.ErrRemote
+	}
+	page.VerifyBody(fields.Content)
+	if page.Status != http.StatusOK || page.URL != run.TargetURL || page.BodyStatus != "matched" {
+		return page, wordpress.ErrConflict
+	}
+	return page, nil
+}
+
+func wpStructuredReleaseFields(ctx context.Context, run db.SEOContentRun, before wordpress.ReleaseObject,
+	article db.SEOArticleDraft, client wordpress.Connector) (wordpress.ReleaseFields, error) {
+	fields, err := wpReleaseFields(article, "publish", before.Fields.Title)
+	if err != nil {
+		return fields, err
+	}
+	fields.Content, err = wpPreserveReleaseBody(run.Original, before.Fields, fields.Content)
+	if err != nil {
+		return fields, err
+	}
+	_, err = checkPublicWPReleaseSource(ctx, client, run, before.Fields)
+	return fields, err
+}
+
+func recaptureWPReleaseSource(ctx context.Context, tx *db.SEOReleaseTx, approval *db.SEOAutonomousApproval,
+	connection db.SEOBridgeConnection, object wordpress.ReleaseObject, client wordpress.Connector, existing *db.SEOReleaseExecution) error {
+	original := wpReleaseCapturedSource(object.Fields)
+	if original == nil || original.WordPressEditMode != db.SEOBodyPreserveSlots {
+		return wordpress.ErrConflict
+	}
+	public, err := checkPublicWPReleaseSource(ctx, client, tx.Run(), object.Fields)
+	if err != nil {
+		return err
+	}
+	if err := tx.ArchiveSourceRecapture(approval, connection, object, public, original, existing); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return errWPSourceRecaptured
+}
 
 type wpReleaseSlot struct {
 	wpBlockSpan
@@ -70,7 +121,8 @@ func wpReleaseBodySlots(raw string) (wpReleaseBodyLayout, error) {
 
 func wpPreserveReleaseBody(original *db.SEOOriginalContent, fields wordpress.ReleaseFields, proposal string) (string, error) {
 	if original == nil || fields.Status != "publish" || original.Title != fields.Title ||
-		original.WordPressBodyHash != "" && original.WordPressBodyHash != wordpress.Hash([]byte(fields.Content)) {
+		!original.KeepsWordPressSlots() || !wordpress.ValidHash(original.WordPressBodyHash) ||
+		original.WordPressBodyHash != wordpress.Hash([]byte(fields.Content)) {
 		return "", wordpress.ErrConflict
 	}
 	before, err := wpReleaseBodySlots(fields.Content)
@@ -136,10 +188,13 @@ func wpReleaseCapturedSource(fields wordpress.ReleaseFields) *db.SEOOriginalCont
 	for _, slot := range layout.slots {
 		content.Blocks = append(content.Blocks, db.SEOOriginalBlock{Kind: slot.block.Kind, Text: slot.block.Text, HeadingLevel: slot.block.Level})
 	}
-	if layout.preserved {
-		content.WordPressBodyHash = wordpress.Hash([]byte(fields.Content))
-	} else if !wpReleaseOriginal(content, fields) {
+	if !layout.preserved && !wpReleaseOriginal(content, fields) {
 		return nil
+	}
+	content.WordPressBodyHash = wordpress.Hash([]byte(fields.Content))
+	content.WordPressEditMode = db.SEOBodyPlain
+	if layout.preserved {
+		content.WordPressEditMode = db.SEOBodyPreserveSlots
 	}
 	raw, err := json.Marshal(content)
 	if err != nil || len(raw) > 20000 {

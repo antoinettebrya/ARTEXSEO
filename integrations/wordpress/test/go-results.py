@@ -61,10 +61,17 @@ if len(sys.argv) > 4 and sys.argv[4] == "v3":
                 workflow + "/RevocationBlocksDraftContinuation",
                 "TestWordPressR504/DraftAndResponseRecovery",
                 "TestWordPressR504/LocalizedPublicTypography",
+                "TestWordPressR504/SourceLineageWorkflow/MissingHashReapproved",
+                "TestWordPressR504/SourceLineageWorkflow/ChangedSourceBlocked",
+                "TestWordPressR504/SourceLineageWorkflow/StructuredUpdatePreservesBytes",
+                "TestWordPressR504/SourceLineageWorkflow/LegacyPlainUpdate",
                 "TestWordPressR504/StructuredBodyAndDirectory",
                 "TestWordPressR504/PermissionsPublishAndReplay", "TestWordPressR504/ConcurrentCASAndConditionalRestoration",
                 "TestWordPressR504/PermissionsPublishAndReplay/LifecycleAndPersistentCacheRecovery",
                 "TestWordPressR504/ManualEditBlocksStaleGrant"}
+    required.update(f"TestWordPressR504/StructuredBodyAndDirectory/{case}" for case in (
+        "EnglishQuoteTypography", "GermanQuoteTypography", "ChangedListNumber", "ChangedCaption",
+    ))
     if os.environ.get("ARTEX_WP_FIXTURE_REQUIRE_BROWSER") == "1":
         required.update({workflow + "/SEOChromium_1440", workflow + "/SEOChromium_412",
                          workflow + "/FollowUpUpdateAndRecovery/RecoveryChromium_1440",

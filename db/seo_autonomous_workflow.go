@@ -19,20 +19,21 @@ type SEOEditorialSource struct {
 }
 
 type SEOEditorialInput struct {
-	Mode               string               `json:"mode"`
-	TargetURL          string               `json:"target_url"`
-	TargetPath         string               `json:"target_path"`
-	Language           string               `json:"language"`
-	Market             string               `json:"market,omitempty"`
-	ProposalRevision   int                  `json:"proposal_revision"`
-	SourcePageVersion  string               `json:"source_page_version,omitempty"`
-	Original           *SEOOriginalContent  `json:"original,omitempty"`
-	Sources            []SEOEditorialSource `json:"sources"`
-	Prior              *SEOArticleVersion   `json:"prior,omitempty"`
-	Issues             []SEOQAIssue         `json:"issues,omitempty"`
-	UnsupportedClaims  []string             `json:"unsupported_claims,omitempty"`
-	SourceGaps         []string             `json:"source_gaps,omitempty"`
-	RepairInstructions []string             `json:"repair_instructions,omitempty"`
+	Mode                   string               `json:"mode"`
+	TargetURL              string               `json:"target_url"`
+	TargetPath             string               `json:"target_path"`
+	Language               string               `json:"language"`
+	Market                 string               `json:"market,omitempty"`
+	ProposalRevision       int                  `json:"proposal_revision"`
+	SourcePageVersion      string               `json:"source_page_version,omitempty"`
+	Original               *SEOOriginalContent  `json:"original,omitempty"`
+	PreserveWordPressSlots bool                 `json:"preserve_wordpress_slots,omitempty"`
+	Sources                []SEOEditorialSource `json:"sources"`
+	Prior                  *SEOArticleVersion   `json:"prior,omitempty"`
+	Issues                 []SEOQAIssue         `json:"issues,omitempty"`
+	UnsupportedClaims      []string             `json:"unsupported_claims,omitempty"`
+	SourceGaps             []string             `json:"source_gaps,omitempty"`
+	RepairInstructions     []string             `json:"repair_instructions,omitempty"`
 }
 
 type SEOArticleSection struct {
@@ -210,7 +211,8 @@ func (d *DB) BuildSEOEditorialInput(ctx context.Context, stage SEOClaimedWorkflo
 		return nil, ErrSEOAutonomousConflict
 	}
 	input := &SEOEditorialInput{Mode: run.Mode, TargetURL: run.TargetURL, TargetPath: run.TargetPath, Language: run.Language,
-		Market: run.Market, ProposalRevision: rev, SourcePageVersion: run.PageVersion, Original: run.Original}
+		Market: run.Market, ProposalRevision: rev, SourcePageVersion: run.PageVersion, Original: run.Original,
+		PreserveWordPressSlots: run.Original.KeepsWordPressSlots()}
 	if stage.Type == "write" {
 		sources, err := d.editorialSources(ctx, stage)
 		input.Sources = sources
@@ -415,7 +417,8 @@ func sealSEOEditorialOutput(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow
 	}
 	input := saved.Editorial
 	if input == nil || input.ProposalRevision != stage.Definition.ProposalRevision || len(input.Sources) == 0 ||
-		input.TargetURL != w.content.TargetURL || input.TargetPath != w.content.TargetPath || input.SourcePageVersion != w.content.PageVersion {
+		input.TargetURL != w.content.TargetURL || input.TargetPath != w.content.TargetPath || input.SourcePageVersion != w.content.PageVersion ||
+		!sameSEOOriginalContent(input.Original, w.content.Original) {
 		return nil, ErrSEOAutonomousConflict
 	}
 	sourceJSON, err := json.Marshal(struct {

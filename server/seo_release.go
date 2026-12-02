@@ -99,7 +99,7 @@ func wpReleaseFields(article db.SEOArticleDraft, status, title string) (wordpres
 }
 
 func wpReleaseOriginal(original *db.SEOOriginalContent, fields wordpress.ReleaseFields) bool {
-	if original == nil || fields.Status != "publish" || original.Title != fields.Title ||
+	if original == nil || original.KeepsWordPressSlots() || fields.Status != "publish" || original.Title != fields.Title ||
 		original.WordPressBodyHash != "" && original.WordPressBodyHash != wordpress.Hash([]byte(fields.Content)) {
 		return false
 	}
@@ -124,9 +124,24 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 		return nil, false, err
 	}
 	defer tx.Close()
+	run := tx.Run()
+	if action == wordpress.UpdateReleased {
+		if recaptured, err := tx.SourceRecaptured(); err != nil {
+			return nil, false, err
+		} else if recaptured {
+			return nil, false, errWPSourceRecaptured
+		}
+	}
 	existing, err := tx.TaskRelease(action)
-	if err != nil || existing != nil {
-		return existing, false, err
+	if err != nil {
+		return nil, false, err
+	}
+	// An R6-02 reservation could have bound a live hash that was absent
+	// from the approved source. An unsent one may be retired by recapture.
+	if existing != nil && !(action == wordpress.UpdateReleased && existing.Command.Body != nil &&
+		existing.Summary.Status == "reserved" && existing.Summary.SentAt == nil && existing.Summary.Grant.Revoked == nil &&
+		run.Original != nil && run.Original.WordPressBodyHash == "") {
+		return existing, false, nil
 	}
 	pilot := currentWPReleasePilot()
 	if pilot.Site != tx.Site.ID {
@@ -151,7 +166,6 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 		action == wordpress.StageDraft && !slices.Contains(identity.Actions, wordpress.PublishDraft) {
 		return nil, false, db.ErrSEOReleaseAuthority
 	}
-	run := tx.Run()
 	if strings.Count(strings.Trim(run.TargetPath, "/"), "/") > 0 && identity.Body != wordpress.BodyContract {
 		return nil, false, wordpress.ErrUnsupported
 	}
@@ -185,20 +199,17 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 		}
 		before, err = client.ReadReleaseObject(ctx, identity, mapping.ID, run.TargetPath)
 		if err == nil {
-			fields, err = wpReleaseFields(article.Draft, "publish", before.Fields.Title)
-			if err == nil && !wpReleaseOriginal(run.Original, before.Fields) {
+			if existing == nil && wpReleaseOriginal(run.Original, before.Fields) {
+				fields, err = wpReleaseFields(article.Draft, "publish", before.Fields.Title)
+			} else {
 				if identity.Body != wordpress.BodyContract {
 					return nil, false, wordpress.ErrUnsupported
 				}
-				fields.Content, err = wpPreserveReleaseBody(run.Original, before.Fields, fields.Content)
-				if err == nil {
-					page, probeErr := client.ProbeReleasedPage(ctx, run.TargetPath, false)
-					page.VerifyBody(before.Fields.Content)
-					if probeErr != nil || page.Status != 200 || page.URL != c.Origin+run.TargetPath || page.BodyStatus != "matched" {
-						return nil, false, wordpress.ErrConflict
-					}
-					body = &wordpress.ReleaseBody{Contract: wordpress.BodyContract, Source: wordpress.Hash([]byte(before.Fields.Content))}
+				if run.Original != nil && run.Original.WordPressBodyHash == "" {
+					return nil, false, recaptureWPReleaseSource(ctx, tx, a, c, before, client, existing)
 				}
+				fields, err = wpStructuredReleaseFields(ctx, run, before, article.Draft, client)
+				body = &wordpress.ReleaseBody{Contract: wordpress.BodyContract, Source: wordpress.Hash([]byte(before.Fields.Content))}
 			}
 			if err == nil && fields.Content == before.Fields.Content {
 				return nil, false, errWPReleaseUnchanged
@@ -239,6 +250,7 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 var (
 	errWPReleasePilot     = errors.New("wrt30_blocked")
 	errWPReleaseUnchanged = errors.New("wordpress_content_unchanged")
+	errWPSourceRecaptured = errors.New("source_recaptured")
 )
 
 func (s *Server) sendSEORelease(ctx context.Context, stage db.SEOClaimedWorkflowStage, token string,
@@ -523,6 +535,8 @@ func (s *Server) runSEOHostStage(ctx context.Context, stage db.SEOClaimedWorkflo
 		switch {
 		case errors.Is(err, errWPReleasePilot):
 			status.Reason = "wrt30_blocked"
+		case errors.Is(err, errWPSourceRecaptured):
+			status.Reason = "source_recaptured"
 		case errors.Is(err, db.ErrSEOAutonomousQuota):
 			status.Reason = "daily_quota"
 		case wpReleaseAuthorityError(err):

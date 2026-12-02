@@ -21,6 +21,8 @@ func exerciseWPStructuredBody(t *testing.T, client wordpress.Connector, id wordp
 	const nested = "/guides/how-to/r602-release/"
 	const draftPath = "/guides/how-to/r602-draft/"
 	before, proposal := releaseFixtureBodies(t)
+	before.Content = strings.NewReplacer("Keep item 30.", "\"Keep item 30,\" the editor's note.",
+		"Protected caption.", "'Protected caption' shows 5' and 3\".").Replace(before.Content)
 	draft := wordpress.ReleaseFields{Title: before.Title, Content: proposal, Status: "draft"}
 	open := command(wordpress.StageDraft, wordpress.ReleaseObject{}, draft, "")
 	open.Path = "/guides/other/r602-draft/"
@@ -52,24 +54,34 @@ func exerciseWPStructuredBody(t *testing.T, client wordpress.Connector, id wordp
 	if err != nil || object.Fields != before {
 		t.Fatalf("read old native blocks: %+v %v", object, err)
 	}
-	verify := func(source string) {
+	verify := func(t *testing.T, source, status string) {
 		t.Helper()
-		page, err := client.ProbeReleasedPage(ctx, nested, false)
+		page, err := client.ProbeReleasedPage(t.Context(), nested, false)
 		page.VerifyBody(source)
-		if err != nil || page.Status != 200 || page.URL != wpFixtureOrigin+nested || page.BodyStatus != "matched" ||
-			page.BodyComparison != "wordpress-structured-v1" || page.BodyTemplate != "articleBody" {
+		if err != nil || page.Status != 200 || page.URL != wpFixtureOrigin+nested || page.BodyStatus != status ||
+			(status == "matched" && page.BodyComparison != "wordpress-structured-v2") || page.BodyTemplate != "articleBody" {
 			t.Fatalf("semantic theme template readback: %+v, %v", page, err)
 		}
 	}
-	verify(before.Content)
+	t.Run("EnglishQuoteTypography", func(t *testing.T) {
+		verify(t, before.Content, "matched")
+	})
+	t.Run("GermanQuoteTypography", func(t *testing.T) {
+		wpFixtureCLI(t, "option", "update", "WPLANG", "de_DE")
+		defer wpFixtureCLI(t, "option", "update", "WPLANG", "en_US")
+		verify(t, before.Content, "matched")
+	})
 	after := before
 	after.Content, err = wpPreserveReleaseBody(wpReleaseCapturedSource(before), before, proposal)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if after.Content != strings.Replace(before.Content, "original text", "revised text", 1) {
+		t.Fatal("release compiler changed protected list or caption bytes")
+	}
 	proof := &wordpress.ReleaseBody{Contract: wordpress.BodyContract, Source: wordpress.Hash([]byte(before.Content))}
 	for _, changed := range []string{
-		proposal, strings.Replace(after.Content, "Keep item 30.", "Changed item.", 1),
+		proposal, strings.Replace(after.Content, "Keep item 30", "Changed item", 1),
 		strings.Replace(after.Content, "Protected alternative", "Changed Alt", 1),
 	} {
 		fields := after
@@ -89,7 +101,7 @@ func exerciseWPStructuredBody(t *testing.T, client wordpress.Connector, id wordp
 		t.Fatal(err)
 	}
 	revised, _ := read(t, update)
-	verify(after.Content)
+	verify(t, after.Content, "matched")
 	if file := os.Getenv("ARTEX_WP_FIXTURE_BODY_COMMAND"); file != "" {
 		raw, err := json.Marshal(update)
 		if err != nil {
@@ -105,5 +117,20 @@ func exerciseWPStructuredBody(t *testing.T, client wordpress.Connector, id wordp
 		t.Fatal(err)
 	}
 	read(t, restore)
-	verify(before.Content)
+	verify(t, before.Content, "matched")
+	for _, edit := range []struct{ name, old, changed string }{
+		{"ChangedListNumber", "Keep item 30", "Keep item 32"},
+		{"ChangedCaption", "Protected caption", "Different caption"},
+	} {
+		t.Run(edit.name, func(t *testing.T) {
+			content := strings.Replace(before.Content, edit.old, edit.changed, 1)
+			wpFixtureCLI(t, "post", "update", strconv.FormatInt(objectID, 10), "--post_content="+content)
+			current, err := client.ReadReleaseObject(t.Context(), id, objectID, nested)
+			if err != nil || !strings.Contains(current.Fields.Content, edit.changed) {
+				t.Fatalf("independent WordPress edit was not persisted: %v", err)
+			}
+			verify(t, before.Content, "stale")
+			verify(t, current.Fields.Content, "matched")
+		})
+	}
 }

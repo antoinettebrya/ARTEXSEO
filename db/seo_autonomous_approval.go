@@ -180,8 +180,7 @@ func checkSEOApprovalTarget(ctx context.Context, tx *sql.Tx, run *SEOContentRun)
 	}
 	if run.Mode == "update" {
 		captured, err := originalSEOContent(raw, run.TargetURL)
-		if err != nil || run.Original == nil || captured.Title != run.Original.Title ||
-			captured.Description != run.Original.Description || !slices.Equal(captured.Blocks, run.Original.Blocks) {
+		if err != nil || !sameSEOOriginalContent(captured, run.Original) {
 			return ErrSEOAutonomousConflict
 		}
 	} else {

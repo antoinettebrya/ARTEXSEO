@@ -120,8 +120,9 @@ func TestSEOReleaseBlockedBeforeWordPress(t *testing.T) {
 }
 
 type seoReleaseWorkflowFixture struct {
-	transport  *wpReleaseFixtureTransport
-	credential wordpress.Credential
+	transport     *wpReleaseFixtureTransport
+	credential    wordpress.Credential
+	sourceUpdates bool
 }
 
 func testSEOAutonomousWorkflow(t *testing.T, release bool, wp *seoReleaseWorkflowFixture) {
@@ -154,6 +155,9 @@ func testSEOAutonomousWorkflow(t *testing.T, release bool, wp *seoReleaseWorkflo
 	site.Pages = []string{"/", newPath, "/old"}
 	if wp != nil {
 		site.Pages = append(site.Pages, "/r601-revoked/")
+		if wp.sourceUpdates {
+			site.Pages = append(site.Pages, seoSourceUpdatePaths...)
+		}
 	}
 	if _, err := pg.RegisterSEOSite(ctx, site); err != nil {
 		t.Fatal(err)
@@ -252,6 +256,9 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 				switch input.Definition.Role {
 				case db.SEOContentRole:
 					result = editorialTestDraft(*editorial, false)
+					if wp != nil && wp.sourceUpdates {
+						result = seoSourceUpdateDraft(*editorial)
+					}
 				case db.SEORepairerRole:
 					if len(editorial.Issues) == 0 || len(editorial.RepairInstructions) == 0 {
 						return llm.Message{}, "", llm.Usage{}, fmt.Errorf("repair did not receive blocking feedback")
@@ -266,6 +273,9 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 						blockedThrough = 4
 						if wp != nil {
 							blockedThrough = 2
+							if wp.sourceUpdates {
+								blockedThrough = 0
+							}
 						}
 					}
 					blocked := input.Definition.Role == db.SEOReviewerRole && editorial.ProposalRevision <= blockedThrough
@@ -314,6 +324,11 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 		change.Settings.MaxDailyProposals, change.Settings.MaxDailyRepairs, change.Settings.MaxDailyOperations = 4, 8, 4
 		change.Settings.MaxDailyTokens = 1_200_000
 		change.Settings.AllowedPaths = append(change.Settings.AllowedPaths, "/r601-revoked/")
+		if wp.sourceUpdates {
+			change.Settings.AllowedPaths = seoSourceUpdatePaths
+			change.Settings.AllowedActions = []string{"update_body_blocks"}
+			change.Settings.MaxDailyProposals, change.Settings.MaxDailyOperations = 6, 6
+		}
 	}
 	body, _ := json.Marshal(change)
 	call("PUT", base+"/policy", string(body), "", 200)
@@ -328,6 +343,11 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 			settings.Paths = append(settings.Paths, "/r601-revoked/")
 			settings.Replan, settings.Rollback, settings.DailyUpdates, settings.DailyOperations = true, true, 3, 5
 			settings.DailyTokens = 1_200_000
+			if wp.sourceUpdates {
+				settings.Paths, settings.Actions = seoSourceUpdatePaths, []string{wordpress.UpdateReleased}
+				settings.Replan, settings.Rollback = false, false
+				settings.DailyPublishes, settings.DailyUpdates, settings.DailyOperations = 0, 4, 4
+			}
 		}
 		raw, _ := json.Marshal(db.SEOReleasePolicyChange{Settings: settings})
 		call("PUT", base+"/release-policy", string(raw), "", 200)
@@ -335,6 +355,10 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 		call("GET", "/api/seo/v1/sites/beta/autonomous/releases", "", "", 404)
 		if wp != nil {
 			armSEOReleaseFixture(t, s, site, owner, *wp)
+			if wp.sourceUpdates {
+				runSEOSourceUpdateAcceptance(t, s, site, owner, wp, call)
+				return
+			}
 		}
 	}
 	waitForProposal := func(mode, path string, want string) db.SEOAutonomousProposal {

@@ -34,6 +34,7 @@ type PublicPage struct {
 	contentFound      bool
 	contentEmpty      bool
 	contentStructured bool
+	locale            string
 }
 
 func (c Connector) releasePublicURL(u *url.URL) bool {
@@ -122,6 +123,8 @@ func (c Connector) releaseHTML(doc *html.Node, base *url.URL, p *PublicPage) {
 				content = append(content, node)
 			}
 			switch node.Data {
+			case "html":
+				p.locale = releaseAttr(node, "lang")
 			case "main":
 				if main == nil {
 					main = node
@@ -232,11 +235,14 @@ func (p *PublicPage) VerifyBody(expected string) {
 	if exact == "" {
 		return
 	}
+	quoteLocale := releaseQuoteLocale(p.locale)
 	switch {
 	case p.contentEmpty:
 		p.BodyStatus = "empty"
 	case p.ContentHash == exact || p.ContentHash == releaseTexturizedBodyDigest(expected):
 		p.BodyStatus = "matched"
+	case p.contentStructured && quoteLocale != "" && p.ContentHash == releaseBodyTypography(expected, quoteLocale):
+		p.BodyStatus, p.BodyComparison = "matched", "wordpress-structured-v2"
 	default:
 		p.BodyStatus = "stale"
 	}

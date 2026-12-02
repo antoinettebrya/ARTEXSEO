@@ -77,7 +77,7 @@ func editorialSystemPrompt(kind string) []string {
 		text = "Independently recheck the entire final draft, frozen sources, original page and the changes. Use earlier issues only as test cases. Verify every cited claim, review each dimension, and block when evidence, originality or quality is insufficient. Return your own verdict."
 	}
 	body, _ := json.Marshal(schema)
-	return []string{workflowBoundary, text, "When the original has a wordpress_body_sha256, its blocks are existing editable slots. Keep the same ordered paragraph, H2 and H3 slots. Rewrite text within those slots. Existing lists, images and separators are retained by the publishing system.",
+	return []string{workflowBoundary, text, "Keep the same ordered paragraph, H2 and H3 slots in original.blocks when preserve_wordpress_slots is true, or when a legacy original has wordpress_body_sha256 and omits wordpress_edit_mode. Rewrite text within those slots. The publishing system retains existing lists, images and separators.",
 		"Return only the JSON object below. Use plain text, up to 14 KB. Never invent facts, experience, observations, traffic, or source IDs. Distinguish observed evidence from expected benefits.", string(body)}
 }
 
@@ -169,7 +169,7 @@ func validEditorialDraft(d db.SEOArticleDraft, input db.SEOWorkflowInput) bool {
 	if input.Editorial.Mode == "update" && (len(d.PageIssues) == 0 || len(d.Preserved) == 0 || len(d.RepairTargets) == 0) {
 		return false
 	}
-	if original := input.Editorial.Original; original != nil && original.WordPressBodyHash != "" {
+	if original := input.Editorial.Original; original.KeepsWordPressSlots() {
 		blocks := wpReleaseDraftBlocks(d)
 		if len(blocks) != len(original.Blocks) {
 			return false

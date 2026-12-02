@@ -114,17 +114,18 @@ func (d *DB) CreateSEOSharedTask(ctx context.Context, request SEOTaskRequest, ke
 	if request.Content != nil {
 		return "", nil, ErrSEOBridgeDenied
 	}
-	return d.createSEOSharedTask(ctx, request, key, "", "", nil)
+	return d.createSEOSharedTask(ctx, request, key, "", "", nil, nil)
 }
 
 func (d *DB) CreateSEOAutonomousTask(ctx context.Context, request SEOTaskRequest, key, account, session string) (string, *Task, error) {
 	if request.Content == nil || request.Kind != SEOWorkflowKind || account == "" {
 		return "", nil, ErrSEOBridgeDenied
 	}
-	return d.createSEOSharedTask(ctx, request, key, account, session, nil)
+	return d.createSEOSharedTask(ctx, request, key, account, session, nil, nil)
 }
 
-func (d *DB) createSEOSharedTask(ctx context.Context, request SEOTaskRequest, key, account, session string, monitor *SEOReleaseMonitorSchedule) (string, *Task, error) {
+func (d *DB) createSEOSharedTask(ctx context.Context, request SEOTaskRequest, key, account, session string, monitor *SEOReleaseMonitorSchedule,
+	refresh *SEOSourceRecapture) (string, *Task, error) {
 	request.Goal = strings.TrimSpace(request.Goal)
 	if request.Kind == "" {
 		request.Kind = "analysis"
@@ -156,7 +157,7 @@ FROM seo.sites WHERE id=$1 FOR UPDATE`, request.SiteID).Scan(&status, &origin, &
 	if err != nil {
 		return "", nil, err
 	}
-	if request.Content != nil && monitor == nil {
+	if request.Content != nil && monitor == nil && refresh == nil {
 		auth := SEOBridgeTx{q: tx, ctx: ctx, Site: SEOConsoleSite{ID: request.SiteID}}
 		owner, err := auth.Member(account, session)
 		if err != nil {
@@ -234,6 +235,11 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 			content, err = admitSEOContent(ctx, tx, profile, paths, *request.Content)
 			if err != nil {
 				return "", nil, err
+			}
+			if refresh != nil {
+				if err := bindSEOSourceRecapture(ctx, tx, refresh, content); err != nil {
+					return "", nil, err
+				}
 			}
 		}
 		models, err = freezeSEOWorkflow(ctx, tx, policy, paths)

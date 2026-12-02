@@ -205,6 +205,18 @@ func (x *SEOReleaseTx) TaskRelease(action string) (*SEOReleaseExecution, error) 
 	return x.readRelease("op.task_id=$2 AND op.action=$3", x.run.TaskID, action)
 }
 
+func (x *SEOReleaseTx) validUpdateSource(proof *wordpress.ReleaseBody) bool {
+	original := x.run.Original
+	if original == nil {
+		return false
+	}
+	if proof == nil {
+		return !original.KeepsWordPressSlots()
+	}
+	return original.KeepsWordPressSlots() && wordpress.ValidHash(original.WordPressBodyHash) &&
+		proof.Contract == wordpress.BodyContract && proof.Source == original.WordPressBodyHash
+}
+
 func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.ReleaseIdentity, a *SEOAutonomousApproval,
 	action string, before wordpress.ReleaseObject, after wordpress.ReleaseFields, parent string, proof *wordpress.ReleaseBody) (*SEOReleaseExecution, error) {
 	run, policy := x.run, x.run.ReleasePolicy
@@ -215,6 +227,9 @@ func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.
 	}
 	if proof != nil && (identity.Body != wordpress.BodyContract || proof.Contract != wordpress.BodyContract ||
 		proof.Source != wordpress.Hash([]byte(before.Fields.Content)) || action != wordpress.UpdateReleased && action != wordpress.RestoreRelease) {
+		return nil, ErrSEOReleaseAuthority
+	}
+	if action == wordpress.UpdateReleased && !x.validUpdateSource(proof) {
 		return nil, ErrSEOReleaseAuthority
 	}
 	var unresolved bool
@@ -349,6 +364,9 @@ func (x *SEOReleaseTx) AuthorizeReleaseDispatch(op *SEOReleaseExecution) (SEOBri
 	g := op.Command.Grant
 	if g.Site != x.Site.ID || g.Task != x.run.TaskID || op.Summary.Grant.Revoked != nil ||
 		op.Summary.Status != "reserved" || op.Summary.SentAt != nil {
+		return c, ErrSEOReleaseAuthority
+	}
+	if g.Action == wordpress.UpdateReleased && !x.validUpdateSource(op.Command.Body) {
 		return c, ErrSEOReleaseAuthority
 	}
 	a, _, err := x.ReleaseAuthority(g.Action)

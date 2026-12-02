@@ -75,6 +75,7 @@ func (sc *Scheduler) scheduleTasks(ctx context.Context) {
 			}
 		}
 	}
+	sc.s.scheduleSEOSourceRecaptures(ctx)
 	sc.s.scheduleSEOReleaseMonitoring(ctx)
 }
 

@@ -164,6 +164,44 @@ func TestWordPressStructuredPublicTemplate(t *testing.T) {
 	}
 }
 
+func TestWordPressStructuredPublicQuotes(t *testing.T) {
+	base, err := url.Parse("https://site.example/guides/how-to/article/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const source = "<ol start=\"3\"><li>\"Item 30,\" the editor's note.</li><li>&quot;Literal.&quot;</li></ol>" +
+		"<figure><img src=\"/example.png\" alt=\"Protected\"><figcaption>'Caption' shows 5' and 3\".</figcaption></figure>"
+	english := strings.NewReplacer("\"Item 30,\"", "“Item 30,”", "editor's", "editor’s", "'Caption'", "‘Caption’",
+		"5'", "5′", "3\".", "3″.").Replace(source)
+	german := strings.NewReplacer("\"Item 30,\"", "„Item 30,“", "editor's", "editor’s", "'Caption'", "‚Caption‘",
+		"5'", "5′", "3\".", "3″.").Replace(source)
+	for _, tc := range []struct{ name, lang, source, public, status, rule string }{
+		{"English quotes and measurements", "en-US", source, english, "matched", "wordpress-structured-v2"},
+		{"German quotes and measurements", "de", source, german, "matched", "wordpress-structured-v2"},
+		{"Unmodified text", "de-DE", source, source, "matched", "wordpress-structured-v1"},
+		{"Unknown locale", "fr", source, english, "stale", "wordpress-structured-v1"},
+		{"Wrong quote translation", "de", source, english, "stale", "wordpress-structured-v1"},
+		{"Changed list number", "en-US", source, strings.Replace(english, "Item 30", "Item 31", 1), "stale", "wordpress-structured-v1"},
+		{"Changed caption", "de", source, strings.Replace(german, "shows", "hides", 1), "stale", "wordpress-structured-v1"},
+		{"Changed literal entities", "en-US", source, strings.Replace(english, "&quot;Literal.&quot;", "“Literal.”", 1), "stale", "wordpress-structured-v1"},
+		{"Reverse substitution", "en-US", english, source, "stale", "wordpress-structured-v1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, err := html.Parse(strings.NewReader("<html lang=\"" + tc.lang + "\"><div class=\"entry-content\">" + tc.public + "</div></html>"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var public PublicPage
+			(Connector{}).releaseHTML(doc, base, &public)
+			digest := public.ContentHash
+			public.VerifyBody(tc.source)
+			if public.BodyStatus != tc.status || public.BodyComparison != tc.rule || digest == "" || digest != public.ContentHash {
+				t.Fatalf("comparison = %s, body status = %s, want %s and %s", public.BodyComparison, public.BodyStatus, tc.rule, tc.status)
+			}
+		})
+	}
+}
+
 func TestWordPressReleaseDirectoryPaths(t *testing.T) {
 	for path, want := range map[string]bool{
 		"/post": true, "/guides/how-to/post/": true, "/guide-1/r2/post": true,

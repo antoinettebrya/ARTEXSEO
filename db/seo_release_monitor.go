@@ -168,7 +168,7 @@ func (d *DB) CreateReleaseMonitorTask(ctx context.Context, s SEOReleaseMonitorSc
 		request.Goal = "Research a sustained decline in the page's recorded search impressions and clicks. Use verified evidence to propose and review a body-only update."
 		request.Content = &SEOContentRequest{Mode: "update", TargetPath: s.Path}
 	}
-	_, task, err := d.createSEOSharedTask(ctx, request, key, "", "", &s)
+	_, task, err := d.createSEOSharedTask(ctx, request, key, "", "", &s, nil)
 	return task, err
 }
 
@@ -305,35 +305,43 @@ VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,''),NULLIF($8,''),$9)`, s.Site, s.Operation, 
 }
 
 func (x *SEOBridgeTx) archiveMonitorPage(s SEOReleaseMonitor, content *SEOOriginalContent) (string, string, error) {
-	target := x.Site.Origin + s.Path
-	record, err := json.Marshal(map[string]any{
+	return x.archiveWordPressPage(s.Path, s.At, map[string]any{
 		"source_type": "wordpress_release_monitor", "response_status": s.Public.Status, "final_url": s.Public.URL,
 		"captured_at": s.At, "release_id": s.Operation, "observed_wordpress": s.WordPress,
 		"signals": map[string]string{"canonical": s.Public.Canonical, "robots": s.Public.Robots, "title": s.Public.Title},
-		"content": map[string]any{"status": "complete", "truncated": false, "blocks": content.Blocks,
-			"wordpress_body_sha256": content.WordPressBodyHash,
-			"metadata":              map[string]string{"title": content.Title, "description": content.Description}},
+		"content": wordpressPageContent(content),
 	})
+}
+
+func wordpressPageContent(content *SEOOriginalContent) map[string]any {
+	return map[string]any{"status": "complete", "truncated": false, "blocks": content.Blocks,
+		"wordpress_body_sha256": content.WordPressBodyHash, "wordpress_edit_mode": content.WordPressEditMode,
+		"metadata": map[string]string{"title": content.Title, "description": content.Description}}
+}
+
+func (x *SEOBridgeTx) archiveWordPressPage(path string, at time.Time, capture map[string]any) (string, string, error) {
+	target := x.Site.Origin + path
+	record, err := json.Marshal(capture)
 	if err != nil {
 		return "", "", err
 	}
 	var page string
 	err = x.q.QueryRowContext(x.ctx, `SELECT id FROM seo.pages WHERE site_id=$1 AND url_key IN ($2,$3)
-ORDER BY captured_at DESC,id DESC LIMIT 1`, s.Site, s.Path, target).Scan(&page)
+ORDER BY captured_at DESC,id DESC LIMIT 1`, x.Site.ID, path, target).Scan(&page)
 	if errors.Is(err, sql.ErrNoRows) {
 		page = uuid.NewString()
 		_, err = x.q.ExecContext(x.ctx, `INSERT INTO seo.pages(id,site_id,url_key,created_at,captured_at,record)
-VALUES($1,$2,$3,$4,$4,$5)`, page, s.Site, target, s.At, record)
+VALUES($1,$2,$3,$4,$4,$5)`, page, x.Site.ID, target, at, record)
 	}
 	if err != nil {
 		return "", "", err
 	}
 	version := uuid.NewString()
 	_, err = x.q.ExecContext(x.ctx, `INSERT INTO seo.page_versions(id,site_id,page_id,created_at,record)
-VALUES($1,$2,$3,$4,$5)`, version, s.Site, page, s.At, record)
+VALUES($1,$2,$3,$4,$5)`, version, x.Site.ID, page, at, record)
 	if err == nil {
 		_, err = x.q.ExecContext(x.ctx, `UPDATE seo.pages SET captured_at=$3,latest_version_id=$4,record=$5
-WHERE (site_id,id)=($1,$2) AND captured_at<=$3`, s.Site, page, s.At, version, record)
+WHERE (site_id,id)=($1,$2) AND captured_at<=$3`, x.Site.ID, page, at, version, record)
 	}
 	return page, version, err
 }

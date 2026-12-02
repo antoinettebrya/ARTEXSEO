@@ -184,6 +184,26 @@ type SEOOriginalContent struct {
 	Description       string             `json:"description"`
 	Blocks            []SEOOriginalBlock `json:"blocks"`
 	WordPressBodyHash string             `json:"wordpress_body_sha256,omitempty"`
+	WordPressEditMode string             `json:"wordpress_edit_mode,omitempty"`
+}
+
+const (
+	SEOBodyPlain         = "plain"
+	SEOBodyPreserveSlots = "preserve_slots"
+)
+
+func (o *SEOOriginalContent) KeepsWordPressSlots() bool {
+	// R6-02 wrote a hash only for its fixed-slot body captures.
+	return o != nil && (o.WordPressEditMode == SEOBodyPreserveSlots ||
+		o.WordPressEditMode == "" && wordpress.ValidHash(o.WordPressBodyHash))
+}
+
+func sameSEOOriginalContent(a, b *SEOOriginalContent) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Title == b.Title && a.Description == b.Description && slices.Equal(a.Blocks, b.Blocks) &&
+		a.WordPressBodyHash == b.WordPressBodyHash && a.WordPressEditMode == b.WordPressEditMode
 }
 
 type SEOContentRun struct {
@@ -195,6 +215,7 @@ type SEOContentRun struct {
 	PageID        string              `json:"target_page_id,omitempty"`
 	PageVersion   string              `json:"source_page_version,omitempty"`
 	Original      *SEOOriginalContent `json:"original,omitempty"`
+	RefreshedFrom string              `json:"source_recaptured_from_task_id,omitempty"`
 	Market        string              `json:"market,omitempty"`
 	ContentType   string              `json:"content_type"`
 	Action        string              `json:"action"`
@@ -315,6 +336,7 @@ func originalSEOContent(raw []byte, target string) (*SEOOriginalContent, error) 
 			Truncated         bool               `json:"truncated"`
 			Blocks            []SEOOriginalBlock `json:"blocks"`
 			WordPressBodyHash string             `json:"wordpress_body_sha256"`
+			WordPressEditMode string             `json:"wordpress_edit_mode"`
 			Metadata          struct {
 				Title       string `json:"title"`
 				Description string `json:"description"`
@@ -328,8 +350,11 @@ func originalSEOContent(raw []byte, target string) (*SEOOriginalContent, error) 
 	if capture.Content.WordPressBodyHash != "" && !wordpress.ValidHash(capture.Content.WordPressBodyHash) {
 		return nil, ErrSEOContentSource
 	}
+	if mode := capture.Content.WordPressEditMode; mode != "" && mode != SEOBodyPlain && mode != SEOBodyPreserveSlots {
+		return nil, ErrSEOContentSource
+	}
 	content := &SEOOriginalContent{Title: capture.Content.Metadata.Title, Description: capture.Content.Metadata.Description,
-		Blocks: capture.Content.Blocks, WordPressBodyHash: capture.Content.WordPressBodyHash}
+		Blocks: capture.Content.Blocks, WordPressBodyHash: capture.Content.WordPressBodyHash, WordPressEditMode: capture.Content.WordPressEditMode}
 	snapshot, err := json.Marshal(content)
 	if err != nil || len(snapshot) > 20000 {
 		return nil, ErrSEOContentSource

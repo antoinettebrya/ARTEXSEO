@@ -60,6 +60,24 @@ func TestSEOReleasePreservesExistingBodyBlocks(t *testing.T) {
 	if err != nil || got != strings.Replace(fields.Content, "original text", "revised text", 1) {
 		t.Fatalf("body compiler rewrote a preserved range: %v", err)
 	}
+	legacy := *original
+	legacy.WordPressEditMode = ""
+	if gotLegacy, err := wpPreserveReleaseBody(&legacy, fields, proposal); err != nil || gotLegacy != got {
+		t.Fatalf("legacy fixed-slot archive no longer works: %v", err)
+	}
+	for _, source := range []struct{ hash, mode string }{
+		{"", db.SEOBodyPreserveSlots},
+		{"", ""},
+		{"invalid", db.SEOBodyPreserveSlots},
+		{wordpress.Hash([]byte("other source")), db.SEOBodyPreserveSlots},
+		{original.WordPressBodyHash, db.SEOBodyPlain},
+	} {
+		capture := *original
+		capture.WordPressBodyHash, capture.WordPressEditMode = source.hash, source.mode
+		if _, err := wpPreserveReleaseBody(&capture, fields, proposal); !errors.Is(err, wordpress.ErrConflict) {
+			t.Fatalf("body compiler accepted mode %q with source %q: %v", source.mode, source.hash, err)
+		}
+	}
 	mutated := fields
 	mutated.Content = strings.Replace(mutated.Content, "Protected alternative", "Edited manually", 1)
 	if _, err := wpPreserveReleaseBody(original, mutated, proposal); !errors.Is(err, wordpress.ErrConflict) {
@@ -73,6 +91,27 @@ func TestSEOReleasePreservesExistingBodyBlocks(t *testing.T) {
 		if _, err := wpPreserveReleaseBody(original, fields, bad); !errors.Is(err, wordpress.ErrUnsupported) {
 			t.Fatalf("unapproved block edit shape was accepted: %v", err)
 		}
+	}
+}
+
+func TestSEOReleasePlainSourceIdentityDoesNotFreezeSlots(t *testing.T) {
+	raw, err := wpRenderReleaseBlocks([]wpDraftBlock{{Kind: "paragraph", Text: "A plain source."}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := wordpress.ReleaseFields{Title: "Plain source", Content: raw, Status: "publish"}
+	source := wpReleaseCapturedSource(fields)
+	if source == nil || source.WordPressEditMode != db.SEOBodyPlain || source.KeepsWordPressSlots() ||
+		source.WordPressBodyHash != wordpress.Hash([]byte(raw)) || !wpReleaseOriginal(source, fields) {
+		t.Fatalf("plain capture lost its exact source identity: %+v", source)
+	}
+	source.WordPressBodyHash, source.WordPressEditMode = "", ""
+	if !wpReleaseOriginal(source, fields) {
+		t.Fatal("legacy plain capture no longer works")
+	}
+	fields.Content += "\n"
+	if wpReleaseOriginal(source, fields) {
+		t.Fatal("legacy plain capture accepted different source bytes")
 	}
 }
 

@@ -132,6 +132,11 @@ func TestWordPressR504(t *testing.T) {
 			verifyLocalizedPublicTypography(t, client, id, transport)
 		})
 	}
+	t.Run("SourceLineageWorkflow", func(t *testing.T) {
+		testSEOAutonomousWorkflow(t, true, &seoReleaseWorkflowFixture{
+			transport: &wpReleaseFixtureTransport{base: f.transport.base}, credential: credential, sourceUpdates: true,
+		})
+	})
 	const paragraph = "<!-- wp:paragraph -->\n<p>%s</p>\n<!-- /wp:paragraph -->"
 	fields := func(status, text string) wordpress.ReleaseFields {
 		return wordpress.ReleaseFields{Title: "R5-04 isolated release", Content: strings.Replace(paragraph, "%s", text, 1), Status: status}

@@ -222,7 +222,9 @@ release_user="$(wp user create fixture-release fixture-release@example.test --ro
 set_bridge_config "define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');
 define('ARTEXSEO_PILOT_USER_ID', $release_user);
 define('ARTEXSEO_BRIDGE_RELEASE_ENABLED', true);
-define('ARTEXSEO_BRIDGE_RELEASE_PATHS', array('/r504-release/', '/r504-workflow/', '/r601-revoked/', '/guides/how-to/r602-release/', '/guides/how-to/r602-draft/'));
+define('ARTEXSEO_BRIDGE_RELEASE_PATHS', array('/r504-release/', '/r504-workflow/', '/r601-revoked/',
+    '/guides/how-to/r602-release/', '/guides/how-to/r602-draft/',
+    '/r621-recapture/', '/r621-source-drift/', '/r621-structured/', '/r621-legacy/'));
 define('ARTEXSEO_BRIDGE_RELEASE_RESTORE', true);"
 export ARTEX_WP_FIXTURE_RELEASE_PASSWORD="$fixture/release-password"
 export ARTEX_WP_FIXTURE_RELEASE_ADMIN="$fixture/release-admin"
