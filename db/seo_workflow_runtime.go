@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 )
 
 const workflowStageColumns = `stage.id::text, stage.stage_key, stage.shared_intent_id, stage.role_key, stage.stage_type, stage.state,
@@ -43,17 +44,23 @@ type lockedSEOWorkflow struct {
 	shared, exploration int64
 	generation          int
 	paused, queued, due bool
+	content             *SEOContentRun
 }
 
 func lockSEOWorkflow(ctx context.Context, tx *sql.Tx, shared int64) (lockedSEOWorkflow, error) {
 	w := lockedSEOWorkflow{shared: shared}
+	var content []byte
 	err := tx.QueryRowContext(ctx, `SELECT seo.site_id,seo.id,seo.workflow_revision,task.exploration_id,
-task.status,task.paused,task.queued,COALESCE(task.deadline_at <= clock_timestamp(),false)
+task.status,task.paused,task.queued,COALESCE(task.deadline_at <= clock_timestamp(),false),content.record
 FROM public.tasks task JOIN seo.tasks seo ON seo.shared_task_id=task.id
+LEFT JOIN seo.autonomous_content_runs content ON (content.site_id,content.task_id)=(seo.site_id,seo.id)
 WHERE task.id=$1 AND task.task_domain='seo' AND seo.kind='workflow' AND task.archived_at IS NULL AND task.deleted_at IS NULL
-FOR UPDATE OF task`, shared).Scan(&w.site, &w.task, &w.generation, &w.exploration, &w.status, &w.paused, &w.queued, &w.due)
+FOR UPDATE OF task`, shared).Scan(&w.site, &w.task, &w.generation, &w.exploration, &w.status, &w.paused, &w.queued, &w.due, &content)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrSEOTaskInactive
+	}
+	if err == nil && len(content) > 0 {
+		err = json.Unmarshal(content, &w.content)
 	}
 	return w, err
 }
@@ -109,14 +116,15 @@ WHERE shared_task_id=$1 AND shared_intent_id=$2`, shared, intent); err != nil {
 
 func (d *DB) LoadSEOWorkflowStage(ctx context.Context, shared, intent int64) (SEOClaimedWorkflowStage, error) {
 	run := SEOClaimedWorkflowStage{SharedTaskID: shared}
-	var record, models []byte
+	var record, models, content []byte
 	row := d.QueryRowContext(ctx, `SELECT `+workflowStageColumns+`,
-seo.id,seo.site_id,seo.site_profile_version,seo.created_at,seo.record,seo.workflow_models,site.status='active',task.exploration_id
+seo.id,seo.site_id,seo.site_profile_version,seo.created_at,seo.record,seo.workflow_models,site.status='active',task.exploration_id,content.record
 FROM seo.task_stages stage JOIN seo.tasks seo ON seo.shared_task_id=stage.shared_task_id
 JOIN seo.sites site ON site.id=stage.site_id JOIN public.tasks task ON task.id=stage.shared_task_id
+LEFT JOIN seo.autonomous_content_runs content ON (content.site_id,content.task_id)=(seo.site_id,seo.id)
 WHERE stage.shared_task_id=$1 AND stage.shared_intent_id=$2 AND stage.current_attempt AND stage.state='running'`, shared, intent)
 	stage, input, err := scanSEOWorkflowStage(row, &run.TaskID, &run.SiteID, &run.SiteProfileVersion, &run.SEOTaskStage.CreatedAt,
-		&record, &models, &run.SiteActive, &run.Exploration)
+		&record, &models, &run.SiteActive, &run.Exploration, &content)
 	if err != nil {
 		return run, err
 	}
@@ -127,6 +135,11 @@ WHERE stage.shared_task_id=$1 AND stage.shared_intent_id=$2 AND stage.current_at
 	}
 	if err := json.Unmarshal(models, &run.Models); err != nil {
 		return run, err
+	}
+	if len(content) > 0 {
+		if err := json.Unmarshal(content, &run.Content); err != nil {
+			return run, err
+		}
 	}
 	run.Previous, err = readWorkflowDependencies(ctx, d, shared, stage.Dependencies)
 	return run, err
@@ -290,6 +303,17 @@ FROM seo.task_stages WHERE shared_task_id=$1`, shared).Scan(&charged); err != ni
 		return ErrSEOWorkflowBudget
 	}
 	body, err := json.Marshal(candidate)
+	if w.content != nil {
+		var now time.Time
+		now, err = reserveSEOContentDispatch(ctx, tx, w, stage, reserve)
+		if err != nil {
+			return err
+		}
+		body, err = json.Marshal(struct {
+			SEOModelCandidate
+			DispatchedAt time.Time `json:"dispatched_at"`
+		}{candidate, now})
+	}
 	if err != nil {
 		return err
 	}
@@ -325,6 +349,16 @@ func (d *DB) FinishSEOWorkflowStage(ctx context.Context, shared, intent int64, t
 			return nil, err
 		}
 	}
+	if w.content != nil && stage.Definition.ProposalRevision > 0 && out.Error == "" {
+		sealed, err := sealSEOEditorialOutput(ctx, tx, w, stage, out.Result)
+		if errors.Is(err, ErrSEOAutonomousConflict) {
+			out.Error, out.Result = "invalid_stage_output", nil
+		} else if err != nil {
+			return nil, err
+		} else {
+			out.Result = sealed
+		}
+	}
 
 	state, node := "succeeded", "done"
 	if out.Error != "" {
@@ -356,7 +390,9 @@ output_hash=encode(sha256(convert_to(($3::jsonb)::text,'UTF8')),'hex'),completed
 		return nil, ErrIntentClaimLost
 	}
 	var terminal *SEOTerminalState
-	if stage.Type == "summary" && state == "succeeded" && !out.NeedsReplan {
+	if w.content != nil && (out.Error != "" || stage.Definition.ProposalRevision > 0) {
+		terminal, err = advanceSEOContent(ctx, tx, w, stage, out)
+	} else if stage.Type == "summary" && state == "succeeded" && !out.NeedsReplan {
 		terminal, err = closeSEOWorkflow(ctx, tx, w, "done", "")
 	} else {
 		var active, unknown bool
@@ -443,6 +479,9 @@ func materializeSEOWorkflow(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow
 			return err
 		}
 		dependencies = append(dependencies, spec.Key)
+	}
+	if w.content != nil {
+		return insertSEOContentStage(ctx, tx, w, "write", 1, dependencies, models[SEOContentRole])
 	}
 	summary := workflowSystemStage("summary", SEOMasterRole, "Summarize supported results and identify missing evidence",
 		task.Scope.Paths, w.generation, dependencies)

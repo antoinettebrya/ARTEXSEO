@@ -26,7 +26,7 @@ func seoProductAPI(mux *http.ServeMux) http.Handler {
 }
 
 func seoMemberRoute(pattern string) bool {
-	if wpMemberRoute(pattern) {
+	if wpMemberRoute(pattern) || seoAutonomousRoute(pattern) {
 		return true
 	}
 	switch pattern {
@@ -40,7 +40,7 @@ func seoMemberRoute(pattern string) bool {
 }
 
 func seoProductRoute(pattern string) bool {
-	if wpMemberRoute(pattern) || pattern == "PUT "+wpRoute || pattern == "POST "+wpRoute+"/disable" || pattern == "POST "+wpRoute+"/discover" {
+	if wpMemberRoute(pattern) || seoAutonomousRoute(pattern) || pattern == "PUT "+wpRoute || pattern == "POST "+wpRoute+"/disable" || pattern == "POST "+wpRoute+"/discover" {
 		return true
 	}
 	switch pattern {

@@ -14,6 +14,14 @@ func (d *DB) SEOWorkflowSERP(ctx context.Context, site string, profileVersion in
         v.record#>>'{market,serp_language_code}' AS language,
         v.record#>>'{market,serp_device}' AS device,
         v.record#>'{data,counts}' AS result_types,
+        (SELECT COALESCE(jsonb_agg(candidate ORDER BY position),'[]'::jsonb) FROM (
+            SELECT n AS position,left(item->>'domain',253) AS domain,left(item->>'title',100) AS title
+            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(v.record#>'{data,items}')='array'
+                THEN v.record#>'{data,items}' ELSE '[]'::jsonb END) WITH ORDINALITY AS i(item,n)
+            WHERE item->>'type'='organic' AND item->>'domain' ~ '^[A-Za-z0-9.-]+$'
+              AND lower(item->>'domain')<>lower(split_part($2,'://',2))
+            ORDER BY n LIMIT 3
+        ) candidate) AS competitors,
         ARRAY(SELECT DISTINCT q.page FROM scoped_queries q
           WHERE lower(btrim(q.query))=lower(btrim(v.record->>'query')) ORDER BY q.page) AS pages
     FROM approved_versions v WHERE jsonb_typeof(v.record#>'{data,counts}')='object'

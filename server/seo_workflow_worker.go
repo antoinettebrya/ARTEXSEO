@@ -24,6 +24,9 @@ const workflowFindingsPrompt = `Return {"summary":"","observations":[{"path":"/"
 const workflowSpecialistRolesPrompt = "Research reports evidence and research gaps. Keyword classifies captured queries. Technical diagnoses recorded SEO signals. Content returns editorial briefs. On-page advises on title, description or H1. Internal Link recommends edges between approved captured paths. Image specifies requirements and alt text. WordPress reviews the recorded Bridge connection and object versions."
 
 func workflowSystemPrompt(stage db.SEOClaimedWorkflowStage) []string {
+	if stage.Definition.ContractVersion == db.SEOContentStageContract {
+		return editorialSystemPrompt(stage.Type)
+	}
 	switch stage.Type {
 	case "master":
 		return []string{workflowBoundary, workflowSpecialistRolesPrompt, `Understand the goal, establish measurable objectives, select one or more roles from available_roles, and identify missing data. Return {"summary":"","objectives":[],"roles":[],"gaps":[]}.`}
@@ -53,6 +56,8 @@ type workflowCompletion struct {
 	stop         string
 	invalidReply bool
 	maxOutput    int
+	exactReserve bool
+	reserved     int
 }
 
 func (c *workflowCompletion) Stream(_ context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
@@ -83,7 +88,11 @@ func (c *workflowCompletion) Complete(ctx context.Context, req llm.CompletionReq
 		return llm.Message{}, "", llm.Usage{}, c.beginErr
 	}
 	c.maxOutput = req.MaxTokens
-	if c.beginErr = c.begin(ctx, c.tokenLimit); c.beginErr != nil {
+	c.reserved = c.tokenLimit
+	if c.exactReserve {
+		c.reserved = inputBound + req.MaxTokens
+	}
+	if c.beginErr = c.begin(ctx, c.reserved); c.beginErr != nil {
 		return llm.Message{}, "", llm.Usage{}, c.beginErr
 	}
 	c.sent = true
@@ -111,7 +120,8 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 	if stage.Model == nil || stage.Model.Version != 1 || stage.Model.Role != stage.Role || e.seoRegistry == nil {
 		return failure("invalid_workflow_snapshot")
 	}
-	if version := stage.Definition.ContractVersion; version != 0 && version != db.SEOSpecialistContractVersion {
+	if version := stage.Definition.ContractVersion; version != 0 && version != db.SEOSpecialistContractVersion &&
+		(version != db.SEOContentStageContract || stage.Content == nil) {
 		return failure("invalid_workflow_snapshot")
 	}
 	deadline := time.Now().Add(time.Duration(stage.Budget.TimeoutSeconds) * time.Second)
@@ -131,6 +141,9 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 		}
 		if errors.Is(err, errSEOPlanningRegistry) {
 			return failure("registry_unavailable")
+		}
+		if errors.Is(err, db.ErrSEOContentSource) || errors.Is(err, db.ErrSEOAutonomousConflict) {
+			return failure(err.Error())
 		}
 		if err != nil {
 			return db.SEOWorkflowOutput{}, err
@@ -173,7 +186,7 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 		}
 		// The in-flight counter and ledger are the same ones used by core agents.
 		recorded := llmrec.Wrap(p, e.m.pg, candidate.Model, profile.Name, "disabled", "", e.m.LLMRecordEnabled)
-		decorated := &workflowCompletion{provider: recorded, tokenLimit: budget}
+		decorated := &workflowCompletion{provider: recorded, tokenLimit: budget, exactReserve: stage.Content != nil}
 		decorated.begin = func(ctx context.Context, reserve int) error {
 			if err := e.m.pg.BeginSEOWorkflowDispatch(ctx, shared, intent, token, candidate, reserve); err != nil {
 				return err
@@ -201,6 +214,8 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 			return failure("model_delivery_unknown")
 		case errors.Is(decorated.beginErr, db.ErrSEOWorkflowBudget):
 			return failure("task_budget_exhausted")
+		case errors.Is(decorated.beginErr, db.ErrSEOAutonomousPolicy), errors.Is(decorated.beginErr, db.ErrSEOAutonomousQuota):
+			return failure(decorated.beginErr.Error())
 		case decorated.beginErr != nil:
 			return db.SEOWorkflowOutput{}, decorated.beginErr
 		}
@@ -211,7 +226,7 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 		switch {
 		case decorated.responseErr != nil:
 			out.Error = "model_delivery_unknown"
-		case out.Usage.Total() > int64(budget) || out.Usage.OutputTokens > decorated.maxOutput:
+		case out.Usage.Total() > int64(decorated.reserved) || out.Usage.OutputTokens > decorated.maxOutput:
 			out.Error = "model_budget_exceeded"
 		case err != nil || reason != harness.ReasonCompleted || decorated.invalidReply ||
 			strings.Contains(decorated.stop, "max_tokens") || decorated.stop == "length" ||
@@ -237,7 +252,7 @@ func runWorkflowAgent(ctx context.Context, dir, role, model string, provider llm
 		return agent.NewMainAgent(provider, model, dir, nil, 0, 1).RunScopedStage(ctx, input)
 	case role == db.SEOPlanningRole:
 		return agent.NewPlanner(provider, model, dir, nil, 0, 1).RunScopedStage(ctx, input)
-	case db.SEOSpecialistRole(role):
+	case db.SEOSpecialistRole(role) || role == db.SEOReviewerRole || role == db.SEORepairerRole || role == db.SEOFinalQARole:
 		return agent.NewWorker(provider, model, dir, nil, 0, 1).RunScopedStage(ctx, input)
 	default:
 		return "", "", errSEOPlanningRegistry

@@ -85,7 +85,7 @@ func (d *DB) ReviseSEOWorkflow(ctx context.Context, site, task string, shared in
 	if w.site != site || w.task != task {
 		return ErrSEOTaskNotFound
 	}
-	if w.generation != expected || w.status != "running" || w.queued || w.due {
+	if w.content != nil || w.generation != expected || w.status != "running" || w.queued || w.due {
 		return ErrSEOTaskInactive
 	}
 	var active, unsettled, needsAction bool

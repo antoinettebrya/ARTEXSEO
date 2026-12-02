@@ -57,7 +57,8 @@ type SEOWorkflowStageSpec struct {
 	Priority    int      `json:"priority"`
 	TokenBudget int      `json:"token_budget"`
 	// Set by stage admission, never by a plan. Omitted on R5-01 stages.
-	ContractVersion int `json:"contract_version,omitempty"`
+	ContractVersion  int `json:"contract_version,omitempty"`
+	ProposalRevision int `json:"proposal_revision,omitempty"`
 }
 
 type SEOWorkflowPlan struct {
@@ -83,8 +84,8 @@ func ValidateSEOWorkflowPlan(plan SEOWorkflowPlan, scope SEOTaskScope, models ma
 		if !ok || !SEOSpecialistRole(stage.Role) || !seoWorkflowStepKey.MatchString(stage.Key) ||
 			!validSEOStageText(stage.Purpose) || !validSEOStageText(stage.Acceptance) ||
 			stage.Priority < 0 || stage.Priority > 10 || stage.TokenBudget < 2048 ||
-			stage.TokenBudget > int(snapshot.Budget.StageTokens) ||
-			stage.ContractVersion != 0 || stage.DependsOn == nil || len(stage.DependsOn) >= len(plan.Stages) ||
+			stage.TokenBudget > min(SEOWorkflowStageCap, int(snapshot.Budget.StageTokens)) ||
+			stage.ContractVersion != 0 || stage.ProposalRevision != 0 || stage.DependsOn == nil || len(stage.DependsOn) >= len(plan.Stages) ||
 			stage.Role == SEOInternalLinkRole && len(stage.Paths) < 2 ||
 			len(stage.Paths) == 0 || !validSEOPaths(stage.Paths) {
 			return ErrSEOWorkflowPlan
@@ -162,6 +163,7 @@ type SEOWorkflowInput struct {
 	Context    json.RawMessage      `json:"prior_results,omitempty"`
 	Skills     map[string]string    `json:"skills,omitempty"`
 	Tools      []SEOWorkflowTool    `json:"tools,omitempty"`
+	Editorial  *SEOEditorialInput   `json:"editorial,omitempty"`
 }
 
 type SEOWorkflowOutput struct {
@@ -213,6 +215,7 @@ type SEOClaimedWorkflowStage struct {
 	Input        *SEOWorkflowInput
 	Models       map[string]SEOModelSnapshot
 	Previous     []SEOWorkflowStage
+	Content      *SEOContentRun
 }
 
 func freezeSEOWorkflow(ctx context.Context, tx *sql.Tx, policy LLMRetryPolicy, paths []string) (map[string]SEOModelSnapshot, error) {

@@ -34,10 +34,11 @@ var (
 var seoIdempotencyKey = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,128}$`)
 
 type SEOTaskRequest struct {
-	SiteID string   `json:"site_id"`
-	Goal   string   `json:"goal"`
-	Paths  []string `json:"paths,omitempty"`
-	Kind   string   `json:"kind,omitempty"`
+	SiteID  string             `json:"site_id"`
+	Goal    string             `json:"goal"`
+	Paths   []string           `json:"paths,omitempty"`
+	Kind    string             `json:"kind,omitempty"`
+	Content *SEOContentRequest `json:"content,omitempty"`
 }
 
 type SEOTaskScope struct {
@@ -107,6 +108,20 @@ func seoDigest(body []byte) string {
 // planner intent together. Replays are resolved before today's model or site
 // profile is consulted; they always return the originally accepted task.
 func (d *DB) CreateSEOSharedTask(ctx context.Context, request SEOTaskRequest, key string) (string, *Task, error) {
+	if request.Content != nil {
+		return "", nil, ErrSEOBridgeDenied
+	}
+	return d.createSEOSharedTask(ctx, request, key, "", "")
+}
+
+func (d *DB) CreateSEOAutonomousTask(ctx context.Context, request SEOTaskRequest, key, account, session string) (string, *Task, error) {
+	if request.Content == nil || request.Kind != SEOWorkflowKind || account == "" {
+		return "", nil, ErrSEOBridgeDenied
+	}
+	return d.createSEOSharedTask(ctx, request, key, account, session)
+}
+
+func (d *DB) createSEOSharedTask(ctx context.Context, request SEOTaskRequest, key, account, session string) (string, *Task, error) {
 	request.Goal = strings.TrimSpace(request.Goal)
 	if request.Kind == "" {
 		request.Kind = "analysis"
@@ -137,6 +152,16 @@ FROM seo.sites WHERE id=$1 FOR UPDATE`, request.SiteID).Scan(&status, &origin, &
 	}
 	if err != nil {
 		return "", nil, err
+	}
+	if request.Content != nil {
+		auth := SEOBridgeTx{q: tx, ctx: ctx, Site: SEOConsoleSite{ID: request.SiteID}}
+		owner, err := auth.Member(account, session)
+		if err != nil {
+			return "", nil, err
+		}
+		if !owner.Operator() {
+			return "", nil, ErrSEOBridgeDenied
+		}
 	}
 	var id, storedHash string
 	err = tx.QueryRowContext(ctx, `SELECT id, request_hash FROM seo.tasks
@@ -189,15 +214,28 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 	var snapshot SEOModelSnapshot
 	var models map[string]SEOModelSnapshot
 	var workflowJSON []byte
+	var content *SEOContentRun
 	var workflowRevision, timeout int
 	description, summary := "SEO plan", "Prepare a read-only SEO plan"
 	if request.Kind == SEOWorkflowKind {
+		if request.Content != nil {
+			content, err = admitSEOContent(ctx, tx, profile, paths, *request.Content)
+			if err != nil {
+				return "", nil, err
+			}
+		}
 		models, err = freezeSEOWorkflow(ctx, tx, policy, paths)
 		if err != nil {
 			return "", nil, err
 		}
-		workflowJSON, err = json.Marshal(models)
 		workflowRevision, timeout = 1, SEOWorkflowTimeout
+		if content != nil {
+			if err := freezeSEOContentModels(ctx, tx, models, content.Policy, policy); err != nil {
+				return "", nil, err
+			}
+			timeout = 1800
+		}
+		workflowJSON, err = json.Marshal(models)
 		description, summary = "SEO workflow", "Understand the site goal and identify evidence needs"
 		snapshot = models[SEOMasterRole]
 	} else {
@@ -243,6 +281,11 @@ VALUES ($1,$2,$3,$10,'queued',1,now(),now(),
 		return "", nil, err
 	}
 	if request.Kind == SEOWorkflowKind {
+		if content != nil {
+			if err := saveSEOContentRun(ctx, tx, id, content); err != nil {
+				return "", nil, err
+			}
+		}
 		if err := seedSEOWorkflow(ctx, tx, request.SiteID, id, shared, intentID, paths, models); err != nil {
 			return "", nil, err
 		}

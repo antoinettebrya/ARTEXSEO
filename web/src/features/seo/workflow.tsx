@@ -24,6 +24,8 @@ interface Result {
   gaps?: string[];
   contract_version?: number;
   artifacts?: WorkflowArtifact[];
+  article?: { draft: { title: string } };
+  qa?: { report: { overall_status: string } };
 }
 
 interface WorkflowStage {
@@ -32,6 +34,8 @@ interface WorkflowStage {
   role: string;
   type: string;
   state: string;
+  started_at?: string;
+  completed_at?: string;
   graph_revision: number;
   revision: number;
   current_attempt: boolean;
@@ -56,6 +60,8 @@ function ResultText({ result }: { result: Result }) {
   return (
     <div className="space-y-3 text-sm">
       {result.summary && <p className="whitespace-pre-wrap break-words">{result.summary}</p>}
+      {result.article && <p className="break-words">{result.article.draft.title}</p>}
+      {result.qa && <p>{t(result.qa.report.overall_status)}</p>}
       {result.roles?.length ? <p className="break-words">{result.roles.map((role) => t(role)).join(", ")}</p> : null}
       {result.observations?.length ? (
         <ul className="space-y-2">
@@ -168,6 +174,9 @@ export function WorkflowDetails({
             {t("{count} reported tokens", { count: (selected.output?.usage?.input_tokens ?? 0) + (selected.output?.usage?.output_tokens ?? 0) })}
             {" / "}{selected.budget_snapshot.stage_tokens}
           </p>
+          {selected.started_at && selected.completed_at && <p className="text-xs text-muted-foreground">
+            {t("Stage duration {seconds}s", { seconds: Math.max(0, Math.round((Date.parse(selected.completed_at) - Date.parse(selected.started_at)) / 1000)) })}
+          </p>}
           {selected.skills?.length ? <p className="break-words text-xs">{t("Skills")} · {selected.skills.join(", ")}</p> : null}
           {selected.tools?.length ? (
             <ul className="space-y-1 text-xs">

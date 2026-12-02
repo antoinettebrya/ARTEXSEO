@@ -64,10 +64,16 @@ func (r *seoRegistry) workflowAgent(ctx context.Context, role string) (*db.Agent
 
 func (r *seoRegistry) workflowInputs(ctx context.Context, stage db.SEOClaimedWorkflowStage) (db.SEOWorkflowInput, error) {
 	input := db.SEOWorkflowInput{SEOTaskDetails: stage.SEOTaskDetails, Definition: stage.Definition}
-	input.Scope.Paths = stage.Definition.Paths
+	editorial := stage.Definition.ContractVersion == db.SEOContentStageContract
+	if !editorial {
+		input.Scope.Paths = stage.Definition.Paths
+	}
 	a, allowedSkills, err := r.workflowAgent(ctx, stage.Role)
 	if err != nil {
 		return input, err
+	}
+	if stage.Role == db.SEOContentRole && !editorial {
+		allowedSkills = []string{"content-brief"}
 	}
 	loaded, err := loadSkillsConfined(r.skillDir)
 	if err != nil {
@@ -101,14 +107,23 @@ func (r *seoRegistry) workflowInputs(ctx context.Context, stage db.SEOClaimedWor
 		return input, errSEOPlanningRegistry
 	}
 	slices.Sort(input.Roles)
-	input.Context, err = workflowPriorResults(stage.Previous, input.Scope.Paths)
-	if err != nil {
-		return input, err
+	if !editorial || stage.Type == "write" {
+		input.Context, err = workflowPriorResults(stage.Previous, input.Scope.Paths)
+		if err != nil {
+			return input, err
+		}
 	}
 	readers := r.workflowReaders(stage, input.Scope, a.ID)
 	ri := agent.RunInfo{TaskID: stage.SharedTaskID, ExplorationID: stage.Exploration, IntentID: stage.Intent}
 	ctx = agent.WithRunInfo(ctx, ri)
 	allowed := seoWorkflowToolKeys(a.Key)
+	if editorial {
+		input.Editorial, err = r.pg.BuildSEOEditorialInput(ctx, stage)
+		if err != nil {
+			return input, err
+		}
+		allowed = nil
+	}
 	evidenceLimit := 3500
 	if stage.Definition.ContractVersion == db.SEOSpecialistContractVersion {
 		// Leave room for the stage contract, goal and completion. Keep valid

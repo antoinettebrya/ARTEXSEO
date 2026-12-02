@@ -802,6 +802,7 @@ func (s *Server) Handler() http.Handler {
 	if product {
 		s.registerSEOConsoleRoutes(mux)
 		s.registerSEOWordPress(mux)
+		s.registerSEOAutonomous(mux)
 	}
 	if s.engine != nil && s.engine.seoPlanProvider != nil {
 		s.registerSEOSharedTaskRoutes(mux, product)

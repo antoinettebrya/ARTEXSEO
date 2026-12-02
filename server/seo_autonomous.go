@@ -1,0 +1,137 @@
+package server
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/Autumn-27/artex/db"
+)
+
+const autonomousRoute = "/api/seo/v1/sites/{site}/autonomous"
+
+func (s *Server) registerSEOAutonomous(mux *http.ServeMux) {
+	mux.HandleFunc("GET "+autonomousRoute, s.getAutonomousWorkspace)
+	mux.HandleFunc("PUT "+autonomousRoute+"/policy", s.saveAutonomousPolicy)
+	mux.HandleFunc("POST "+autonomousRoute+"/tasks", s.createAutonomousTask)
+	mux.HandleFunc("GET "+autonomousRoute+"/proposals/{proposal}", s.getAutonomousProposal)
+	mux.HandleFunc("POST "+autonomousRoute+"/approvals/{approval}/revoke", s.revokeAutonomousApproval)
+}
+
+func seoAutonomousRoute(pattern string) bool {
+	switch pattern {
+	case "GET " + autonomousRoute, "PUT " + autonomousRoute + "/policy", "POST " + autonomousRoute + "/tasks",
+		"GET " + autonomousRoute + "/proposals/{proposal}", "POST " + autonomousRoute + "/approvals/{approval}/revoke":
+		return true
+	}
+	return false
+}
+
+func respondAutonomous(w http.ResponseWriter, tx *db.SEOBridgeTx, status int, body any, err error) {
+	if err == nil {
+		err = tx.Commit()
+	}
+	if err != nil {
+		writeSEOTaskError(w, err)
+		return
+	}
+	writeJSON(w, status, body)
+}
+
+func (s *Server) getAutonomousWorkspace(w http.ResponseWriter, r *http.Request) {
+	tx := s.wpTransaction(w, r)
+	if tx == nil {
+		return
+	}
+	defer tx.Close()
+	owner, err := wpOperator(r, tx)
+	if err != nil && !errors.Is(err, db.ErrSEOBridgeDenied) {
+		writeSEOTaskError(w, err)
+		return
+	}
+	canManage := err == nil && owner.Operator()
+	view, err := tx.AutonomousWorkspace(canManage, canManage || seoMemberFrom(r).ID == "")
+	respondAutonomous(w, tx, http.StatusOK, view, err)
+}
+
+func (s *Server) saveAutonomousPolicy(w http.ResponseWriter, r *http.Request) {
+	var request db.SEOAutonomousPolicyChange
+	if !decodeSEORequest(w, r, &request) {
+		return
+	}
+	tx := s.wpTransaction(w, r)
+	if tx == nil {
+		return
+	}
+	defer tx.Close()
+	owner, err := wpOperator(r, tx)
+	if err != nil {
+		writeSEOTaskError(w, err)
+		return
+	}
+	policy, err := tx.SaveAutonomousPolicy(owner, request)
+	respondAutonomous(w, tx, http.StatusOK, policy, err)
+}
+
+func (s *Server) createAutonomousTask(w http.ResponseWriter, r *http.Request) {
+	if s.requireSEORegistry(w) == nil {
+		return
+	}
+	if s.engine.seoPlanProvider == nil {
+		writeErr(w, http.StatusServiceUnavailable, "Shared SEO task submission is disabled.")
+		return
+	}
+	member := seoMemberFrom(r)
+	cookie, err := r.Cookie(seoMemberCookie)
+	if member.ID == "" || err != nil || !seoMemberSameOrigin(r) {
+		writeSEOTaskError(w, db.ErrSEOBridgeDenied)
+		return
+	}
+	var request db.SEOTaskRequest
+	if !decodeSEORequest(w, r, &request) {
+		return
+	}
+	if (request.SiteID != "" && request.SiteID != r.PathValue("site")) || request.Content == nil ||
+		(request.Kind != "" && request.Kind != db.SEOWorkflowKind) {
+		writeSEOTaskError(w, db.ErrSEOTaskInput)
+		return
+	}
+	request.SiteID, request.Kind = r.PathValue("site"), db.SEOWorkflowKind
+	s.admitSEOSharedTask(w, r, request, member.ID, cookie.Value)
+}
+
+func (s *Server) getAutonomousProposal(w http.ResponseWriter, r *http.Request) {
+	tx := s.wpTransaction(w, r)
+	if tx == nil {
+		return
+	}
+	defer tx.Close()
+	owner, err := wpOperator(r, tx)
+	if err != nil && !errors.Is(err, db.ErrSEOBridgeDenied) {
+		writeSEOTaskError(w, err)
+		return
+	}
+	proposal, err := tx.AutonomousProposal(r.PathValue("proposal"), err == nil && owner.Operator() || seoMemberFrom(r).ID == "")
+	respondAutonomous(w, tx, http.StatusOK, proposal, err)
+}
+
+func (s *Server) revokeAutonomousApproval(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Reason string `json:"reason"`
+	}
+	if !decodeSEORequest(w, r, &request) {
+		return
+	}
+	tx := s.wpTransaction(w, r)
+	if tx == nil {
+		return
+	}
+	defer tx.Close()
+	owner, err := wpOperator(r, tx)
+	if err != nil {
+		writeSEOTaskError(w, err)
+		return
+	}
+	err = tx.RevokeAutonomousApproval(owner, r.PathValue("approval"), strings.TrimSpace(request.Reason))
+	respondAutonomous(w, tx, http.StatusOK, map[string]bool{"revoked": true}, err)
+}

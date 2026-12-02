@@ -35,12 +35,14 @@ var seoAgents = []db.SEOAgentSeed{
 	{Key: db.SEOResearchRole, Name: "SEO Researcher", Role: "worker", Description: "Identify evidence and research gaps for the approved site.", Skills: []string{"keyword-research", "serp-analysis"}, Enabled: true},
 	{Key: db.SEOKeywordRole, Name: "Keyword Researcher", Role: "worker", Description: "Assess query candidates and intent with attributed source data.", Skills: []string{"keyword-research", "search-intent-analysis"}, Enabled: true},
 	{Key: db.SEOTechnicalRole, Name: "Technical SEO", Role: "worker", Description: "Review crawl and structured-data signals from permitted pages.", Skills: []string{"technical-seo-audit", "schema-analysis"}, Enabled: true},
-	{Key: db.SEOContentRole, Name: "SEO Content", Role: "worker", Description: "Prepare an evidence-backed editorial brief.", Skills: []string{"content-brief"}, Enabled: true},
+	{Key: db.SEOContentRole, Name: "SEO Content", Role: "worker", Description: "Prepare briefs and write scoped content drafts.", Skills: []string{"content-brief", "content-writing", "content-refresh"}, Enabled: true},
 	{Key: db.SEOOnPageRole, Name: "On-page SEO", Role: "worker", Description: "Recommend changes to captured titles, descriptions and headings.", Skills: []string{"technical-seo-audit", "content-refresh"}, Enabled: true},
 	{Key: db.SEOInternalLinkRole, Name: "Internal Linking", Role: "worker", Description: "Recommend links between captured, approved pages.", Skills: []string{"internal-link-analysis"}, Enabled: true},
 	{Key: db.SEOImageRole, Name: "SEO Image Briefs", Role: "worker", Description: "Prepare image requirements and accessibility guidance.", Skills: []string{"image-brief"}, Enabled: true},
 	{Key: db.SEOWordPressRole, Name: "WordPress SEO", Role: "worker", Description: "Assess recorded Bridge capabilities and object versions for review.", Skills: []string{"wordpress-content-operations"}, Enabled: true},
-	{Key: "seo_qa", Name: "Independent SEO QA", Role: "worker", Description: "Review evidence and proposed changes independently.", Skills: []string{"seo-quality-assurance"}},
+	{Key: db.SEOReviewerRole, Name: "Independent SEO QA", Role: "worker", Description: "Review evidence and proposed changes independently.", Skills: []string{"seo-quality-assurance"}, Enabled: true},
+	{Key: db.SEORepairerRole, Name: "SEO Content Repair", Role: "worker", Description: "Repair blocking issues in a new draft revision.", Skills: []string{"content-refresh"}, Enabled: true},
+	{Key: db.SEOFinalQARole, Name: "Final SEO QA", Role: "worker", Description: "Independently assess the full final draft and source evidence.", Skills: []string{"seo-quality-assurance"}, Enabled: true},
 }
 
 type seoToolContract struct {

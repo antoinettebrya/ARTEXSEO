@@ -1,0 +1,201 @@
+package server
+
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/Autumn-27/artex/db"
+)
+
+func editorialArray(max int, items map[string]any) map[string]any {
+	return map[string]any{"type": "array", "maxItems": max, "items": items}
+}
+
+var editorialCitationSchema = specialistObject(map[string]any{
+	"claim": specialistText(320), "evidence_id": specialistText(128),
+})
+
+var editorialDraftSchema = specialistObject(map[string]any{
+	"brief": specialistText(800), "title": specialistText(140), "description": specialistText(260), "h1": specialistText(160),
+	"sections": editorialArray(12, specialistObject(map[string]any{
+		"level": map[string]any{"type": "integer", "enum": []int{2, 3}}, "heading": specialistText(160),
+		"paragraphs": editorialArray(6, specialistText(1400)),
+	})),
+	"faq":                editorialArray(6, specialistObject(map[string]any{"question": specialistText(180), "answer": specialistText(600)})),
+	"citations":          editorialArray(20, editorialCitationSchema),
+	"links":              editorialArray(8, specialistObject(map[string]any{"path": specialistText(256), "anchor": specialistText(140)})),
+	"keyword_cluster":    editorialArray(12, specialistText(120)),
+	"search_intent":      specialistChoice("informational", "navigational", "commercial", "transactional", "mixed"),
+	"schema_suggestions": editorialArray(4, specialistChoice("Article", "BlogPosting", "FAQPage", "BreadcrumbList")),
+	"image_brief":        specialistObject(map[string]any{"purpose": specialistText(280), "alt": specialistText(125)}),
+	"page_issues":        editorialArray(8, specialistText(220)), "intent_gaps": editorialArray(8, specialistText(220)),
+	"preserved": editorialArray(8, specialistText(220)), "repair_targets": editorialArray(8, specialistText(220)),
+	"expected_benefits": editorialArray(6, specialistText(220)), "risks": editorialArray(8, specialistText(220)),
+})
+
+var editorialReviewSchema = buildEditorialReviewSchema(false)
+var editorialFinalSchema = buildEditorialReviewSchema(true)
+
+func buildEditorialReviewSchema(final bool) map[string]any {
+	dimensions := map[string]any{}
+	for _, dimension := range db.SEOQADimensions() {
+		dimensions[dimension] = specialistChoice("passed", "conditional", "rejected")
+	}
+	status := specialistChoice("passed", "conditional", "rejected")
+	if final {
+		status = specialistChoice("passed", "blocked", "rejected")
+	}
+	return specialistObject(map[string]any{
+		"overall_status": status, "dimension_results": specialistObject(dimensions),
+		"blocking_issues": editorialArray(20, specialistObject(map[string]any{
+			"dimension": specialistChoice(db.SEOQADimensions()...), "location": specialistText(160), "problem": specialistText(380),
+		})),
+		"verified_facts": editorialArray(20, editorialCitationSchema),
+		"warnings":       editorialArray(12, specialistText(280)), "unsupported_claims": editorialArray(20, specialistText(320)),
+		"source_gaps": editorialArray(12, specialistText(280)), "repair_instructions": editorialArray(12, specialistText(360)),
+	})
+}
+
+func editorialSystemPrompt(kind string) []string {
+	var text string
+	var schema map[string]any
+	switch kind {
+	case "write":
+		schema = editorialDraftSchema
+		text = "Write the full article in the editorial language. Ground claims in the supplied source IDs. Keep the brief, proposed text, suggestions, and uncertainty distinct. For updates, examine the full original and identify problems, gaps, what to preserve, and what to change."
+	case "repair":
+		schema = editorialDraftSchema
+		text = "Return a complete replacement draft. Resolve the blocking issues and review instructions against the same captured evidence. Preserve supported material and add citations only from supplied sources. Keep the revision within the approved target."
+	case "review":
+		schema = editorialReviewSchema
+		text = "Independently review the entire draft and source evidence. Check each dimension. Report blockers with locations and actionable repair instructions. Pass only when every check passes, every cited claim is independently supported, and there are no unsupported claims or gaps."
+	case "final_qa":
+		schema = editorialFinalSchema
+		text = "Independently recheck the entire final draft, frozen sources, original page and the changes. Use earlier issues only as test cases. Verify every cited claim, review each dimension, and block when evidence, originality or quality is insufficient. Return your own verdict."
+	}
+	body, _ := json.Marshal(schema)
+	return []string{workflowBoundary, text, "Return only the JSON object below. Use plain text, up to 14 KB. Never invent facts, experience, observations, traffic, or source IDs. Distinguish observed evidence from expected benefits.", string(body)}
+}
+
+func parseEditorialOutput(raw string, stage db.SEOClaimedWorkflowStage, input db.SEOWorkflowInput) (json.RawMessage, bool, error) {
+	if input.Editorial == nil || len(input.Editorial.Sources) == 0 {
+		return nil, false, db.ErrSEOContentSource
+	}
+	if stage.Type == "write" || stage.Type == "repair" {
+		var draft db.SEOArticleDraft
+		if err := decodeWorkflowContract(raw, editorialDraftSchema, &draft); err != nil {
+			return nil, false, err
+		}
+		if !validEditorialDraft(draft, input) {
+			return nil, false, db.ErrSEOWorkflowPlan
+		}
+		body, err := json.Marshal(draft)
+		return body, false, err
+	}
+	if stage.Type != "review" && stage.Type != "final_qa" || input.Editorial.Prior == nil {
+		return nil, false, db.ErrSEOWorkflowPlan
+	}
+	schema := editorialReviewSchema
+	if stage.Type == "final_qa" {
+		schema = editorialFinalSchema
+	}
+	var report db.SEOArticleReview
+	if err := decodeWorkflowContract(raw, schema, &report); err != nil {
+		return nil, false, err
+	}
+	if !validEditorialReview(report, input.Editorial.Prior.Draft, stage.Type == "final_qa") {
+		return nil, false, db.ErrSEOWorkflowPlan
+	}
+	body, err := json.Marshal(report)
+	return body, false, err
+}
+
+func editorialText(text string, limit int) bool {
+	return strings.TrimSpace(text) != "" && utf8.RuneCountInString(text) <= limit && !strings.ContainsRune(text, '<') &&
+		!strings.ContainsFunc(text, func(r rune) bool { return unicode.IsControl(r) && r != '\n' })
+}
+
+func editorialList(items []string, minItems, maxItems, limit int) bool {
+	return len(items) >= minItems && len(items) <= maxItems &&
+		!slices.ContainsFunc(items, func(item string) bool { return !editorialText(item, limit) })
+}
+
+func validEditorialDraft(d db.SEOArticleDraft, input db.SEOWorkflowInput) bool {
+	if !editorialText(d.Brief, 800) || !editorialText(d.Title, 140) || !editorialText(d.Description, 260) || !editorialText(d.H1, 160) ||
+		len(d.Sections) < 2 || len(d.Sections) > 12 || d.Sections[0].Level != 2 || len(d.FAQ) > 6 || len(d.Citations) < 1 || len(d.Citations) > 20 ||
+		len(d.Links) > 8 || !editorialText(d.Image.Purpose, 280) || !editorialText(d.Image.Alt, 125) ||
+		!editorialList(d.Keywords, 1, 12, 120) || !slices.Contains([]string{"informational", "navigational", "commercial", "transactional", "mixed"}, d.Intent) {
+		return false
+	}
+	for _, section := range d.Sections {
+		if (section.Level != 2 && section.Level != 3) || !editorialText(section.Heading, 160) || !editorialList(section.Paragraphs, 1, 6, 1400) {
+			return false
+		}
+	}
+	for _, faq := range d.FAQ {
+		if !editorialText(faq.Question, 180) || !editorialText(faq.Answer, 600) {
+			return false
+		}
+	}
+	seen := map[db.SEOArticleCitation]bool{}
+	for _, citation := range d.Citations {
+		if seen[citation] || !editorialText(citation.Claim, 320) ||
+			!slices.ContainsFunc(input.Editorial.Sources, func(source db.SEOEditorialSource) bool { return source.ID == citation.EvidenceID }) {
+			return false
+		}
+		seen[citation] = true
+	}
+	linked := map[string]bool{}
+	for _, link := range d.Links {
+		if linked[link.Path] || link.Path == input.Editorial.TargetPath || !slices.Contains(input.Scope.Paths, link.Path) || !editorialText(link.Anchor, 140) {
+			return false
+		}
+		linked[link.Path] = true
+	}
+	if len(d.Schema) > 4 || slices.ContainsFunc(d.Schema, func(s string) bool {
+		return !slices.Contains([]string{"Article", "BlogPosting", "FAQPage", "BreadcrumbList"}, s)
+	}) {
+		return false
+	}
+	for _, list := range [][]string{d.PageIssues, d.IntentGaps, d.Preserved, d.RepairTargets, d.ExpectedBenefits, d.Risks} {
+		if !editorialList(list, 0, 8, 220) {
+			return false
+		}
+	}
+	if input.Editorial.Mode == "update" && (len(d.PageIssues) == 0 || len(d.Preserved) == 0 || len(d.RepairTargets) == 0) {
+		return false
+	}
+	return true
+}
+
+func validEditorialReview(report db.SEOArticleReview, draft db.SEOArticleDraft, final bool) bool {
+	allowedBlocking := "conditional"
+	if final {
+		allowedBlocking = "blocked"
+	}
+	if !slices.Contains([]string{"passed", allowedBlocking, "rejected"}, report.Status) ||
+		!editorialList(report.Warnings, 0, 12, 280) || !editorialList(report.Unsupported, 0, 20, 320) ||
+		!editorialList(report.Gaps, 0, 12, 280) || !editorialList(report.RepairInstructions, 0, 12, 360) ||
+		len(report.Blocking) > 20 || len(report.Verified) > 20 || len(report.Dimensions) != len(db.SEOQADimensions()) {
+		return false
+	}
+	for _, dimension := range db.SEOQADimensions() {
+		if !slices.Contains([]string{"passed", "conditional", "rejected"}, report.Dimensions[dimension]) {
+			return false
+		}
+	}
+	for _, issue := range report.Blocking {
+		if _, ok := report.Dimensions[issue.Dimension]; !ok || !editorialText(issue.Location, 160) || !editorialText(issue.Problem, 380) {
+			return false
+		}
+	}
+	for i, fact := range report.Verified {
+		if slices.Contains(report.Verified[:i], fact) || !slices.Contains(draft.Citations, fact) {
+			return false
+		}
+	}
+	return report.Status != "passed" || report.Passed(draft)
+}

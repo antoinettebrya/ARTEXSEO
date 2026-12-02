@@ -69,13 +69,25 @@ func (s *Server) createSEOSharedTask(w http.ResponseWriter, r *http.Request) {
 	if request.Kind == db.SEOWorkflowKind && s.requireSEORegistry(w) == nil {
 		return
 	}
+	s.admitSEOSharedTask(w, r, request, "", "")
+}
+
+func (s *Server) admitSEOSharedTask(w http.ResponseWriter, r *http.Request, request db.SEOTaskRequest, account, session string) {
+	w.Header().Set("Cache-Control", "no-store")
 	keys := r.Header.Values("Idempotency-Key")
 	if len(keys) != 1 {
 		writeErr(w, http.StatusBadRequest, "provide one Idempotency-Key header")
 		return
 	}
 	s.concMu.Lock()
-	id, shared, err := s.m.pg.CreateSEOSharedTask(r.Context(), request, keys[0])
+	var id string
+	var shared *db.Task
+	var err error
+	if account != "" {
+		id, shared, err = s.m.pg.CreateSEOAutonomousTask(r.Context(), request, keys[0], account, session)
+	} else {
+		id, shared, err = s.m.pg.CreateSEOSharedTask(r.Context(), request, keys[0])
+	}
 	if shared != nil {
 		s.m.registerTask(shared)
 	}
@@ -211,14 +223,18 @@ func applySEOTerminalState(t *Task, terminal db.SEOTerminalState) {
 
 func writeSEOTaskError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, db.ErrSEOBridgeDenied):
+		writeErr(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, db.ErrSEOTaskInput):
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, db.ErrSEOTaskNotFound):
 		writeErr(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, db.ErrSEOSiteConflict), errors.Is(err, db.ErrSEOSitePaused),
-		errors.Is(err, db.ErrSEOTaskBusy), errors.Is(err, db.ErrSEOTaskReplay), errors.Is(err, db.ErrSEOTaskInactive):
+		errors.Is(err, db.ErrSEOTaskBusy), errors.Is(err, db.ErrSEOTaskReplay), errors.Is(err, db.ErrSEOTaskInactive),
+		errors.Is(err, db.ErrSEOAutonomousPolicy), errors.Is(err, db.ErrSEOAutonomousQuota),
+		errors.Is(err, db.ErrSEOAutonomousConflict), errors.Is(err, db.ErrSEOContentSource):
 		writeErr(w, http.StatusConflict, err.Error())
-	case errors.Is(err, db.ErrSEOModelBindingMissing), errors.Is(err, db.ErrSEOModelUnavailable):
+	case errors.Is(err, db.ErrSEOModelBindingMissing), errors.Is(err, db.ErrSEOModelUnavailable), errors.Is(err, db.ErrSEOModelIndependence):
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 	default:
 		log.Printf("[seo] shared task database operation: %v", err)
