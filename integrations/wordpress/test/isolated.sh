@@ -197,18 +197,13 @@ docker exec "$prefix-wp" mkdir -p /var/www/html/wp-content/mu-plugins
 docker cp integrations/wordpress/test/release-observer.php "$prefix-wp:/var/www/html/wp-content/mu-plugins/"
 check PHP_release_observer_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/mu-plugins/release-observer.php
 install_german_core_translations() {
-  local archive="$fixture/de_DE.zip" catalog="$fixture/de_DE.mo" digest
-  curl --fail --silent --show-error --location --retry 3 --max-time 40 \
-    'https://downloads.wordpress.org/translation/core/7.1.5/de_DE.zip' --output "$archive" || return
-  unzip -p "$archive" de_DE.mo > "$catalog" || return
-  # WordPress refreshes catalogs for the same core version in place. Pin
-  # the installed file to the verified November 29 or December 2 catalog.
-  digest="$(openssl dgst -sha256 -r "$catalog" | cut -d ' ' -f1)" || return
-  case "$digest" in
-    63f6f39697657fa69d7e8232414139553d277e851d470f3f52dff4723234657d|\
-    ad46994755030ef539d7c2687c1a1846991027bde05ac061884888f34e5f713d) ;;
-    *) printf 'Unverified German WordPress catalog SHA-256: %s\n' "$digest" >&2; return 1 ;;
-  esac
+  local catalog="$fixture/de_DE.mo"
+  # The official 7.1.5 archive is overwritten during translation updates.
+  # Use its verified 2026-11-29 catalog for native typography regressions.
+  # Source: https://downloads.wordpress.org/translation/core/7.1.5/de_DE.zip
+  gzip -dc integrations/wordpress/test/de_DE-7.1.5.mo.gz > "$catalog" || return
+  test "$(openssl dgst -sha256 -r "$catalog" | cut -d ' ' -f1)" = \
+    '63f6f39697657fa69d7e8232414139553d277e851d470f3f52dff4723234657d' || return
   docker exec "$prefix-wp" mkdir -p /var/www/html/wp-content/languages || return
   docker cp "$catalog" "$prefix-wp:/var/www/html/wp-content/languages/" || return
   wp eval 'wp_cache_delete(md5(WP_LANG_DIR . "/"), "translation_files");
