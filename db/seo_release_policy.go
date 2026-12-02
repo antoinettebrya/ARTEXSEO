@@ -129,7 +129,7 @@ func (x *SEOBridgeTx) SaveReleasePolicy(owner SEOBridgeMember, change SEORelease
 	if p.Revision != change.Revision {
 		return nil, ErrSEOAutonomousConflict
 	}
-	if change.Settings.Images != nil || change.Settings.Enabled && x.Site.Status != "active" || !validSEOReleaseSettings(change.Settings, x.Site.Paths) {
+	if change.Settings.Enabled && x.Site.Status != "active" || !validSEOReleaseSettings(change.Settings, x.Site.Paths) {
 		return nil, ErrSEOTaskInput
 	}
 	// Disabling creates a new immutable revision and needs no current path scope.

@@ -2,6 +2,13 @@
 
 defined('ABSPATH') || exit;
 
+add_filter('intermediate_image_sizes_advanced', static function (array $sizes): array {
+    if (is_file(WP_CONTENT_DIR . '/artex-media-hold')) {
+        throw new RuntimeException('Fixture interrupted after media attachment commit');
+    }
+    return $sizes;
+});
+
 // This disposable local site exercises Yoast's normal indexable writes.
 add_filter('Yoast\\WP\\SEO\\should_index_indexables', '__return_true');
 

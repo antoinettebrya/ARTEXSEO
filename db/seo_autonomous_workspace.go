@@ -18,10 +18,12 @@ type SEOAutonomousProfileBinding struct {
 }
 
 type SEOAutonomousWorkspace struct {
-	Policy    *SEOAutonomousPolicy          `json:"policy"`
-	Profiles  []SEOAutonomousProfileBinding `json:"profiles"`
-	Proposals []SEOAutonomousProposalRow    `json:"proposals"`
-	CanManage bool                          `json:"can_manage"`
+	Policy      *SEOAutonomousPolicy          `json:"policy"`
+	ImagePolicy *SEOImagePolicy               `json:"image_policy,omitempty"`
+	ImagePaths  []string                      `json:"image_policy_paths,omitempty"`
+	Profiles    []SEOAutonomousProfileBinding `json:"profiles"`
+	Proposals   []SEOAutonomousProposalRow    `json:"proposals"`
+	CanManage   bool                          `json:"can_manage"`
 }
 
 type SEOAutonomousProposal struct {
@@ -31,6 +33,7 @@ type SEOAutonomousProposal struct {
 	Sources  []SEOEditorialSource     `json:"sources,omitempty"`
 	Approval *SEOAutonomousApproval   `json:"approval,omitempty"`
 	Usage    SEOWorkflowUsage         `json:"usage"`
+	Images   []SEOImageProgress       `json:"images,omitempty"`
 }
 
 func (x *SEOBridgeTx) AutonomousWorkspace(canManage, showModels bool) (SEOAutonomousWorkspace, error) {
@@ -39,6 +42,16 @@ func (x *SEOBridgeTx) AutonomousWorkspace(canManage, showModels bool) (SEOAutono
 	view.Policy, err = x.AutonomousPolicy()
 	if err != nil {
 		return view, err
+	}
+	release, err := x.ReleasePolicy()
+	if err != nil {
+		return view, err
+	}
+	if release != nil && release.Enabled {
+		view.ImagePolicy = release.Images
+		if release.Images != nil {
+			view.ImagePaths = release.Paths
+		}
 	}
 	rows, err := x.q.QueryContext(x.ctx, `SELECT run.proposal_id,run.task_id,run.target_path,run.record->>'mode',seo.state,task.end_reason
 FROM seo.autonomous_content_runs run JOIN seo.tasks seo ON (seo.site_id,seo.id)=(run.site_id,run.task_id)
@@ -62,7 +75,8 @@ ORDER BY run.created_at DESC,run.proposal_id LIMIT 30`, x.Site.ID)
 	}
 	rows, err = x.q.QueryContext(x.ctx, `SELECT binding.role_key,profile.id,profile.name,profile.model,profile.format
 FROM seo.llm_role_bindings binding JOIN public.llm_profiles profile ON profile.id=binding.primary_profile_id
-WHERE binding.role_key=ANY($1::text[]) AND profile.seo_revoked_at IS NULL ORDER BY binding.role_key`, seoContentRoles)
+WHERE binding.role_key=ANY($1::text[]) AND profile.seo_revoked_at IS NULL ORDER BY binding.role_key`,
+		append(append([]string{}, seoContentRoles...), SEOImageGenRole, SEOVisualQARole))
 	if err != nil {
 		return view, err
 	}
@@ -114,7 +128,7 @@ WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.
 				*proposal.Usage.CostEUR += *usage.CostEUR
 			}
 		}
-		if stage.Definition.ProposalRevision == 0 {
+		if stage.Definition.ProposalRevision == 0 && stage.Type != SEOImageStage && !(run.HasImagePlan() && stage.Type == SEOReleaseStage) {
 			continue
 		}
 		if stage.Type == "write" && input != nil && input.Editorial != nil {
@@ -131,6 +145,9 @@ WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.
 		return proposal, err
 	}
 	proposal.Approval, err = x.autonomousApproval(run)
+	if err == nil && run.HasImagePlan() {
+		proposal.Images, err = x.proposalImageProgress(run)
+	}
 	if err == nil && !showModels && proposal.Approval != nil {
 		a := proposal.Approval
 		a.WriterModel, a.ReviewerModel, a.FinalModel = SEOPerformedContentModel{}, SEOPerformedContentModel{}, SEOPerformedContentModel{}

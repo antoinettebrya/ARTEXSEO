@@ -35,6 +35,9 @@ type PublicPage struct {
 	contentEmpty      bool
 	contentStructured bool
 	locale            string
+	mediaBodyHash     string
+	mediaBodyFound    bool
+	mediaBodyEmpty    bool
 }
 
 func (c Connector) releasePublicURL(u *url.URL) bool {
@@ -169,6 +172,10 @@ func (c Connector) releaseHTML(doc *html.Node, base *url.URL, p *PublicPage) {
 			p.contentStructured = slices.ContainsFunc(blocks, func(block string) bool { return strings.HasPrefix(block, "static:") })
 			p.ContentHash = Hash([]byte(strings.Join(blocks, "\x00")))
 		}
+		if blocks, ok := releaseBodyBlocksVersion(body, true); ok {
+			p.mediaBodyHash = Hash([]byte(strings.Join(blocks, "\x00")))
+			p.mediaBodyFound, p.mediaBodyEmpty = true, len(blocks) == 0
+		}
 	}
 	p.MainFound = main != nil
 	if main == nil {
@@ -248,6 +255,30 @@ func (p *PublicPage) VerifyBody(expected string) {
 	}
 }
 
+// VerifyMediaBody also freezes inline link targets and emphasis in article
+// text. Older projections remain valid for historical release observations.
+func (p *PublicPage) VerifyMediaBody(expected string) {
+	p.BodyStatus, p.BodyComparison = "unknown", "wordpress-media-v1"
+	if !p.mediaBodyFound {
+		return
+	}
+	expectedHash := releaseBodyDigestVersion(expected, true)
+	if expectedHash == "" {
+		return
+	}
+	p.ContentHash = p.mediaBodyHash
+	switch {
+	case p.mediaBodyEmpty:
+		p.BodyStatus = "empty"
+	case p.mediaBodyHash == expectedHash || p.mediaBodyHash == releaseBodyTypographyVersion(expected, "", true):
+		p.BodyStatus = "matched"
+	case releaseQuoteLocale(p.locale) != "" && p.mediaBodyHash == releaseBodyTypographyVersion(expected, releaseQuoteLocale(p.locale), true):
+		p.BodyStatus = "matched"
+	default:
+		p.BodyStatus = "stale"
+	}
+}
+
 func releaseHidden(node *html.Node) bool {
 	for _, attr := range node.Attr {
 		if attr.Key == "hidden" || attr.Key == "aria-hidden" && attr.Val == "true" {
@@ -258,6 +289,10 @@ func releaseHidden(node *html.Node) bool {
 }
 
 func releaseBodyBlocks(root *html.Node) ([]string, bool) {
+	return releaseBodyBlocksVersion(root, false)
+}
+
+func releaseBodyBlocksVersion(root *html.Node, media bool) ([]string, bool) {
 	var blocks []string
 	var walk func(*html.Node) bool
 	walk = func(node *html.Node) bool {
@@ -272,6 +307,13 @@ func releaseBodyBlocks(root *html.Node) ([]string, bool) {
 			case "p", "h2", "h3":
 				text := strings.Join(strings.Fields(releaseNodeText(node)), " ")
 				if text != "" {
+					if media {
+						block, ok := releaseStaticBodyBlock(node)
+						if ok {
+							blocks = append(blocks, block)
+						}
+						return ok
+					}
 					blocks = append(blocks, node.Data+":"+text)
 				}
 				return true

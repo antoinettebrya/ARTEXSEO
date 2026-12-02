@@ -1,0 +1,353 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WordPressPublish@2 and WordPressDraft@2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "grant",
+    "path",
+    "fields",
+    "media",
+    "body"
+  ],
+  "properties": {
+    "contract_version": {
+      "enum": [
+        "WordPressPublish@2",
+        "WordPressDraft@2"
+      ]
+    },
+    "path": {
+      "type": "string",
+      "maxLength": 161,
+      "pattern": "^/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?:/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?)*/?(?![\\s\\S])"
+    },
+    "grant": {
+      "$ref": "#/$defs/grant"
+    },
+    "parent_operation_id": {
+      "$ref": "#/$defs/uuid"
+    },
+    "body": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract_version",
+        "source_content_sha256"
+      ],
+      "properties": {
+        "contract_version": {
+          "const": "WordPressBody@2"
+        },
+        "source_content_sha256": {
+          "$ref": "#/$defs/hash"
+        }
+      }
+    },
+    "fields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "title",
+        "content",
+        "status",
+        "featured_media"
+      ],
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120000
+        },
+        "status": {
+          "enum": [
+            "draft",
+            "publish"
+          ]
+        },
+        "featured_media": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "media": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "manifest_sha256",
+        "media_operation_ids"
+      ],
+      "properties": {
+        "manifest_sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "media_operation_ids": {
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/uuid"
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "contract_version": {
+            "const": "WordPressDraft@2"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "required": [
+            "parent_operation_id"
+          ]
+        },
+        "properties": {
+          "grant": {
+            "properties": {
+              "contract_version": {
+                "const": "AutonomousDraftPermit@1"
+              },
+              "allowed_action": {
+                "const": "create_reviewed_draft"
+              },
+              "remote_object_id": {
+                "const": 0
+              },
+              "remote_object_revision": {
+                "const": ""
+              }
+            }
+          },
+          "fields": {
+            "properties": {
+              "status": {
+                "const": "draft"
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "grant": {
+            "properties": {
+              "contract_version": {
+                "const": "AutonomousRelease@1"
+              },
+              "allowed_action": {
+                "enum": [
+                  "publish_owned_draft",
+                  "update_published_post",
+                  "restore_release_update"
+                ]
+              },
+              "remote_object_id": {
+                "minimum": 1
+              },
+              "remote_object_revision": {
+                "$ref": "#/$defs/hash"
+              }
+            }
+          },
+          "fields": {
+            "properties": {
+              "status": {
+                "const": "publish"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "grant": {
+            "properties": {
+              "allowed_action": {
+                "enum": [
+                  "publish_owned_draft",
+                  "restore_release_update"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "parent_operation_id"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "parent_operation_id"
+          ]
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "grant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "release_id",
+        "contract_version",
+        "approval_id",
+        "approval_version",
+        "site_id",
+        "task_id",
+        "proposal_id",
+        "proposal_revision",
+        "policy_id",
+        "policy_revision",
+        "content_hash",
+        "source_hash",
+        "qa_hash",
+        "remote_site_identity",
+        "connection_id",
+        "connection_revision",
+        "capability_version",
+        "remote_object_type",
+        "remote_object_id",
+        "remote_object_revision",
+        "expected_before_hash",
+        "expected_after_hash",
+        "allowed_action",
+        "idempotency_key",
+        "issued_at",
+        "expires_at",
+        "revoked_at"
+      ],
+      "properties": {
+        "release_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "contract_version": {
+          "enum": [
+            "AutonomousRelease@1",
+            "AutonomousDraftPermit@1"
+          ]
+        },
+        "approval_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "approval_version": {
+          "const": 1
+        },
+        "site_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "task_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "proposal_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "proposal_revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "policy_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "policy_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "content_hash": {
+          "$ref": "#/$defs/hash"
+        },
+        "source_hash": {
+          "$ref": "#/$defs/hash"
+        },
+        "qa_hash": {
+          "$ref": "#/$defs/hash"
+        },
+        "remote_site_identity": {
+          "$ref": "#/$defs/uuid"
+        },
+        "connection_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "connection_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "capability_version": {
+          "$ref": "#/$defs/hash"
+        },
+        "remote_object_type": {
+          "const": "post"
+        },
+        "remote_object_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "remote_object_revision": {
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "$ref": "#/$defs/hash"
+            }
+          ]
+        },
+        "expected_before_hash": {
+          "$ref": "#/$defs/hash"
+        },
+        "expected_after_hash": {
+          "$ref": "#/$defs/hash"
+        },
+        "allowed_action": {
+          "enum": [
+            "create_reviewed_draft",
+            "publish_owned_draft",
+            "update_published_post",
+            "restore_release_update"
+          ]
+        },
+        "idempotency_key": {
+          "$ref": "#/$defs/hash"
+        },
+        "issued_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "revoked_at": {
+          "type": "null"
+        }
+      }
+    }
+  }
+}

@@ -15,6 +15,7 @@ func (s *Server) registerSEOAutonomous(mux *http.ServeMux) {
 	mux.HandleFunc("PUT "+autonomousRoute+"/policy", s.saveAutonomousPolicy)
 	mux.HandleFunc("POST "+autonomousRoute+"/tasks", s.createAutonomousTask)
 	mux.HandleFunc("GET "+autonomousRoute+"/proposals/{proposal}", s.getAutonomousProposal)
+	mux.HandleFunc("GET "+autonomousRoute+"/proposals/{proposal}/images/{asset}", s.getAutonomousImage)
 	mux.HandleFunc("POST "+autonomousRoute+"/approvals/{approval}/revoke", s.revokeAutonomousApproval)
 	mux.HandleFunc("GET "+autonomousRoute+"/releases", s.getReleaseWorkspace)
 	mux.HandleFunc("PUT "+autonomousRoute+"/release-policy", s.saveReleasePolicy)
@@ -27,10 +28,31 @@ func seoAutonomousRoute(pattern string) bool {
 	case "GET " + autonomousRoute, "PUT " + autonomousRoute + "/policy", "POST " + autonomousRoute + "/tasks",
 		"GET " + autonomousRoute + "/releases", "PUT " + autonomousRoute + "/release-policy",
 		"POST " + autonomousRoute + "/releases/{release}/revoke", "POST " + autonomousRoute + "/releases/{release}/reconcile",
+		"GET " + autonomousRoute + "/proposals/{proposal}/images/{asset}",
 		"GET " + autonomousRoute + "/proposals/{proposal}", "POST " + autonomousRoute + "/approvals/{approval}/revoke":
 		return true
 	}
 	return false
+}
+
+func (s *Server) getAutonomousImage(w http.ResponseWriter, r *http.Request) {
+	tx := s.wpTransaction(w, r)
+	if tx == nil {
+		return
+	}
+	defer tx.Close()
+	asset, err := tx.ProposalImagePreview(r.PathValue("proposal"), r.PathValue("asset"))
+	if err == nil {
+		err = tx.Commit()
+	}
+	if err != nil {
+		writeSEOTaskError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "image/webp")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(asset.Data)
 }
 
 func respondAutonomous(w http.ResponseWriter, tx *db.SEOBridgeTx, status int, body any, err error) {

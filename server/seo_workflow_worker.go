@@ -116,7 +116,7 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 			return failure("host_stage_unavailable")
 		}
 		timeout := 90 * time.Second
-		if stage.Type == db.SEOImageStage {
+		if stage.Type == db.SEOImageStage || stage.Type == db.SEOReleaseStage && stage.Content.HasImagePlan() {
 			timeout = 12 * time.Minute
 		}
 		deadline := time.Now().Add(timeout)

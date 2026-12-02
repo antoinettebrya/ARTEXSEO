@@ -15,15 +15,18 @@ import (
 )
 
 const (
-	PublishContract = "WordPressPublish@1"
-	DraftContract   = "WordPressDraft@1"
-	ReleaseGrant    = "AutonomousRelease@1"
-	DraftPermit     = "AutonomousDraftPermit@1"
-	StageDraft      = "create_reviewed_draft"
-	PublishDraft    = "publish_owned_draft"
-	UpdateReleased  = "update_published_post"
-	RestoreRelease  = "restore_release_update"
-	BodyContract    = "WordPressBody@1"
+	PublishContract      = "WordPressPublish@1"
+	DraftContract        = "WordPressDraft@1"
+	ReleaseGrant         = "AutonomousRelease@1"
+	DraftPermit          = "AutonomousDraftPermit@1"
+	StageDraft           = "create_reviewed_draft"
+	PublishDraft         = "publish_owned_draft"
+	UpdateReleased       = "update_published_post"
+	RestoreRelease       = "restore_release_update"
+	BodyContract         = "WordPressBody@1"
+	MediaBodyContract    = "WordPressBody@2"
+	MediaPublishContract = "WordPressPublish@2"
+	MediaDraftContract   = "WordPressDraft@2"
 )
 
 var releasePathPattern = regexp.MustCompile(`^/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?:/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?)*/?$`)
@@ -40,6 +43,7 @@ type ReleaseIdentity struct {
 	Revision string   `json:"capability_version"`
 	Actions  []string `json:"actions"`
 	Body     string   `json:"body_contract,omitempty"`
+	Media    string   `json:"media_contract,omitempty"`
 }
 
 func (c Connector) GetReleaseIdentity(ctx context.Context, enrolled Identity) (ReleaseIdentity, error) {
@@ -53,8 +57,12 @@ func (c Connector) GetReleaseIdentity(ctx context.Context, enrolled Identity) (R
 		return ReleaseIdentity{}, err
 	}
 	id := proof.ReleaseIdentity
-	expected := signature(c.key, PublishContract, challenge, id.Site, id.Origin, id.Remote,
-		strconv.FormatInt(id.User, 10), id.Revision, strings.Join(id.Actions, ","))
+	fields := []string{PublishContract, challenge, id.Site, id.Origin, id.Remote,
+		strconv.FormatInt(id.User, 10), id.Revision, strings.Join(id.Actions, ",")}
+	if id.Media != "" {
+		fields = append(fields, id.Media)
+	}
+	expected := signature(c.key, fields...)
 	if id.Site != c.site || id.Origin != c.origin || id.Remote != enrolled.RemoteID || id.User != enrolled.UserID ||
 		!ValidHash(id.Revision) || !hmac.Equal([]byte(expected), []byte(proof.Proof)) {
 		return ReleaseIdentity{}, ErrIdentity
@@ -93,13 +101,24 @@ type Grant struct {
 }
 
 type ReleaseFields struct {
-	Title   string `json:"title"`
-	Content string `json:"content"`
-	Status  string `json:"status"`
+	Title         string `json:"title"`
+	Content       string `json:"content"`
+	Status        string `json:"status"`
+	FeaturedMedia *int64 `json:"featured_media,omitempty"`
 }
 
 func (f ReleaseFields) Hash() string {
-	return FieldsHash(map[string]string{"content": f.Content, "status": f.Status, "title": f.Title})
+	fields := map[string]string{"content": f.Content, "status": f.Status, "title": f.Title}
+	if f.FeaturedMedia != nil {
+		fields["featured_media"] = strconv.FormatInt(*f.FeaturedMedia, 10)
+	}
+	return FieldsHash(fields)
+}
+
+func (f ReleaseFields) Equal(other ReleaseFields) bool {
+	return f.Title == other.Title && f.Content == other.Content && f.Status == other.Status &&
+		(f.FeaturedMedia == nil && other.FeaturedMedia == nil ||
+			f.FeaturedMedia != nil && other.FeaturedMedia != nil && *f.FeaturedMedia == *other.FeaturedMedia)
 }
 
 type ReleaseCommand struct {
@@ -109,11 +128,17 @@ type ReleaseCommand struct {
 	Fields   ReleaseFields `json:"fields"`
 	Parent   string        `json:"parent_operation_id,omitempty"`
 	Body     *ReleaseBody  `json:"body,omitempty"`
+	Media    *ReleaseMedia `json:"media,omitempty"`
 }
 
 type ReleaseBody struct {
 	Contract string `json:"contract_version"`
 	Source   string `json:"source_content_sha256"`
+}
+
+type ReleaseMedia struct {
+	Manifest   string   `json:"manifest_sha256"`
+	Operations []string `json:"media_operation_ids"`
 }
 
 type ReleaseReceipt struct {
@@ -130,6 +155,7 @@ type ReleaseReceipt struct {
 	Version        string `json:"remote_version"`
 	Parent         string `json:"parent_operation_id,omitempty"`
 	PostProcessing string `json:"post_processing,omitempty"`
+	Manifest       string `json:"manifest_sha256,omitempty"`
 }
 
 func (r ReleaseReceipt) Matches(command ReleaseCommand, payload []byte) bool {
@@ -138,6 +164,7 @@ func (r ReleaseReceipt) Matches(command ReleaseCommand, payload []byte) bool {
 		r.Site == g.Site && r.Remote == g.Remote && r.Action == g.Action && r.Parent == command.Parent &&
 		r.Before == g.Before && r.After == g.After && ValidHash(r.Version) && r.ObjectID > 0 &&
 		(g.Action == StageDraft && r.RevisionID == 0 || g.Action != StageDraft && r.ObjectID == g.ObjectID && r.RevisionID > 0) &&
+		(command.Media == nil && r.Manifest == "" || command.Media != nil && r.Manifest == command.Media.Manifest) &&
 		(r.PostProcessing == "" || r.PostProcessing == "complete" || r.PostProcessing == "pending" || r.PostProcessing == "hooks_uncertain")
 }
 
@@ -186,6 +213,14 @@ func (c Connector) LookupRelease(ctx context.Context, id string) (ReleaseReceipt
 }
 
 func (c Connector) ReadReleaseObject(ctx context.Context, identity ReleaseIdentity, id int64, path string) (ReleaseObject, error) {
+	return c.readReleaseObject(ctx, identity, id, path, false)
+}
+
+func (c Connector) ReadMediaReleaseObject(ctx context.Context, identity ReleaseIdentity, id int64, path string) (ReleaseObject, error) {
+	return c.readReleaseObject(ctx, identity, id, path, true)
+}
+
+func (c Connector) readReleaseObject(ctx context.Context, identity ReleaseIdentity, id int64, path string, media bool) (ReleaseObject, error) {
 	var out ReleaseObject
 	if id <= 0 || !ValidReleasePath(path) {
 		return out, ErrInvalid
@@ -193,32 +228,50 @@ func (c Connector) ReadReleaseObject(ctx context.Context, identity ReleaseIdenti
 	object := strconv.FormatInt(id, 10)
 	nonce := uuid.NewString()
 	until := strconv.FormatInt(time.Now().Add(8*time.Second).UnixMilli(), 10)
-	proof := signature(c.key, PublishContract, "read", nonce, until, identity.Site, identity.Remote, object, path)
-	query := url.Values{"challenge": {nonce}, "expires_ms": {until}, "path": {path}, "proof": {proof}}
+	mode := "read"
+	query := url.Values{"challenge": {nonce}, "expires_ms": {until}, "path": {path}}
+	if media {
+		mode = "read-media"
+		query.Set("media", "1")
+	}
+	query.Set("proof", signature(c.key, PublishContract, mode, nonce, until, identity.Site, identity.Remote, object, path))
 	_, err := c.request(ctx, http.MethodGet, "/artexseo/v3/objects/"+object, query, nil, &out)
 	if err != nil {
 		return out, err
 	}
-	if out.ID != id || out.Author != identity.User || out.Kind != "post" || !ValidHash(out.Version) {
+	if out.ID != id || out.Author != identity.User || out.Kind != "post" || !ValidHash(out.Version) ||
+		media != (out.Fields.FeaturedMedia != nil) || media && *out.Fields.FeaturedMedia < 0 {
 		return out, ErrIdentity
 	}
 	if out.Fields.Status == "draft" {
-		core, err := c.ReadPost(ctx, id)
+		var core Object
+		if media {
+			q := url.Values{"context": {"edit"}, "_fields": {fields("post") + ",featured_media"}, "_artex_readback": {uuid.NewString()}}
+			_, err = c.request(ctx, http.MethodGet, "/wp/v2/posts/"+object, q, nil, &core)
+		} else {
+			core, err = c.ReadPost(ctx, id)
+		}
 		if err != nil {
 			return out, err
 		}
 		if core.Author != out.Author || core.Type != out.Kind || core.Status != "draft" ||
 			core.Title.Raw == nil || *core.Title.Raw != out.Fields.Title ||
-			core.Content.Raw == nil || *core.Content.Raw != out.Fields.Content {
+			core.Content.Raw == nil || *core.Content.Raw != out.Fields.Content ||
+			media && (core.FeaturedMedia == nil || *core.FeaturedMedia != *out.Fields.FeaturedMedia) {
 			return out, ErrConflict
 		}
 		return out, nil
 	}
 	var core Object
+	fieldList := "id,type,status,author,link"
+	if media {
+		fieldList += ",featured_media"
+	}
 	_, err = c.request(ctx, http.MethodGet, "/wp/v2/posts/"+object,
-		url.Values{"_fields": {"id,type,status,author,link"}, "_artex_readback": {uuid.NewString()}}, nil, &core)
+		url.Values{"_fields": {fieldList}, "_artex_readback": {uuid.NewString()}}, nil, &core)
 	if err == nil && (core.ID != id || core.Author != out.Author || core.Type != out.Kind || core.Status != "publish" ||
-		out.Fields.Status != "publish" || !c.MatchesPath(core.Link, path) || core.Link != out.URL) {
+		out.Fields.Status != "publish" || !c.MatchesPath(core.Link, path) || core.Link != out.URL ||
+		media && (core.FeaturedMedia == nil || *core.FeaturedMedia != *out.Fields.FeaturedMedia)) {
 		err = ErrConflict
 	}
 	return out, err

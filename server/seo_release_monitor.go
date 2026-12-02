@@ -144,7 +144,7 @@ func (s *Server) collectSEOReleaseMonitor(ctx context.Context, tx *db.SEOBridgeT
 		}
 		return nil, nil
 	}
-	object, wpErr := client.ReadReleaseObject(ctx, id, op.Summary.Receipt.ObjectID, record.Path)
+	object, wpErr := wpReadPublishedContract(ctx, client, id, op.Summary.Receipt.ObjectID, record.Path, op.Command.Media != nil)
 	if wpErr != nil {
 		record.Status = "drift"
 		if wpReleaseTemporary(wpErr) {
@@ -156,7 +156,11 @@ func (s *Server) collectSEOReleaseMonitor(ctx context.Context, tx *db.SEOBridgeT
 	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	public, pageErr := client.ProbeReleasedPage(probeCtx, record.Path, true)
 	cancel()
-	public.VerifyBody(object.Fields.Content)
+	if op.Command.Media != nil {
+		public.VerifyMediaBody(object.Fields.Content)
+	} else {
+		public.VerifyBody(object.Fields.Content)
+	}
 	record.Public = &public
 	record.At = time.Now().UTC()
 	record.WordPress = &db.SEOReleaseObservation{URL: object.URL, Version: object.Version, Status: object.Fields.Status,
@@ -297,7 +301,11 @@ func (s *Server) checkSEOReleaseRollback(ctx context.Context, stage db.SEOClaime
 	}
 	for range 2 {
 		page, err := client.ProbeReleasedPage(ctx, op.Command.Path, false)
-		page.VerifyBody(op.Command.Fields.Content)
+		if op.Command.Media != nil {
+			page.VerifyMediaBody(op.Command.Fields.Content)
+		} else {
+			page.VerifyBody(op.Command.Fields.Content)
+		}
 		if err != nil || page.Status != 200 || page.URL != c.Origin+op.Command.Path || page.BodyStatus != "empty" {
 			return false, nil
 		}

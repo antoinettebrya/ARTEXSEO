@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WordPressMedia@1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "media_operation_id",
+    "site_id",
+    "remote_site_identity",
+    "connection_id",
+    "connection_revision",
+    "capability_version",
+    "task_id",
+    "approval_id",
+    "approval_version",
+    "path",
+    "manifest_sha256",
+    "asset_id",
+    "asset_sha256",
+    "width",
+    "height",
+    "alt",
+    "data"
+  ],
+  "properties": {
+    "contract_version": {
+      "const": "WordPressMedia@1"
+    },
+    "media_operation_id": {
+      "$ref": "#/$defs/uuid"
+    },
+    "site_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "remote_site_identity": {
+      "$ref": "#/$defs/uuid"
+    },
+    "connection_id": {
+      "$ref": "#/$defs/uuid"
+    },
+    "connection_revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "capability_version": {
+      "$ref": "#/$defs/hash"
+    },
+    "task_id": {
+      "$ref": "#/$defs/uuid"
+    },
+    "approval_id": {
+      "$ref": "#/$defs/uuid"
+    },
+    "approval_version": {
+      "const": 1
+    },
+    "path": {
+      "type": "string",
+      "maxLength": 161,
+      "pattern": "^/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?:/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?)*/?(?![\\s\\S])"
+    },
+    "manifest_sha256": {
+      "$ref": "#/$defs/hash"
+    },
+    "asset_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}(?![\\s\\S])"
+    },
+    "asset_sha256": {
+      "$ref": "#/$defs/hash"
+    },
+    "width": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4096
+    },
+    "height": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4096
+    },
+    "alt": {
+      "type": "string",
+      "maxLength": 125,
+      "pattern": "^[^<>\\u0000-\\u001f\\u007f-\\u009f]*(?![\\s\\S])"
+    },
+    "data": {
+      "type": "string",
+      "contentEncoding": "base64",
+      "contentMediaType": "image/webp",
+      "minLength": 1,
+      "maxLength": 1398104
+    }
+  },
+  "$defs": {
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    }
+  }
+}

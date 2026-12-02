@@ -8,11 +8,15 @@ import (
 )
 
 func releaseBodyDigest(source string) string {
+	return releaseBodyDigestVersion(source, false)
+}
+
+func releaseBodyDigestVersion(source string, media bool) string {
 	doc, err := html.Parse(strings.NewReader(source))
 	if err != nil {
 		return ""
 	}
-	blocks, ok := releaseBodyBlocks(doc)
+	blocks, ok := releaseBodyBlocksVersion(doc, media)
 	if !ok || len(blocks) == 0 {
 		return ""
 	}
@@ -32,6 +36,10 @@ func releaseTexturizedBodyDigest(source string) string {
 }
 
 func releaseBodyTypography(source, quoteLocale string) string {
+	return releaseBodyTypographyVersion(source, quoteLocale, false)
+}
+
+func releaseBodyTypographyVersion(source, quoteLocale string, media bool) string {
 	var markup strings.Builder
 	tokens := html.NewTokenizer(strings.NewReader(source))
 	quoteDepth := 0
@@ -62,7 +70,7 @@ func releaseBodyTypography(source, quoteLocale string) string {
 		}
 		markup.WriteString(raw)
 	}
-	return releaseBodyDigest(markup.String())
+	return releaseBodyDigestVersion(markup.String(), media)
 }
 
 var (

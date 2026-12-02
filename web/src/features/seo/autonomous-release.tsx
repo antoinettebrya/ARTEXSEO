@@ -11,6 +11,7 @@ import { http } from "@/lib/api";
 import { setVisibleInterval } from "@/lib/polling";
 
 import { Notice } from "./records";
+import { ImagePolicyFields, type SEOImagePolicy } from "./image-policy";
 import { sitePath, useSEORequest, type SEOSite } from "./session";
 
 type ReleaseSettings = {
@@ -31,6 +32,7 @@ type ReleaseSettings = {
   rollback_if_unchanged: boolean;
   monitor_intervals_hours: number[];
   auto_replan_enabled: boolean;
+  images?: SEOImagePolicy;
 };
 
 type ReleasePolicy = {
@@ -181,6 +183,7 @@ function ReleasePolicyForm({ policy, paths, working, onSave }: {
               onChange={(event) => setSettings({ ...settings, max_daily_cost: Math.round(Number(event.target.value) * 1000000) })} />
           </label>
         </div>
+        <ImagePolicyFields policy={settings.images} onChange={(images) => setSettings({ ...settings, images })} />
         <fieldset className="space-y-2">
           <legend className="text-sm font-medium">{t("Monitoring intervals")}</legend>
           <div className="flex flex-wrap gap-3">

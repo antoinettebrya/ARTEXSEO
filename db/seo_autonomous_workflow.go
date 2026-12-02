@@ -628,9 +628,6 @@ func finalizeSEOContent(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, fi
 	} else if err != nil {
 		return nil, err
 	}
-	if w.content.HasImagePlan() {
-		return closeSEOWorkflow(ctx, tx, w, "done", "media_release_pending")
-	}
 	if w.content.ReleasePolicy != nil {
 		spec := workflowSystemStage(SEOReleaseStage, SEOWordPressRole, "Verify approved content and execute the site release policy",
 			[]string{w.content.TargetPath}, w.generation, []string{after})

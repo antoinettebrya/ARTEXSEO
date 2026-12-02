@@ -118,9 +118,11 @@ function artexseo_release_finish_effects(string $id): void {
         artexseo_release_refresh_caches($post_id, $revision_id);
         $raw = $wpdb->get_row($wpdb->prepare("SELECT * FROM $wpdb->posts WHERE ID=%d", $post_id), ARRAY_A);
         $revision = artexseo_release_revision($wpdb->dbh, $post_id, false);
+        $featured = artexseo_release_media_contract($receipt['contract_version']) ?
+            artexseo_release_featured($wpdb->dbh, $post_id, false)[1] : null;
         if ((int) $pending['state'] === 1) {
             $state = 3;
-        } elseif (!$raw || !hash_equals($receipt['remote_version'], artexseo_release_version($raw, $revision))) {
+        } elseif (!$raw || !hash_equals($receipt['remote_version'], artexseo_release_version($raw, $revision, $featured))) {
             // A newer edit owns the object now. Readback will expose the drift.
             $state = 4;
         } else {

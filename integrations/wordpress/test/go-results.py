@@ -77,6 +77,17 @@ if len(sys.argv) > 4 and sys.argv[4] == "v3":
                          workflow + "/FollowUpUpdateAndRecovery/RecoveryChromium_1440",
                          workflow + "/FollowUpUpdateAndRecovery/RecoveryChromium_412"})
 
+if len(sys.argv) > 4 and sys.argv[4] == "v3-media":
+    required = {"TestWordPressR603Media", "TestWordPressR603ImageWorkflow"}
+    required.update(f"TestWordPressR603Media/{case}" for case in (
+        "ImportRecoveryAndReplay", "SecondAndReplacementAssets", "DraftPublishAndFeaturedCAS",
+        "UpdateAndConditionalRestore",
+    ))
+    required.update(f"TestWordPressR603ImageWorkflow/{case}" for case in (
+        "ZeroImages", "OneImage", "MultipleImagesLostMediaResponse",
+        "StructuredUpdateRetainsProtectedBodyAndThumbnail",
+    ))
+
 with report.open("a") as dest:
     def record(status, name):
         print(f"{status} {name}")

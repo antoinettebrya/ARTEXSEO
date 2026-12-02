@@ -201,19 +201,20 @@ type Field struct {
 }
 
 type Object struct {
-	ID          int64   `json:"id"`
-	Parent      int64   `json:"parent,omitempty"`
-	Post        int64   `json:"post,omitempty"`
-	Author      int64   `json:"author,omitempty"`
-	Type        string  `json:"type"`
-	Status      string  `json:"status"`
-	Modified    string  `json:"modified_gmt"`
-	Title       Field   `json:"title"`
-	Content     Field   `json:"content"`
-	Description Field   `json:"description"`
-	Alt         *string `json:"alt_text,omitempty"`
-	Link        string  `json:"link,omitempty"`
-	Source      string  `json:"source_url,omitempty"`
+	ID            int64   `json:"id"`
+	Parent        int64   `json:"parent,omitempty"`
+	Post          int64   `json:"post,omitempty"`
+	Author        int64   `json:"author,omitempty"`
+	Type          string  `json:"type"`
+	Status        string  `json:"status"`
+	Modified      string  `json:"modified_gmt"`
+	Title         Field   `json:"title"`
+	Content       Field   `json:"content"`
+	Description   Field   `json:"description"`
+	Alt           *string `json:"alt_text,omitempty"`
+	Link          string  `json:"link,omitempty"`
+	Source        string  `json:"source_url,omitempty"`
+	FeaturedMedia *int64  `json:"featured_media,omitempty"`
 }
 
 func (o Object) Version() string {

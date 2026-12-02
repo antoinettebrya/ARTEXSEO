@@ -105,6 +105,8 @@ docker cp integrations/wordpress/artexseo-bridge "$prefix-wp:/var/www/html/wp-co
 check PHP_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/artexseo-bridge.php
 check PHP_release_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release.php
 check PHP_release_body_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-body.php
+check PHP_media_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-media.php
+check PHP_rich_body_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-rich-body.php
 check PHP_release_effects_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-effects.php
 wp plugin activate artexseo-bridge
 wp rewrite structure '/%postname%/'
@@ -158,7 +160,7 @@ verify_legacy_rest
 export ARTEX_WP_FIXTURE_COMMAND="$fixture/command.json"
 export ARTEX_WP_FIXTURE_REQUIRED=1
 export ARTEX_TEST_REQUIRE_POSTGRES=1
-if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPressR504$' > "$fixture/go-tests.json"; then
+if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(R504|R603(Media|ImageWorkflow))$' > "$fixture/go-tests.json"; then
   go_result=0
 else
   go_result=$?
@@ -247,13 +249,33 @@ check V3_Schema python3 integrations/wordpress/test/schema.py --schema v3
 check V3_generated_request python3 integrations/wordpress/test/schema.py --schema v3 "$ARTEX_WP_FIXTURE_RELEASE_COMMAND"
 check V3_structured_body_request python3 integrations/wordpress/test/schema.py --schema v3 "$ARTEX_WP_FIXTURE_BODY_COMMAND"
 
+# Enroll the media extension after exercising all legacy V3 capabilities.
+wp cap add artexseo-release artexseo_import_media
+set_bridge_config "define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');
+define('ARTEXSEO_PILOT_USER_ID', $release_user);
+define('ARTEXSEO_BRIDGE_RELEASE_ENABLED', true);
+define('ARTEXSEO_BRIDGE_RELEASE_PATHS', array('/r603-media/', '/r603-shared-zero/', '/r603-shared-one/', '/r603-shared-multi/'));
+define('ARTEXSEO_BRIDGE_RELEASE_RESTORE', true);
+define('ARTEXSEO_BRIDGE_MEDIA_ENABLED', true);"
+export ARTEX_WP_FIXTURE_MEDIA_REQUIRED=1
+export ARTEX_WP_FIXTURE_MEDIA_COMMAND="$fixture/media-command.json"
+export ARTEX_WP_FIXTURE_RICH_COMMAND="$fixture/rich-command.json"
+if go test -json -race -p 1 -count=1 ./server -run '^TestWordPressR603(Media|ImageWorkflow)$' > "$fixture/media-tests.json"; then
+  go_result=0
+else
+  go_result=$?
+fi
+python3 integrations/wordpress/test/go-results.py "$fixture/media-tests.json" "$results" "$go_result" v3-media
+check V3_media_generated_request python3 integrations/wordpress/test/schema.py --schema media "$ARTEX_WP_FIXTURE_MEDIA_COMMAND"
+check V3_media_article_request python3 integrations/wordpress/test/schema.py --schema v3-media "$ARTEX_WP_FIXTURE_RICH_COMMAND"
+
 # Count persisted Bridge mutations by protocol. Idempotent requests and the
 # seeded V1 historical receipt do not contribute to this acceptance total.
 # shellcheck disable=SC2016
 wp eval '
 global $wpdb;
 $table = artexseo_bridge_table();
-$counts = array("v2_transactions" => 0, "v2_actions" => 0, "v3_drafts" => 0, "v3_releases" => 0);
+$counts = array("v2_transactions" => 0, "v2_actions" => 0, "v3_drafts" => 0, "v3_releases" => 0, "v3_imported_assets" => 0);
 foreach ($wpdb->get_col("SELECT result FROM $table WHERE result<>\"\"") as $raw) {
     $receipt = json_decode($raw, true, 24, JSON_THROW_ON_ERROR);
     switch ($receipt["contract_version"] ?? "") {
@@ -262,10 +284,17 @@ foreach ($wpdb->get_col("SELECT result FROM $table WHERE result<>\"\"") as $raw)
             $counts["v2_actions"] += count($receipt["actions"]);
             break;
         case "WordPressDraft@1":
+        case "WordPressDraft@2":
             $counts["v3_drafts"]++;
             break;
         case "WordPressPublish@1":
+        case "WordPressPublish@2":
             $counts["v3_releases"]++;
+            break;
+        case "WordPressMedia@1":
+            if ($receipt["state"] === "complete") {
+                $counts["v3_imported_assets"]++;
+            }
             break;
     }
 }

@@ -90,6 +90,15 @@ func (x *SEOReleaseTx) ReleaseAuthority(action string) (*SEOAutonomousApproval, 
 	if err != nil {
 		return nil, nil, err
 	}
+	if a.ImageManifest != nil {
+		selected, err := ApprovedSEOImages(x.ctx, x.q, run, a.ProposalRevision, ev.article.Draft)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !slices.Equal(selected, a.ImageManifest.Images) {
+			return nil, nil, ErrSEOAutonomousConflict
+		}
+	}
 	if err := validateSEOReleaseCost(x.ctx, x.q, run, 0, SEOModelPrice{}); err != nil {
 		return nil, nil, err
 	}
@@ -121,12 +130,13 @@ type SEOReleaseSummary struct {
 }
 
 type SEOReleaseObservation struct {
-	URL      string    `json:"url"`
-	Version  string    `json:"remote_version"`
-	Hash     string    `json:"fields_hash"`
-	Status   string    `json:"post_status"`
-	Modified string    `json:"modified_gmt,omitempty"`
-	At       time.Time `json:"observed_at"`
+	URL           string    `json:"url"`
+	Version       string    `json:"remote_version"`
+	Hash          string    `json:"fields_hash"`
+	Status        string    `json:"post_status"`
+	Modified      string    `json:"modified_gmt,omitempty"`
+	At            time.Time `json:"observed_at"`
+	FeaturedMedia *int64    `json:"featured_media,omitempty"`
 }
 
 const seoReleaseSelect = `SELECT op.payload,op.fence_hash,op.before_fields,
@@ -213,81 +223,54 @@ func (x *SEOReleaseTx) validUpdateSource(proof *wordpress.ReleaseBody) bool {
 	if proof == nil {
 		return !original.KeepsWordPressSlots()
 	}
+	if proof.Contract == wordpress.MediaBodyContract && x.run.HasImagePlan() {
+		if original.WordPressBodyHash == "" {
+			return !original.KeepsWordPressSlots() && wordpress.ValidHash(proof.Source)
+		}
+		return wordpress.ValidHash(original.WordPressBodyHash) && proof.Source == original.WordPressBodyHash
+	}
 	return original.KeepsWordPressSlots() && wordpress.ValidHash(original.WordPressBodyHash) &&
 		proof.Contract == wordpress.BodyContract && proof.Source == original.WordPressBodyHash
 }
 
 func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.ReleaseIdentity, a *SEOAutonomousApproval,
-	action string, before wordpress.ReleaseObject, after wordpress.ReleaseFields, parent string, proof *wordpress.ReleaseBody) (*SEOReleaseExecution, error) {
+	action string, before wordpress.ReleaseObject, after wordpress.ReleaseFields, parent string, proof *wordpress.ReleaseBody, media *wordpress.ReleaseMedia) (*SEOReleaseExecution, error) {
 	run, policy := x.run, x.run.ReleasePolicy
 	if a.SiteID != run.SiteID || a.TaskID != run.TaskID || !policy.allows(run.TargetPath, action) ||
 		c.Site != run.SiteID || c.Remote != identity.Remote || c.Status != "verified" ||
 		!slices.Contains(identity.Actions, action) || action == wordpress.StageDraft && !slices.Contains(identity.Actions, wordpress.PublishDraft) {
 		return nil, ErrSEOReleaseAuthority
 	}
-	if proof != nil && (identity.Body != wordpress.BodyContract || proof.Contract != wordpress.BodyContract ||
+	if media != nil {
+		if err := x.checkMediaRelease(c, identity, a, before, after, proof, media); err != nil {
+			return nil, err
+		}
+	} else if a.ImageManifest != nil || proof != nil && (identity.Body != wordpress.BodyContract || proof.Contract != wordpress.BodyContract ||
 		proof.Source != wordpress.Hash([]byte(before.Fields.Content)) || action != wordpress.UpdateReleased && action != wordpress.RestoreRelease) {
 		return nil, ErrSEOReleaseAuthority
 	}
 	if action == wordpress.UpdateReleased && !x.validUpdateSource(proof) {
 		return nil, ErrSEOReleaseAuthority
 	}
-	var unresolved bool
-	err := x.q.QueryRowContext(x.ctx, `SELECT EXISTS (
- SELECT 1 FROM seo.release_operations prior WHERE prior.site_id=$1 AND prior.task_id<>$2
- AND prior.target_path=$3
- AND NOT EXISTS (SELECT 1 FROM seo.release_execution_events done
-    WHERE (done.site_id,done.operation_id)=(prior.site_id,prior.id)
-    AND done.event IN ('verified','restored','conflict','denied','revoked','not_executed'))
-)`, run.SiteID, run.TaskID, run.TargetPath).Scan(&unresolved)
-	if err != nil {
+	if err := x.CheckReleaseReservation(action, parent); err != nil {
 		return nil, err
-	}
-	if unresolved {
-		return nil, ErrSEOReleaseAuthority
 	}
 	now, err := x.Clock()
 	if err != nil {
 		return nil, err
 	}
 	now = now.Truncate(time.Second)
-	var operations, publishes, updates int
-	var holds int
-	err = x.q.QueryRowContext(x.ctx, `SELECT count(*),count(*) FILTER (WHERE action='publish_owned_draft'),
- count(*) FILTER (WHERE action IN ('update_published_post','restore_release_update')),
- (SELECT count(*) FROM seo.release_restore_holds h WHERE h.site_id=$1 AND h.expires_at>clock_timestamp()
-  AND NOT EXISTS(SELECT 1 FROM seo.release_restore_settlements s WHERE (s.site_id,s.operation_id)=(h.site_id,h.operation_id)))
- FROM seo.release_operations op WHERE site_id=$1 AND issued_at >= `+seoUTCDay+`
- AND NOT EXISTS (SELECT 1 FROM seo.release_execution_events e WHERE (e.site_id,e.operation_id)=(op.site_id,op.id)
-    AND e.event IN ('not_executed','revoked'))
- AND NOT EXISTS (SELECT 1 FROM seo.release_execution_events e JOIN seo.release_execution_events r
-    USING (site_id,operation_id) WHERE (e.site_id,e.operation_id)=(op.site_id,op.id) AND e.event='denied' AND r.event='reserved')`,
-		run.SiteID).Scan(&operations, &publishes, &updates, &holds)
-	if err != nil {
-		return nil, err
-	}
-	holdsForCheck := holds
 	holdForRestore := action == wordpress.UpdateReleased && policy.Rollback
-	if holdForRestore {
-		holdsForCheck++
-	}
-	if action == wordpress.RestoreRelease {
-		held, err := x.restoreHold(parent)
-		if err != nil {
-			return nil, err
-		}
-		if !held {
-			return nil, ErrSEOAutonomousQuota
-		}
-		holdsForCheck--
-	}
-	if !hasSEOReleaseQuota(*policy, action, operations+holdsForCheck, publishes, updates+holdsForCheck) {
-		return nil, ErrSEOAutonomousQuota
-	}
 	contract, grantContract := wordpress.PublishContract, wordpress.ReleaseGrant
+	if media != nil {
+		contract = wordpress.MediaPublishContract
+	}
 	beforeHash := before.Fields.Hash()
 	if action == wordpress.StageDraft {
 		contract, grantContract = wordpress.DraftContract, wordpress.DraftPermit
+		if media != nil {
+			contract = wordpress.MediaDraftContract
+		}
 		beforeHash = wordpress.FieldsHash(nil)
 	}
 	id := uuid.NewSHA1(uuid.NameSpaceOID, []byte("artexseo-release/"+run.SiteID+"/"+run.TaskID+"/"+a.ID+"/"+action)).String()
@@ -300,7 +283,7 @@ func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.
 	if !grant.Expires.After(now.Add(8 * time.Second)) {
 		return nil, ErrSEOReleaseAuthority
 	}
-	command := wordpress.ReleaseCommand{Contract: contract, Grant: grant, Path: run.TargetPath, Fields: after, Parent: parent, Body: proof}
+	command := wordpress.ReleaseCommand{Contract: contract, Grant: grant, Path: run.TargetPath, Fields: after, Parent: parent, Body: proof, Media: media}
 	body, err := json.Marshal(command)
 	if err != nil {
 		return nil, err
@@ -337,6 +320,58 @@ VALUES($1,$2,$3,$4)`, run.SiteID, id, day.Format(time.DateOnly),
 VALUES($1,$2,'consumed')`, run.SiteID, parent)
 	}
 	return op, err
+}
+
+func (x *SEOReleaseTx) CheckReleaseReservation(action, parent string) error {
+	run, policy := x.run, x.run.ReleasePolicy
+	var unresolved bool
+	err := x.q.QueryRowContext(x.ctx, `SELECT EXISTS (
+ SELECT 1 FROM seo.release_operations prior WHERE prior.site_id=$1 AND prior.task_id<>$2
+ AND prior.target_path=$3
+ AND NOT EXISTS (SELECT 1 FROM seo.release_execution_events done
+    WHERE (done.site_id,done.operation_id)=(prior.site_id,prior.id)
+    AND done.event IN ('verified','restored','conflict','denied','revoked','not_executed'))
+)`, run.SiteID, run.TaskID, run.TargetPath).Scan(&unresolved)
+	if err != nil {
+		return err
+	}
+	if unresolved {
+		return ErrSEOReleaseAuthority
+	}
+	var operations, publishes, updates int
+	var holds int
+	err = x.q.QueryRowContext(x.ctx, `SELECT count(*),count(*) FILTER (WHERE action='publish_owned_draft'),
+ count(*) FILTER (WHERE action IN ('update_published_post','restore_release_update')),
+ (SELECT count(*) FROM seo.release_restore_holds h WHERE h.site_id=$1 AND h.expires_at>clock_timestamp()
+  AND NOT EXISTS(SELECT 1 FROM seo.release_restore_settlements s WHERE (s.site_id,s.operation_id)=(h.site_id,h.operation_id)))
+ FROM seo.release_operations op WHERE site_id=$1 AND issued_at >= `+seoUTCDay+`
+ AND NOT EXISTS (SELECT 1 FROM seo.release_execution_events e WHERE (e.site_id,e.operation_id)=(op.site_id,op.id)
+    AND e.event IN ('not_executed','revoked'))
+ AND NOT EXISTS (SELECT 1 FROM seo.release_execution_events e JOIN seo.release_execution_events r
+    USING (site_id,operation_id) WHERE (e.site_id,e.operation_id)=(op.site_id,op.id) AND e.event='denied' AND r.event='reserved')`,
+		run.SiteID).Scan(&operations, &publishes, &updates, &holds)
+	if err != nil {
+		return err
+	}
+	holdsForCheck := holds
+	holdForRestore := action == wordpress.UpdateReleased && policy.Rollback
+	if holdForRestore {
+		holdsForCheck++
+	}
+	if action == wordpress.RestoreRelease {
+		held, err := x.restoreHold(parent)
+		if err != nil {
+			return err
+		}
+		if !held {
+			return ErrSEOAutonomousQuota
+		}
+		holdsForCheck--
+	}
+	if !hasSEOReleaseQuota(*policy, action, operations+holdsForCheck, publishes, updates+holdsForCheck) {
+		return ErrSEOAutonomousQuota
+	}
+	return nil
 }
 
 func hasSEOReleaseQuota(policy SEOReleasePolicy, action string, operations, publishes, updates int) bool {
@@ -376,6 +411,11 @@ func (x *SEOReleaseTx) AuthorizeReleaseDispatch(op *SEOReleaseExecution) (SEOBri
 	if g.Approval != a.ID || g.ApprovalVersion != a.Version || g.Proposal != a.ProposalID ||
 		g.ProposalRevision != a.ProposalRevision || g.ContentHash != a.ContentHash || g.SourceHash != a.SourceHash ||
 		g.QAHash != a.QAHash || g.Policy != x.run.ReleasePolicy.ID || g.PolicyRevision != x.run.ReleasePolicy.Revision {
+		return c, ErrSEOReleaseAuthority
+	}
+	if (a.ImageManifest == nil) != (op.Command.Media == nil) ||
+		op.Command.Media != nil && (op.Command.Media.Manifest != a.ImageManifestHash || op.Command.Body == nil ||
+			op.Command.Body.Contract != wordpress.MediaBodyContract || op.Command.Fields.FeaturedMedia == nil) {
 		return c, ErrSEOReleaseAuthority
 	}
 	c, err = x.Connection("")

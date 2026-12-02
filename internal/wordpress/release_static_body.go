@@ -50,6 +50,10 @@ func releaseStaticBodyBlock(root *html.Node) (string, bool) {
 			}
 		case "a":
 			projection = append(projection, "href:"+releaseAttr(n, "href"))
+		case "p", "h2", "h3":
+			if n != root {
+				return false
+			}
 		case "ul", "figure", "figcaption", "hr", "em", "strong", "b", "i", "span", "br":
 		default:
 			return false

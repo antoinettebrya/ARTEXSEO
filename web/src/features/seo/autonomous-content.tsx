@@ -4,10 +4,12 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { http } from "@/lib/api";
 import { AutomationPolicyForm, type AutomationPolicy, type PolicyChange } from "./autonomous-policy";
+import type { SEOImagePolicy } from "./image-policy";
 import { Notice } from "./records";
 import { sitePath, useSEORequest, type SEOSite } from "./session";
 
@@ -21,6 +23,8 @@ interface ProposalRow {
 
 interface Workspace {
   policy: AutomationPolicy | null;
+  image_policy?: SEOImagePolicy;
+  image_policy_paths?: string[];
   can_manage: boolean;
   proposals: ProposalRow[];
   profiles: { role: string; profile_id: number; name: string; model: string; provider: string }[];
@@ -41,6 +45,7 @@ interface Article {
     search_intent: string;
     schema_suggestions: string[];
     image_brief: { purpose: string; alt: string };
+    images?: { id: string; purpose: string; alt: string; after: string; featured: boolean; required: boolean }[];
     page_issues: string[]; intent_gaps: string[]; preserved: string[];
     repair_targets: string[]; expected_benefits: string[]; risks: string[];
   };
@@ -74,7 +79,18 @@ interface ProposalDetail {
   stages?: { id: string; role: string; type: string; output?: { result?: { article?: Article; qa?: QA }; error?: string } }[];
   usage: { input_tokens: number; output_tokens: number; cost_eur?: number };
   sources?: { id: string; kind: string; paths: string[]; data: unknown }[];
+  images?: ImageAttempt[];
 }
+
+interface ImageAttempt {
+  plan_id: string; kind: string; generation: number; attempt: number; status: string;
+  asset_id?: string; alt?: string; cost_micros: number; reserved: boolean; attachment_id?: number;
+}
+
+const imageStatus: Record<string, string> = {
+  pending: "进行中", generated: "已净化", passed: "审核通过", rejected: "审核退回",
+  retry: "等待重试", denied: "已停止", unknown: "结果待核对",
+};
 
 const fieldClass = "h-9 max-w-full rounded-md border bg-background px-2 text-sm";
 const roleKeys = [
@@ -143,7 +159,8 @@ export function AutonomousContent({ site }: { site: SEOSite }) {
           </dl>
         )}
         {policy?.enabled && workspace.can_manage && (
-          <ProductionForm key={policy.revision} policy={policy} disabled={working || site.status !== "active"}
+          <ProductionForm key={policy.revision} policy={policy} imagePolicy={workspace.image_policy} imagePaths={workspace.image_policy_paths}
+            disabled={working || site.status !== "active"}
             onSubmit={async (body, key) => {
               const accepted = await apply("/tasks", "POST", body, key);
               if (accepted) setSelected("");
@@ -160,6 +177,7 @@ export function AutonomousContent({ site }: { site: SEOSite }) {
         )}
         {detail?.error && <Notice error>{detail.error}</Notice>}
         {detail?.value && <ProposalView key={proposalID} proposal={detail.value} canManage={workspace.can_manage && !working}
+          previewRoot={url + "/proposals/" + proposalID + "/images/"}
           onRevoke={(id) => void apply("/approvals/" + id + "/revoke", "POST", JSON.stringify({ reason: "owner_revoked" }))} />}
       </CardContent>
     </Card>
@@ -167,9 +185,11 @@ export function AutonomousContent({ site }: { site: SEOSite }) {
 }
 
 function ProductionForm({
-  policy, disabled, onSubmit,
+  policy, imagePolicy, imagePaths, disabled, onSubmit,
 }: {
   policy: AutomationPolicy;
+  imagePolicy?: SEOImagePolicy;
+  imagePaths?: string[];
   disabled: boolean;
   onSubmit: (body: string, key: string) => Promise<boolean>;
 }) {
@@ -177,10 +197,13 @@ function ProductionForm({
   const [language, setLanguage] = useState(policy.settings.allowed_languages[0] ?? "");
   const [mode, setMode] = useState(policy.settings.allowed_actions.includes("create_body_draft") ? "create" : "update");
   const [goal, setGoal] = useState("");
+  const [imageCount, setImageCount] = useState<string>("");
+  const activeImages = imagePaths?.includes(target) ? imagePolicy : undefined;
   const request = useRef<{ body: string; key: string } | null>(null);
   async function submit(event: FormEvent) {
     event.preventDefault();
-    const body = JSON.stringify({ goal: goal.trim(), content: { mode, target_path: target, language } });
+    const count = activeImages && imageCount !== "" ? Number(imageCount) : undefined;
+    const body = JSON.stringify({ goal: goal.trim(), content: { mode, target_path: target, language, image_count: count } });
     if (request.current?.body !== body) request.current = { body, key: crypto.randomUUID() };
     if (await onSubmit(body, request.current.key)) {
       setGoal("");
@@ -209,6 +232,10 @@ function ProductionForm({
             {policy.settings.allowed_languages.map((code) => <option key={code}>{code}</option>)}
           </select>
         </label>
+        {activeImages && <label className="space-y-1 text-sm">本篇图片数
+          <Input type="number" min={0} max={Math.min(activeImages.max_assets, activeImages.max_body_uses + Number(activeImages.allow_featured))}
+            value={imageCount} placeholder={String(activeImages.default_count)} onChange={(event) => setImageCount(event.target.value)} />
+        </label>}
       </div>
       <label className="block space-y-1 text-sm">{t("Goal")}
         <Textarea value={goal} onChange={(event) => setGoal(event.target.value)} required maxLength={2400} />
@@ -237,7 +264,10 @@ function ArticleView({ article }: { article: Article }) {
         {section.paragraphs.map((paragraph, i) => <p className="whitespace-pre-wrap" key={i}>{paragraph}</p>)}
       </section>)}
       {draft.faq.map((item, index) => <div key={index}><p className="font-medium">{item.question}</p><p>{item.answer}</p></div>)}
-      <p>{t("Image brief")} · {draft.image_brief.purpose} · {draft.image_brief.alt}</p>
+      {draft.images?.length ? <ul>{draft.images.map((image) => <li key={image.id}>
+        {image.purpose} · {image.after || "仅特色图"}{image.featured && " · 特色图"}{image.required && " · 必需"}
+        {image.alt && <> · {image.alt}</>}
+      </li>)}</ul> : draft.image_brief?.purpose && <p>{t("Image brief")} · {draft.image_brief.purpose} · {draft.image_brief.alt}</p>}
       <p>{t("Schema suggestions")} · {draft.schema_suggestions.join(", ")}</p>
       <ul>{draft.links.map((link) => <li key={link.path}>{link.anchor} · <code>{link.path}</code></li>)}</ul>
       <ul>{draft.citations.map((citation, index) => <li key={index}>{citation.claim} · <code>{citation.evidence_id}</code></li>)}</ul>
@@ -250,10 +280,11 @@ function ArticleView({ article }: { article: Article }) {
 }
 
 function ProposalView({
-  proposal, canManage, onRevoke,
+  proposal, canManage, onRevoke, previewRoot,
 }: {
   proposal: ProposalDetail;
   canManage: boolean;
+  previewRoot: string;
   onRevoke: (id: string) => void;
 }) {
   const [left, setLeft] = useState<number | null>(null);
@@ -292,6 +323,19 @@ function ProposalView({
       <p className="text-sm">{t("{count} reported tokens", { count: proposal.usage.input_tokens + proposal.usage.output_tokens })}
         {typeof proposal.usage.cost_eur === "number" && <> · {t("Recorded model cost")} €{proposal.usage.cost_eur.toFixed(4)}</>}
       </p>
+      {!!proposal.images?.length && <section className="space-y-2">
+        <h4 className="font-medium">配图与视觉审核</h4>
+        <ul className="space-y-2">
+          {proposal.images.map((image) => <li key={`${image.plan_id}-${image.kind}-${image.generation}-${image.attempt}`}
+            className="flex flex-wrap items-center gap-2 rounded-md border p-2 text-sm">
+            {image.asset_id && <img className="h-16 w-20 rounded object-contain" src={previewRoot + encodeURIComponent(image.asset_id)} alt={image.alt ?? ""} loading="lazy" />}
+            <span>{image.plan_id} · 第 {image.generation} 版 · {image.kind === "visual" ? "视觉审核" : "图片生成"}</span>
+            <Badge variant="outline">{imageStatus[image.status] ?? image.status}</Badge>
+            <span>{image.reserved ? "预留" : "费用"} €{(image.cost_micros / 1000000).toFixed(6)}</span>
+            {!!image.attachment_id && <span>已验证附件 #{image.attachment_id}</span>}
+          </li>)}
+        </ul>
+      </section>}
       {articles.length > 0 && (
         <div className="space-y-2">
           <h4 className="font-medium">{t("Compare content revisions")}</h4>
@@ -315,7 +359,7 @@ function ProposalView({
         return (
           <details className="space-y-2 rounded-md border p-2 text-sm" key={stage.id}>
             <summary className="cursor-pointer">
-              {t(stage.role)}
+              {stage.type === "image_gen" ? "图片生成与视觉审核" : t(stage.role)}
               {qa && <> · {t(qa.report.overall_status)} · {t("Revision {revision}", { revision: qa.proposal_revision })}</>}
               {article && <> · {t("Revision {revision}", { revision: article.proposal_revision })}</>}
               {stage.output?.error && <> · {t(stage.output.error)}</>}
