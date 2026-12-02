@@ -1,0 +1,208 @@
+package wordpress
+
+import (
+	"context"
+	"crypto/hmac"
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+const (
+	PublishContract = "WordPressPublish@1"
+	DraftContract   = "WordPressDraft@1"
+	ReleaseGrant    = "AutonomousRelease@1"
+	DraftPermit     = "AutonomousDraftPermit@1"
+	StageDraft      = "create_reviewed_draft"
+	PublishDraft    = "publish_owned_draft"
+	UpdateReleased  = "update_published_post"
+	RestoreRelease  = "restore_release_update"
+)
+
+type ReleaseIdentity struct {
+	Site     string   `json:"site_id"`
+	Origin   string   `json:"origin"`
+	Remote   string   `json:"remote_site_identity"`
+	User     int64    `json:"user_id"`
+	Revision string   `json:"capability_version"`
+	Actions  []string `json:"actions"`
+}
+
+func (c Connector) GetReleaseIdentity(ctx context.Context, enrolled Identity) (ReleaseIdentity, error) {
+	challenge := uuid.NewString()
+	var proof struct {
+		ReleaseIdentity
+		Proof string `json:"proof"`
+	}
+	_, err := c.request(ctx, http.MethodGet, "/artexseo/v3/identity", url.Values{"challenge": {challenge}}, nil, &proof)
+	if err != nil {
+		return ReleaseIdentity{}, err
+	}
+	id := proof.ReleaseIdentity
+	expected := signature(c.key, PublishContract, challenge, id.Site, id.Origin, id.Remote,
+		strconv.FormatInt(id.User, 10), id.Revision, strings.Join(id.Actions, ","))
+	if id.Site != c.site || id.Origin != c.origin || id.Remote != enrolled.RemoteID || id.User != enrolled.UserID ||
+		!ValidHash(id.Revision) || !hmac.Equal([]byte(expected), []byte(proof.Proof)) {
+		return ReleaseIdentity{}, ErrIdentity
+	}
+	return id, nil
+}
+
+type Grant struct {
+	ID                 string     `json:"release_id"`
+	Contract           string     `json:"contract_version"`
+	Approval           string     `json:"approval_id"`
+	ApprovalVersion    int        `json:"approval_version"`
+	Site               string     `json:"site_id"`
+	Task               string     `json:"task_id"`
+	Proposal           string     `json:"proposal_id"`
+	ProposalRevision   int        `json:"proposal_revision"`
+	Policy             string     `json:"policy_id"`
+	PolicyRevision     int        `json:"policy_revision"`
+	ContentHash        string     `json:"content_hash"`
+	SourceHash         string     `json:"source_hash"`
+	QAHash             string     `json:"qa_hash"`
+	Remote             string     `json:"remote_site_identity"`
+	Connection         string     `json:"connection_id"`
+	ConnectionRevision int        `json:"connection_revision"`
+	Capability         string     `json:"capability_version"`
+	ObjectType         string     `json:"remote_object_type"`
+	ObjectID           int64      `json:"remote_object_id"`
+	ObjectVersion      string     `json:"remote_object_revision"`
+	Before             string     `json:"expected_before_hash"`
+	After              string     `json:"expected_after_hash"`
+	Action             string     `json:"allowed_action"`
+	Key                string     `json:"idempotency_key"`
+	Issued             time.Time  `json:"issued_at"`
+	Expires            time.Time  `json:"expires_at"`
+	Revoked            *time.Time `json:"revoked_at"`
+}
+
+type ReleaseFields struct {
+	Title   string `json:"title"`
+	Content string `json:"content"`
+	Status  string `json:"status"`
+}
+
+func (f ReleaseFields) Hash() string {
+	return FieldsHash(map[string]string{"content": f.Content, "status": f.Status, "title": f.Title})
+}
+
+type ReleaseCommand struct {
+	Contract string        `json:"contract_version"`
+	Grant    Grant         `json:"grant"`
+	Path     string        `json:"path"`
+	Fields   ReleaseFields `json:"fields"`
+	Parent   string        `json:"parent_operation_id,omitempty"`
+}
+
+type ReleaseReceipt struct {
+	Contract    string `json:"contract_version"`
+	ID          string `json:"release_id"`
+	PayloadHash string `json:"payload_hash"`
+	Site        string `json:"site_id"`
+	Remote      string `json:"remote_site_identity"`
+	Action      string `json:"allowed_action"`
+	ObjectID    int64  `json:"remote_object_id"`
+	RevisionID  int64  `json:"remote_revision_id"`
+	Before      string `json:"before_hash"`
+	After       string `json:"after_hash"`
+	Version     string `json:"remote_version"`
+	Parent      string `json:"parent_operation_id,omitempty"`
+}
+
+func (r ReleaseReceipt) Matches(command ReleaseCommand, payload []byte) bool {
+	g := command.Grant
+	return r.ID == g.ID && r.Contract == command.Contract && r.PayloadHash == Hash(payload) &&
+		r.Site == g.Site && r.Remote == g.Remote && r.Action == g.Action && r.Parent == command.Parent &&
+		r.Before == g.Before && r.After == g.After && ValidHash(r.Version) && r.ObjectID > 0 &&
+		(g.Action == StageDraft && r.RevisionID == 0 || g.Action != StageDraft && r.ObjectID == g.ObjectID && r.RevisionID > 0)
+}
+
+type ReleaseObject struct {
+	ID             int64         `json:"remote_object_id"`
+	Kind           string        `json:"remote_object_type"`
+	Modified       string        `json:"modified_gmt"`
+	Author         int64         `json:"user_id"`
+	Version        string        `json:"remote_version"`
+	RevisionID     int64         `json:"remote_revision_id"`
+	RevisionFields string        `json:"revision_fields_hash"`
+	URL            string        `json:"url"`
+	Fields         ReleaseFields `json:"fields"`
+}
+
+func (c Connector) SendRelease(ctx context.Context, command ReleaseCommand, raw []byte, claim string, issued, expires time.Time) error {
+	g := command.Grant
+	start, end := issued.UnixMilli(), expires.UnixMilli()
+	digest := Hash(raw)
+	fence := Hash([]byte(claim))
+	envelope, err := json.Marshal(struct {
+		ID      string `json:"release_id"`
+		Fence   string `json:"fence"`
+		Issued  int64  `json:"issued_ms"`
+		Expires int64  `json:"expires_ms"`
+		Hash    string `json:"payload_sha256"`
+		Payload string `json:"payload"`
+		MAC     string `json:"signature"`
+	}{g.ID, fence, start, end, digest, string(raw), signature(c.key, PublishContract, g.ID, g.Site, g.Remote, fence,
+		strconv.FormatInt(start, 10), strconv.FormatInt(end, 10), digest)})
+	if err != nil || g.Site != c.site || g.Revoked != nil || command.Fields.Hash() != g.After {
+		return ErrInvalid
+	}
+	var ignored ReleaseReceipt
+	_, err = c.request(ctx, http.MethodPost, "/artexseo/v3/releases", nil, envelope, &ignored)
+	return err
+}
+
+func (c Connector) LookupRelease(ctx context.Context, id string) (ReleaseReceipt, error) {
+	var out ReleaseReceipt
+	if !ValidID(id) {
+		return out, ErrInvalid
+	}
+	_, err := c.request(ctx, http.MethodGet, "/artexseo/v3/releases/"+id, url.Values{"_artex_readback": {uuid.NewString()}}, nil, &out)
+	return out, err
+}
+
+func (c Connector) ReadReleaseObject(ctx context.Context, identity ReleaseIdentity, id int64, path string) (ReleaseObject, error) {
+	var out ReleaseObject
+	if id <= 0 {
+		return out, ErrInvalid
+	}
+	object := strconv.FormatInt(id, 10)
+	nonce := uuid.NewString()
+	until := strconv.FormatInt(time.Now().Add(8*time.Second).UnixMilli(), 10)
+	proof := signature(c.key, PublishContract, "read", nonce, until, identity.Site, identity.Remote, object, path)
+	query := url.Values{"challenge": {nonce}, "expires_ms": {until}, "path": {path}, "proof": {proof}}
+	_, err := c.request(ctx, http.MethodGet, "/artexseo/v3/objects/"+object, query, nil, &out)
+	if err != nil {
+		return out, err
+	}
+	if out.ID != id || out.Author != identity.User || out.Kind != "post" || !ValidHash(out.Version) {
+		return out, ErrIdentity
+	}
+	if out.Fields.Status == "draft" {
+		core, err := c.ReadPost(ctx, id)
+		if err != nil {
+			return out, err
+		}
+		if core.Author != out.Author || core.Type != out.Kind || core.Status != "draft" ||
+			core.Title.Raw == nil || *core.Title.Raw != out.Fields.Title ||
+			core.Content.Raw == nil || *core.Content.Raw != out.Fields.Content {
+			return out, ErrConflict
+		}
+		return out, nil
+	}
+	var core Object
+	_, err = c.request(ctx, http.MethodGet, "/wp/v2/posts/"+object,
+		url.Values{"_fields": {"id,type,status,author,link"}, "_artex_readback": {uuid.NewString()}}, nil, &core)
+	if err == nil && (core.ID != id || core.Author != out.Author || core.Type != out.Kind || core.Status != "publish" ||
+		out.Fields.Status != "publish" || !c.MatchesPath(core.Link, path) || core.Link != out.URL) {
+		err = ErrConflict
+	}
+	return out, err
+}

@@ -256,7 +256,8 @@ func workflowSystemStage(kind, role, purpose string, paths []string, generation 
 
 func insertSEOWorkflowStage(ctx context.Context, tx *sql.Tx, site, task string, shared, exploration, intent int64,
 	kind string, generation, revision int, spec SEOWorkflowStageSpec, snapshot SEOModelSnapshot) error {
-	if snapshot.Version != 1 || snapshot.Role != spec.Role {
+	host := isSEOHostStage(kind)
+	if !host && (snapshot.Version != 1 || snapshot.Role != spec.Role) {
 		return ErrSEOWorkflowPlan
 	}
 	if intent == 0 {
@@ -271,9 +272,13 @@ VALUES($1,'intent',$2,$3,'open','system') RETURNING id`, exploration, payload, s
 	}
 	snapshot.Budget.StageTokens = int32(spec.TokenBudget)
 	snapshot.Budget.MaxOutputTokens = min(snapshot.Budget.StageTokens, snapshot.Budget.MaxOutputTokens)
-	model, err := json.Marshal(snapshot)
-	if err != nil {
-		return err
+	model := []byte("null")
+	if !host {
+		var err error
+		model, err = json.Marshal(snapshot)
+		if err != nil {
+			return err
+		}
 	}
 	budget, err := json.Marshal(snapshot.Budget)
 	if err != nil {

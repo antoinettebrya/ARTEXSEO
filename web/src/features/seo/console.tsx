@@ -12,6 +12,7 @@ import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
 
 import { type ConsoleRow, Notice, SEOCollection } from "./records";
 import { AutonomousContent } from "./autonomous-content";
+import { AutonomousRelease } from "./autonomous-release";
 import { MCPPanel, RegistryPanel } from "./registry";
 import { useSEO, useSEORequest, sitePath } from "./session";
 import { GoalForm, SEOSitesPanel, SEOTasksPanel } from "./tasks";
@@ -75,7 +76,7 @@ export function SEOPage({ children }: { children: ReactNode }) {
     if (id === "tasks") return <SEOTasksPanel key={site.id} site={site} detail={root !== path} />;
     if (id === "mcp") return <MCPPanel key={site.id} site={site} />;
     if (id === "intercept") return <SitePolicy />;
-    if (id === "workspace") return <><AutonomousContent key={site.id} site={site} /><SEOCollection kind="workspace" /><WordPressApprovals key={site.id} site={site.id} /></>;
+    if (id === "workspace") return <><AutonomousContent key={site.id} site={site} /><AutonomousRelease key={site.id} site={site} /><SEOCollection kind="workspace" /><WordPressApprovals key={site.id} site={site.id} /></>;
     if (id === "approvals") return <WordPressApprovals key={site.id} site={site.id} />;
     if (id === "commands") return <><SEOCollection kind="commands" /><WordPressExecutions key={site.id} site={site.id} /></>;
     const collection = siteCollections[id];

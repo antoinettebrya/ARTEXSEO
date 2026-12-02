@@ -24,3 +24,5 @@ R3 的共享注册、Planner 路径和 22 个导航槽位已在 `3674ec2` 验收
 
 
 R4-02 收敛 V1 为只读历史接口，执行授权绑定当前个人批准版本。GitHub Actions 的 `wordpress` 作业自动运行固定环境下的 WordPress、PostgreSQL 和 Chromium 验收。P3-01 原测试和 R4-01 本地测试保留为各自阶段证据。外部专用站验收 WRT-30 继续等待授权。 [Bridge 协议和验收入口](07_WORDPRESS_BRIDGE_STANDARD.md)
+
+R5-04 在共享任务中接入机器发布授权、WordPress Bridge V3、按站点发布额度和发布监控。完整 Go、Race、WordPress 与 Chromium 验收留到 R5-05。WRT-30 等待外部专用站和明确授权。 [R5-04 调用链与验收](R5_04_AUTONOMOUS_RELEASE.md)

@@ -1,0 +1,85 @@
+package server
+
+import (
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+)
+
+func (s *Server) getReleaseWorkspace(w http.ResponseWriter, r *http.Request) {
+	tx := s.wpTransaction(w, r)
+	if tx == nil {
+		return
+	}
+	defer tx.Close()
+	_, err := wpOperator(r, tx)
+	if err != nil && !errors.Is(err, db.ErrSEOBridgeDenied) {
+		respondAutonomous(w, tx, http.StatusOK, nil, err)
+		return
+	}
+	out, err := tx.ReleaseWorkspace(err == nil)
+	if err == nil {
+		if connection, lookupErr := tx.Connection(""); lookupErr == nil {
+			out.PilotReady = currentWPReleasePilot().matches(connection)
+		}
+	}
+	respondAutonomous(w, tx, http.StatusOK, out, err)
+}
+
+func (s *Server) saveReleasePolicy(w http.ResponseWriter, r *http.Request) {
+	var request db.SEOReleasePolicyChange
+	if !decodeSEORequest(w, r, &request) {
+		return
+	}
+	tx := s.wpTransaction(w, r)
+	if tx == nil {
+		return
+	}
+	defer tx.Close()
+	owner, err := wpOperator(r, tx)
+	if err != nil {
+		respondAutonomous(w, tx, http.StatusOK, nil, err)
+		return
+	}
+	policy, err := tx.SaveReleasePolicy(owner, request)
+	respondAutonomous(w, tx, http.StatusOK, policy, err)
+}
+
+func (s *Server) revokeRelease(w http.ResponseWriter, r *http.Request) {
+	tx := s.wpTransaction(w, r)
+	if tx == nil {
+		return
+	}
+	defer tx.Close()
+	owner, err := wpOperator(r, tx)
+	if err == nil {
+		err = tx.RevokeRelease(owner, r.PathValue("release"))
+	}
+	respondAutonomous(w, tx, http.StatusOK, map[string]bool{"revoked": true}, err)
+}
+
+func (s *Server) reconcileRelease(w http.ResponseWriter, r *http.Request) {
+	tx := s.wpTransaction(w, r)
+	if tx == nil {
+		return
+	}
+	defer tx.Close()
+	if _, err := wpOperator(r, tx); err != nil {
+		respondAutonomous(w, tx, http.StatusOK, nil, err)
+		return
+	}
+	op, err := tx.ReleaseOperation(r.PathValue("release"))
+	if err == nil && op == nil {
+		err = db.ErrSEOTaskNotFound
+	}
+	if err == nil && (op.Summary.Status != "dispatch" || time.Since(op.Command.Grant.Issued) >= 20*time.Second) {
+		op, err = s.observeSEORelease(r.Context(), tx, op)
+	}
+	if err != nil {
+		respondAutonomous(w, tx, http.StatusOK, nil, err)
+		return
+	}
+	respondAutonomous(w, tx, http.StatusOK, op.Summary, nil)
+}

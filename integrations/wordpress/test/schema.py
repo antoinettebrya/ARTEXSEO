@@ -1,4 +1,4 @@
-"""Validate the installed V1 contract and the V2 payload produced in Go."""
+"""Validate Bridge schemas and protocol payloads produced by Go fixtures."""
 import argparse
 import json
 from pathlib import Path
@@ -7,11 +7,12 @@ from jsonschema import Draft202012Validator
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
-parser.add_argument("--schema", choices=("v1", "v2"))
+parser.add_argument("--schema", choices=("v1", "v2", "v3"))
 parser.add_argument("payload", nargs="?")
 args = parser.parse_args()
 
-names = {"v1": "wordpress-write.schema.json", "v2": "wordpress-write-v2.schema.json"}
+names = {"v1": "wordpress-write.schema.json", "v2": "wordpress-write-v2.schema.json",
+         "v3": "wordpress-publish.schema.json"}
 selected = (names[args.schema],) if args.schema else names.values()
 for name in selected:
     schema = json.loads((root / name).read_text())
@@ -22,7 +23,11 @@ if args.payload:
     command = json.loads(Path(args.payload).read_text())
     validator = Draft202012Validator(schema)
     validator.validate(command)
-    action = command["actions"][0]
-    action["action_type"] = "publish"
-    assert not validator.is_valid(command)
-    print("Go-generated V2 request accepted and publish field rejected")
+    if args.schema == "v2":
+        command["actions"][0]["action_type"] = "publish"
+        assert not validator.is_valid(command)
+        print("Go-generated V2 request accepted and publish field rejected")
+    elif args.schema == "v3":
+        command["grant"]["revoked_at"] = "2026-12-02T00:00:00Z"
+        assert not validator.is_valid(command)
+        print("Go-generated V3 request accepted and revoked grant rejected")

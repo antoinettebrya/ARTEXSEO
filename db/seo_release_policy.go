@@ -1,0 +1,221 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"math"
+	"regexp"
+	"slices"
+	"time"
+
+	"github.com/Autumn-27/artex/internal/wordpress"
+	"github.com/google/uuid"
+)
+
+const (
+	SEOReleaseStage      = "release"
+	SEOMonitorStage      = "monitor"
+	seoHostStageContract = 4
+)
+
+func isSEOHostStage(kind string) bool {
+	return kind == SEOReleaseStage || kind == SEOMonitorStage
+}
+
+var (
+	ErrSEOReleaseAuthority = errors.New("autonomous release authority changed or is disabled")
+	seoReleasePath         = regexp.MustCompile(`^/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?/?$`)
+)
+
+type SEOReleaseSettings struct {
+	Enabled           bool     `json:"auto_publish_enabled"`
+	Types             []string `json:"allowed_post_types"`
+	Paths             []string `json:"allowed_paths"`
+	Actions           []string `json:"allowed_actions"`
+	Statuses          []string `json:"allowed_statuses"`
+	DailyPublishes    int      `json:"max_daily_publishes"`
+	DailyUpdates      int      `json:"max_daily_updates"`
+	DailyOperations   int      `json:"max_daily_operations"`
+	TaskTokens        int64    `json:"max_task_tokens"`
+	DailyTokens       int64    `json:"max_daily_tokens"`
+	DailyCost         int64    `json:"max_daily_cost"`
+	FinalQA           bool     `json:"require_final_qa"`
+	IndependentModels bool     `json:"require_independent_models"`
+	Readback          bool     `json:"require_readback"`
+	Rollback          bool     `json:"rollback_if_unchanged"`
+	MonitorHours      []int    `json:"monitor_intervals_hours"`
+	Replan            bool     `json:"auto_replan_enabled"`
+}
+
+type SEOReleasePolicy struct {
+	ID                 string    `json:"policy_id"`
+	Site               string    `json:"site_id"`
+	Revision           int       `json:"revision"`
+	Owner              string    `json:"actor_id"`
+	MembershipRevision int       `json:"membership_revision"`
+	Created            time.Time `json:"created_at"`
+	SEOReleaseSettings `json:"settings"`
+}
+
+type SEOReleasePolicyChange struct {
+	Revision int                `json:"expected_revision"`
+	Settings SEOReleaseSettings `json:"settings"`
+}
+
+func readSEOReleasePolicy(ctx context.Context, q seoReadRow, site string) (*SEOReleasePolicy, error) {
+	p := SEOReleasePolicy{Site: site}
+	var raw []byte
+	err := q.QueryRowContext(ctx, `SELECT id,revision,actor_id,membership_revision,created_at,settings
+FROM seo.release_policy_versions WHERE site_id=$1 ORDER BY revision DESC LIMIT 1`, site).
+		Scan(&p.ID, &p.Revision, &p.Owner, &p.MembershipRevision, &p.Created, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &p, json.Unmarshal(raw, &p.SEOReleaseSettings)
+}
+
+func (x *SEOBridgeTx) ReleasePolicy() (*SEOReleasePolicy, error) {
+	return readSEOReleasePolicy(x.ctx, x.q, x.Site.ID)
+}
+
+func validSEOReleaseSettings(s SEOReleaseSettings, paths []string) bool {
+	if !s.Enabled {
+		return true
+	}
+	if !s.FinalQA || !s.IndependentModels || !s.Readback || !slices.Equal(s.Types, []string{"post"}) ||
+		!slices.Equal(s.Statuses, []string{"publish"}) || len(s.Paths) == 0 || !validSEOPaths(s.Paths) ||
+		len(s.Actions) < 1 || len(s.Actions) > 2 || s.DailyOperations < 1 || s.DailyOperations > 120 ||
+		s.DailyPublishes < 0 || s.DailyPublishes > s.DailyOperations ||
+		s.DailyUpdates < 0 || s.DailyUpdates > s.DailyOperations ||
+		s.TaskTokens < 2048 || s.TaskTokens > 300000 || s.DailyTokens < s.TaskTokens || s.DailyTokens > 10000000 ||
+		s.DailyCost < 1 || s.DailyCost > 1000000000 || len(s.MonitorHours) > 3 {
+		return false
+	}
+	for _, p := range s.Paths {
+		if len(p) > 161 || !seoReleasePath.MatchString(p) || !slices.Contains(paths, p) {
+			return false
+		}
+	}
+	for i, action := range s.Actions {
+		if slices.Contains(s.Actions[:i], action) ||
+			(action != wordpress.PublishDraft && action != wordpress.UpdateReleased) ||
+			(action == wordpress.PublishDraft && (s.DailyPublishes < 1 || s.DailyOperations < 2)) ||
+			(action == wordpress.UpdateReleased && s.DailyUpdates < 1) {
+			return false
+		}
+	}
+	for i, interval := range s.MonitorHours {
+		if !slices.Contains([]int{24, 168, 672}, interval) || slices.Contains(s.MonitorHours[:i], interval) {
+			return false
+		}
+	}
+	return !(s.Rollback || s.Replan) || slices.Contains(s.Actions, wordpress.UpdateReleased)
+}
+
+func (x *SEOBridgeTx) SaveReleasePolicy(owner SEOBridgeMember, change SEOReleasePolicyChange) (*SEOReleasePolicy, error) {
+	if !owner.Operator() || owner.ID == "" || owner.Revision < 1 {
+		return nil, ErrSEOBridgeDenied
+	}
+	p, err := x.ReleasePolicy()
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		p = &SEOReleasePolicy{ID: uuid.NewString(), Site: x.Site.ID}
+	}
+	if p.Revision != change.Revision {
+		return nil, ErrSEOAutonomousConflict
+	}
+	if change.Settings.Enabled && x.Site.Status != "active" || !validSEOReleaseSettings(change.Settings, x.Site.Paths) {
+		return nil, ErrSEOTaskInput
+	}
+	// Disabling creates a new immutable revision and needs no current path scope.
+	if !change.Settings.Enabled {
+		change.Settings = SEOReleaseSettings{}
+	}
+	body, err := json.Marshal(change.Settings)
+	if err != nil {
+		return nil, err
+	}
+	p.Revision++
+	p.Owner, p.MembershipRevision, p.SEOReleaseSettings = owner.ID, owner.Revision, change.Settings
+	err = x.q.QueryRowContext(x.ctx, `INSERT INTO seo.release_policy_versions(site_id,id,revision,actor_id,membership_revision,settings)
+VALUES($1,$2,$3,$4,$5,$6) RETURNING created_at`, p.Site, p.ID, p.Revision, p.Owner, p.MembershipRevision, body).Scan(&p.Created)
+	return p, err
+}
+
+func (p *SEOReleasePolicy) allows(path, action string) bool {
+	if p == nil || !p.Enabled || !slices.Contains(p.Paths, path) || !slices.Equal(p.Types, []string{"post"}) ||
+		!slices.Equal(p.Statuses, []string{"publish"}) || !p.FinalQA || !p.IndependentModels || !p.Readback {
+		return false
+	}
+	switch action {
+	case wordpress.StageDraft:
+		action = wordpress.PublishDraft
+	case wordpress.RestoreRelease:
+		if !p.Rollback {
+			return false
+		}
+		action = wordpress.UpdateReleased
+	}
+	return slices.Contains(p.Actions, action)
+}
+
+func (p *SEOReleasePolicy) currentOwner(ctx context.Context, tx *sql.Tx) error {
+	var owner string
+	err := tx.QueryRowContext(ctx, `SELECT m.account_id FROM seo.site_memberships m
+JOIN seo.accounts a ON a.id=m.account_id
+WHERE m.site_id=$1 AND m.account_id=$2 AND m.revision=$3 AND m.role='site_owner'
+  AND m.revoked_at IS NULL AND a.status='active' FOR SHARE OF m,a`, p.Site, p.Owner, p.MembershipRevision).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrSEOReleaseAuthority
+	}
+	return err
+}
+
+func validateSEOReleaseCost(ctx context.Context, q seoReadRow, run *SEOContentRun, reserve int, price SEOModelPrice) error {
+	p := run.ReleasePolicy
+	if p == nil {
+		return nil
+	}
+	var extra float64
+	if reserve > 0 {
+		priceCap := max(price.InputPerM, price.OutputPerM, price.CacheReadPerM, price.CacheWritePerM)
+		if price.Currency != "EUR" || price.InputPerM <= 0 || price.OutputPerM <= 0 ||
+			math.IsInf(priceCap, 0) || math.IsNaN(priceCap) {
+			return ErrSEOAutonomousQuota
+		}
+		extra = math.Ceil(float64(reserve) * priceCap)
+	}
+	var task, daily int64
+	var cost float64
+	var unpriced int
+	err := q.QueryRowContext(ctx, `WITH charged AS (
+ SELECT seo_task_id, GREATEST(COALESCE(actual_tokens,0),reserved_tokens) AS tokens,
+        (dispatch->>'dispatched_at')::timestamptz >= `+seoUTCDay+` AS today,
+        dispatch->'price' AS price,
+        COALESCE((output_snapshot->'usage'->>'cost_eur')::numeric*1000000,0) AS actual_cost
+ FROM seo.task_stages WHERE site_id=$1 AND dispatch IS NOT NULL AND dispatch ? 'dispatched_at'
+)
+SELECT COALESCE(sum(tokens) FILTER (WHERE seo_task_id=$2),0),
+       COALESCE(sum(tokens) FILTER (WHERE today),0),
+       COALESCE(sum(GREATEST(actual_cost,ceil(tokens*GREATEST(
+           (price->>'input_per_m')::numeric,(price->>'output_per_m')::numeric,
+           (price->>'cache_read_per_m')::numeric,(price->>'cache_write_per_m')::numeric)))) FILTER (WHERE today),0),
+       count(*) FILTER (WHERE today AND ((price->>'currency') IS DISTINCT FROM 'EUR'
+           OR COALESCE((price->>'input_per_m')::numeric,0)<=0 OR COALESCE((price->>'output_per_m')::numeric,0)<=0))
+FROM charged`, run.SiteID, run.TaskID).Scan(&task, &daily, &cost, &unpriced)
+	if err != nil {
+		return err
+	}
+	if task+int64(reserve) > p.TaskTokens || daily+int64(reserve) > p.DailyTokens ||
+		cost+extra > float64(p.DailyCost) || unpriced != 0 {
+		return ErrSEOAutonomousQuota
+	}
+	return nil
+}

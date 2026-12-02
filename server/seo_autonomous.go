@@ -16,11 +16,17 @@ func (s *Server) registerSEOAutonomous(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+autonomousRoute+"/tasks", s.createAutonomousTask)
 	mux.HandleFunc("GET "+autonomousRoute+"/proposals/{proposal}", s.getAutonomousProposal)
 	mux.HandleFunc("POST "+autonomousRoute+"/approvals/{approval}/revoke", s.revokeAutonomousApproval)
+	mux.HandleFunc("GET "+autonomousRoute+"/releases", s.getReleaseWorkspace)
+	mux.HandleFunc("PUT "+autonomousRoute+"/release-policy", s.saveReleasePolicy)
+	mux.HandleFunc("POST "+autonomousRoute+"/releases/{release}/revoke", s.revokeRelease)
+	mux.HandleFunc("POST "+autonomousRoute+"/releases/{release}/reconcile", s.reconcileRelease)
 }
 
 func seoAutonomousRoute(pattern string) bool {
 	switch pattern {
 	case "GET " + autonomousRoute, "PUT " + autonomousRoute + "/policy", "POST " + autonomousRoute + "/tasks",
+		"GET " + autonomousRoute + "/releases", "PUT " + autonomousRoute + "/release-policy",
+		"POST " + autonomousRoute + "/releases/{release}/revoke", "POST " + autonomousRoute + "/releases/{release}/reconcile",
 		"GET " + autonomousRoute + "/proposals/{proposal}", "POST " + autonomousRoute + "/approvals/{approval}/revoke":
 		return true
 	}

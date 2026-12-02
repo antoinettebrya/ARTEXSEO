@@ -304,6 +304,9 @@ FROM seo.task_stages WHERE shared_task_id=$1`, shared).Scan(&charged); err != ni
 	}
 	body, err := json.Marshal(candidate)
 	if w.content != nil {
+		if err := validateSEOReleaseCost(ctx, tx, w.content, reserve, candidate.Price); err != nil {
+			return err
+		}
 		var now time.Time
 		now, err = reserveSEOContentDispatch(ctx, tx, w, stage, reserve)
 		if err != nil {
@@ -339,7 +342,7 @@ func (d *DB) FinishSEOWorkflowStage(ctx context.Context, shared, intent int64, t
 	if err != nil {
 		return nil, err
 	}
-	if out.Error == "" && (stage.Dispatch == nil || len(out.Result) == 0 || !json.Valid(out.Result)) {
+	if out.Error == "" && (!isSEOHostStage(stage.Type) && stage.Dispatch == nil || len(out.Result) == 0 || !json.Valid(out.Result)) {
 		return nil, ErrSEOTaskInactive
 	}
 	if stage.Type == "plan" && out.Error == "" {
@@ -364,7 +367,7 @@ func (d *DB) FinishSEOWorkflowStage(ctx context.Context, shared, intent int64, t
 	if out.Error != "" {
 		state, node = "failed", "exhausted"
 	}
-	if out.Error == "model_delivery_unknown" {
+	if out.Error == "model_delivery_unknown" || out.Error == "wordpress_delivery_unknown" {
 		state = "unknown"
 	}
 	body, err := json.Marshal(out)
@@ -390,7 +393,13 @@ output_hash=encode(sha256(convert_to(($3::jsonb)::text,'UTF8')),'hex'),completed
 		return nil, ErrIntentClaimLost
 	}
 	var terminal *SEOTerminalState
-	if w.content != nil && (out.Error != "" || stage.Definition.ProposalRevision > 0) {
+	if isSEOHostStage(stage.Type) {
+		status := "done"
+		if out.Error != "" {
+			status = "failed"
+		}
+		terminal, err = closeSEOWorkflow(ctx, tx, w, status, out.Error)
+	} else if w.content != nil && (out.Error != "" || stage.Definition.ProposalRevision > 0) {
 		terminal, err = advanceSEOContent(ctx, tx, w, stage, out)
 	} else if stage.Type == "summary" && state == "succeeded" && !out.NeedsReplan {
 		terminal, err = closeSEOWorkflow(ctx, tx, w, "done", "")

@@ -42,7 +42,9 @@ func (sc *Scheduler) Run(ctx context.Context) {
 	if sc.pg == nil {
 		return
 	}
-	sc.init()
+	if !sc.s.m.legacyHistoryOnly {
+		sc.init()
+	}
 	t := time.NewTicker(sc.tick)
 	defer t.Stop()
 	for {
@@ -51,7 +53,10 @@ func (sc *Scheduler) Run(ctx context.Context) {
 			return
 		case <-t.C:
 			sc.s.reconcileConcurrency() // concurrency cap: start queued tasks as free slots appear
-			sc.step()
+			sc.s.scheduleSEOReleaseMonitoring(ctx)
+			if !sc.s.m.legacyHistoryOnly {
+				sc.step()
+			}
 		}
 	}
 }

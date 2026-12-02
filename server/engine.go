@@ -103,6 +103,7 @@ type Engine struct {
 	seoPlanProvider seoPlanProvider
 	seoHealth       *llmpool.Registry
 	onSEOTerminal   func()
+	seoHostStage    func(context.Context, db.SEOClaimedWorkflowStage, string) (db.SEOWorkflowOutput, error)
 
 	started  sync.Map // taskID -> bool, so Run is idempotent per task
 	lastAct  sync.Map // taskID -> int64 unix, last planner/worker activity (heartbeat)

@@ -1,0 +1,228 @@
+package wordpress
+
+import (
+	"context"
+	"encoding/xml"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+
+	"golang.org/x/net/html"
+)
+
+type PublicPage struct {
+	URL           string    `json:"final_url"`
+	Status        int       `json:"http_status"`
+	Title         string    `json:"title"`
+	Canonical     string    `json:"canonical"`
+	Robots        string    `json:"robots"`
+	RobotsHeader  string    `json:"x_robots_tag"`
+	NoIndex       bool      `json:"noindex"`
+	MainFound     bool      `json:"main_content_found"`
+	BodyHash      string    `json:"body_hash,omitempty"`
+	BodyEmpty     bool      `json:"body_empty"`
+	Sitemap       string    `json:"sitemap"`
+	InternalPaths []string  `json:"internal_paths,omitempty"`
+	ObservedAt    time.Time `json:"observed_at"`
+}
+
+func (c Connector) releasePublicURL(u *url.URL) bool {
+	return u != nil && u.Scheme+"://"+u.Host == c.origin && u.User == nil && u.Fragment == "" &&
+		!u.ForceQuery && u.RawQuery == "" && strings.HasPrefix(u.Path, "/")
+}
+
+func (c Connector) publicGet(ctx context.Context, target string) (*http.Response, []byte, error) {
+	u, err := url.Parse(target)
+	if err != nil || !c.releasePublicURL(u) {
+		return nil, nil, ErrInvalid
+	}
+	client := *c.client
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) > 3 || !c.releasePublicURL(req.URL) {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, nil, ErrInvalid
+	}
+	req.Header.Set("Cache-Control", "no-cache, no-store")
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, nil, ErrRemote
+	}
+	defer res.Body.Close()
+	if res.Request == nil || !c.releasePublicURL(res.Request.URL) {
+		return nil, nil, ErrRemote
+	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
+	if err != nil || len(body) > maxBody {
+		return res, nil, ErrRemote
+	}
+	return res, body, nil
+}
+
+func (c Connector) ProbeReleasedPage(ctx context.Context, path string, sitemap bool) (PublicPage, error) {
+	p := PublicPage{ObservedAt: time.Now().UTC(), Sitemap: "unknown"}
+	res, body, err := c.publicGet(ctx, c.origin+path)
+	if res != nil {
+		p.Status, p.URL = res.StatusCode, res.Request.URL.String()
+		p.RobotsHeader = limitedReleaseText(strings.Join(res.Header.Values("X-Robots-Tag"), ", "), 240)
+		p.NoIndex = releaseNoIndex(p.RobotsHeader)
+	}
+	if err != nil || res.StatusCode != http.StatusOK {
+		return p, err
+	}
+	if !strings.Contains(strings.ToLower(res.Header.Get("Content-Type")), "text/html") {
+		return p, ErrUnsupported
+	}
+	doc, err := html.Parse(strings.NewReader(string(body)))
+	if err != nil {
+		return p, ErrRemote
+	}
+	c.releaseHTML(doc, res.Request.URL, &p)
+	if sitemap {
+		p.Sitemap = c.releasedSitemap(ctx, p.URL)
+	}
+	return p, nil
+}
+
+func limitedReleaseText(raw string, limit int) string {
+	text := []rune(strings.Join(strings.Fields(raw), " "))
+	return string(text[:min(len(text), limit)])
+}
+
+func releaseNoIndex(s string) bool {
+	return slices.ContainsFunc(strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return r == ',' || r == ':' || r == ' ' || r == '\t'
+	}), func(value string) bool { return value == "noindex" || value == "none" })
+}
+
+func (c Connector) releaseHTML(doc *html.Node, base *url.URL, p *PublicPage) {
+	var main, body *html.Node
+	var walk func(*html.Node)
+	walk = func(node *html.Node) {
+		if node.Type == html.ElementNode {
+			switch node.Data {
+			case "main":
+				if main == nil {
+					main = node
+				}
+			case "body":
+				body = node
+			case "title":
+				p.Title = limitedReleaseText(releaseNodeText(node), 240)
+			case "link":
+				if strings.EqualFold(releaseAttr(node, "rel"), "canonical") {
+					raw := releaseAttr(node, "href")
+					if u, err := base.Parse(raw); err == nil && raw != "" &&
+						(u.Scheme == "https" || u.Scheme == "http") && u.User == nil {
+						p.Canonical = limitedReleaseText(u.String(), 1000)
+					}
+				}
+			case "meta":
+				name := strings.ToLower(releaseAttr(node, "name"))
+				if name == "robots" || name == "googlebot" {
+					directive := releaseAttr(node, "content")
+					p.Robots = limitedReleaseText(strings.TrimSpace(p.Robots+" "+directive), 240)
+					p.NoIndex = p.NoIndex || releaseNoIndex(directive)
+				}
+			case "a":
+				if raw := releaseAttr(node, "href"); raw != "" && len(p.InternalPaths) < 128 {
+					if u, err := base.Parse(raw); err == nil && c.releasePublicURL(u) && len(u.Path) <= 256 &&
+						!slices.Contains(p.InternalPaths, u.Path) {
+						p.InternalPaths = append(p.InternalPaths, u.Path)
+					}
+				}
+			}
+		}
+		for child := node.FirstChild; child != nil; child = child.NextSibling {
+			walk(child)
+		}
+	}
+	walk(doc)
+	p.MainFound = main != nil
+	if main == nil {
+		main = body
+	}
+	if main != nil {
+		text := strings.Join(strings.Fields(releaseNodeText(main)), " ")
+		p.BodyEmpty, p.BodyHash = text == "", Hash([]byte(text))
+	}
+	slices.Sort(p.InternalPaths)
+}
+
+func releaseNodeText(root *html.Node) string {
+	var out strings.Builder
+	var visit func(*html.Node)
+	visit = func(node *html.Node) {
+		if node.Type == html.TextNode {
+			out.WriteString(node.Data)
+			out.WriteByte(' ')
+		}
+		if node.Type == html.ElementNode && slices.Contains([]string{"script", "style", "noscript", "template"}, node.Data) {
+			return
+		}
+		for child := node.FirstChild; child != nil; child = child.NextSibling {
+			visit(child)
+		}
+	}
+	visit(root)
+	return out.String()
+}
+
+func releaseAttr(node *html.Node, key string) string {
+	for _, attr := range node.Attr {
+		if attr.Key == key && attr.Namespace == "" {
+			return attr.Val
+		}
+	}
+	return ""
+}
+
+func (c Connector) releasedSitemap(ctx context.Context, expected string) string {
+	type index struct {
+		XMLName  xml.Name
+		Pages    []string `xml:"url>loc"`
+		Children []string `xml:"sitemap>loc"`
+	}
+	read := func(target string) (index, bool) {
+		res, raw, err := c.publicGet(ctx, target)
+		var data index
+		if err != nil || res.StatusCode != http.StatusOK || xml.Unmarshal(raw, &data) != nil {
+			return data, false
+		}
+		return data, data.XMLName.Local == "urlset" || data.XMLName.Local == "sitemapindex"
+	}
+	complete := false
+	for _, path := range []string{"/wp-sitemap.xml", "/sitemap_index.xml"} {
+		data, ok := read(c.origin + path)
+		if !ok {
+			continue
+		}
+		if slices.Contains(data.Pages, expected) {
+			return "present"
+		}
+		if data.XMLName.Local == "urlset" {
+			complete = true
+			continue
+		}
+		all := len(data.Children) > 0 && len(data.Children) <= 4
+		for _, child := range data.Children[:min(len(data.Children), 4)] {
+			nested, ok := read(strings.TrimSpace(child))
+			all = all && ok && nested.XMLName.Local == "urlset"
+			if ok && slices.Contains(nested.Pages, expected) {
+				return "present"
+			}
+		}
+		complete = complete || all
+	}
+	if complete {
+		return "absent"
+	}
+	return "unknown"
+}

@@ -25,6 +25,7 @@ func (s *Server) enableSEOSharedTasks(provider seoPlanProvider) error {
 	s.engine.seoPlanProvider = provider
 	s.engine.seoHealth = s.llmHealth
 	s.engine.onSEOTerminal = s.reconcileConcurrency
+	s.engine.seoHostStage = s.runSEOHostStage
 	return nil
 }
 
@@ -232,7 +233,7 @@ func writeSEOTaskError(w http.ResponseWriter, err error) {
 	case errors.Is(err, db.ErrSEOSiteConflict), errors.Is(err, db.ErrSEOSitePaused),
 		errors.Is(err, db.ErrSEOTaskBusy), errors.Is(err, db.ErrSEOTaskReplay), errors.Is(err, db.ErrSEOTaskInactive),
 		errors.Is(err, db.ErrSEOAutonomousPolicy), errors.Is(err, db.ErrSEOAutonomousQuota),
-		errors.Is(err, db.ErrSEOAutonomousConflict), errors.Is(err, db.ErrSEOContentSource):
+		errors.Is(err, db.ErrSEOAutonomousConflict) || errors.Is(err, db.ErrSEOReleaseAuthority), errors.Is(err, db.ErrSEOContentSource):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, db.ErrSEOModelBindingMissing), errors.Is(err, db.ErrSEOModelUnavailable), errors.Is(err, db.ErrSEOModelIndependence):
 		writeErr(w, http.StatusServiceUnavailable, err.Error())

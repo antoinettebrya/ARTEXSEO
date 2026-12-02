@@ -10,12 +10,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/wordpress"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -102,6 +105,19 @@ func TestSEOEditorialContractsRejectForgedEvidenceAndPass(t *testing.T) {
 }
 
 func TestSEOAutonomousContentThroughSharedWorkflow(t *testing.T) {
+	testSEOAutonomousWorkflow(t, false, nil)
+}
+
+func TestSEOReleaseBlockedBeforeWordPress(t *testing.T) {
+	testSEOAutonomousWorkflow(t, true, nil)
+}
+
+type seoReleaseWorkflowFixture struct {
+	transport  http.RoundTripper
+	credential wordpress.Credential
+}
+
+func testSEOAutonomousWorkflow(t *testing.T, release bool, wp *seoReleaseWorkflowFixture) {
 	pg := seoRuntimeTestDB(t)
 	m := &Manager{pg: pg, legacyHistoryOnly: true, tasks: map[string]*Task{}, dir: t.TempDir()}
 	if err := m.SetConcurrency(true, 1); err != nil {
@@ -121,7 +137,13 @@ func TestSEOAutonomousContentThroughSharedWorkflow(t *testing.T) {
 	if err := s.prepareSEORegistry(); err != nil {
 		t.Fatal(err)
 	}
-	site := db.SEOSite{ID: "alpha", Name: "Alpha", Origin: "https://alpha.example", Pages: []string{"/", "/new", "/old"}, Language: "en"}
+	newPath := "/new"
+	site := db.SEOSite{ID: "alpha", Name: "Alpha", Origin: "https://alpha.example", Language: "en"}
+	if wp != nil {
+		site.ID, site.Origin, newPath = wpFixtureSite, wpFixtureOrigin, "/r504-workflow/"
+		s.seoWordPressTransport = wp.transport
+	}
+	site.Pages = []string{"/", newPath, "/old"}
 	if _, err := pg.RegisterSEOSite(ctx, site); err != nil {
 		t.Fatal(err)
 	}
@@ -132,20 +154,26 @@ func TestSEOAutonomousContentThroughSharedWorkflow(t *testing.T) {
 	rawSession := []byte(strings.Repeat("q", 32))
 	token := base64.RawURLEncoding.EncodeToString(rawSession)
 	hash := sha256.Sum256(rawSession)
-	for _, statement := range []string{
-		`INSERT INTO seo.accounts(id,login,password_hash,created_at) VALUES ('26a9a26a-6785-4da6-bc77-442dfa7aedcc','fixture-owner','$argon2id$v=19$fixture',now())`,
-		`INSERT INTO seo.site_memberships(site_id,account_id,role,created_at,updated_at)
-          VALUES ('alpha','26a9a26a-6785-4da6-bc77-442dfa7aedcc','site_owner',now(),now())`,
-		`INSERT INTO seo.pages(id,site_id,url_key,created_at,captured_at,record) VALUES
-          ('alpha-root','alpha','https://alpha.example/',now(),now(),'{}'),('alpha-old','alpha','https://alpha.example/old',now(),now(),'{}');
-          INSERT INTO seo.page_versions(id,site_id,page_id,created_at,record) VALUES
-          ('root-version','alpha','alpha-root',now()-interval '1 minute','{"response_status":200,"final_url":"https://alpha.example/","signals":{"title":"Captured topic"}}'),
-          ('old-version','alpha','alpha-old',now()-interval '1 minute','{"response_status":200,"final_url":"https://alpha.example/old","content":
-          {"status":"complete","truncated":false,"metadata":{"title":"Original"},"blocks":[{"kind":"paragraph","text":"The original topic."}]}}')`,
-	} {
-		if _, err := pg.Exec(statement); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := pg.Exec(`INSERT INTO seo.accounts(id,login,password_hash,created_at)
+VALUES($1,'fixture-owner','$argon2id$v=19$fixture',now())`, owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.Exec(`INSERT INTO seo.site_memberships(site_id,account_id,role,created_at,updated_at)
+VALUES($1,$2,'site_owner',now(),now())`, site.ID, owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.Exec(`INSERT INTO seo.pages(id,site_id,url_key,created_at,captured_at,record) VALUES
+('alpha-root',$1,$2||'/',now(),now(),'{}'),('alpha-old',$1,$2||'/old',now(),now(),'{}')`, site.ID, site.Origin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.Exec(`INSERT INTO seo.page_versions(id,site_id,page_id,created_at,record) VALUES
+('root-version',$1,'alpha-root',now()-interval '1 minute',
+ '{"response_status":200,"signals":{"title":"Captured topic"}}'::jsonb || jsonb_build_object('final_url',$2::text||'/')),
+('old-version',$1,'alpha-old',now()-interval '1 minute',
+ '{"response_status":200,"content":{"status":"complete","truncated":false,"metadata":{"title":"Original"},
+  "blocks":[{"kind":"paragraph","text":"The original topic."}]}}'::jsonb || jsonb_build_object('final_url',$2::text||'/old'))`,
+		site.ID, site.Origin); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := pg.Exec(`INSERT INTO seo.account_sessions(token_hash,account_id,auth_version,created_at,expires_at)
 VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), owner); err != nil {
@@ -153,7 +181,7 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 	}
 	profiles := map[string]int64{}
 	for _, role := range []string{db.SEOMasterRole, db.SEOPlanningRole, db.SEOTechnicalRole, db.SEOContentRole, db.SEOReviewerRole, db.SEORepairerRole, db.SEOFinalQARole} {
-		id, err := pg.SaveProfile(&db.LLMProfile{Name: role, Format: "ollama", Model: "model-" + role})
+		id, err := pg.SaveProfile(&db.LLMProfile{Name: role, Format: "ollama", Model: "model-" + role, PriceInputPerM: 0.1, PriceOutputPerM: 0.2})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -237,15 +265,29 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 		}
 		return w.Body.Bytes()
 	}
-	const base = "/api/seo/v1/sites/alpha/autonomous"
+	siteBase := "/api/seo/v1/sites/" + site.ID
+	base := siteBase + "/autonomous"
 	change := db.SEOAutonomousPolicyChange{Enabled: true, Settings: db.SEOAutonomousSettings{
-		AllowedContentTypes: []string{"article"}, AllowedPaths: []string{"/new", "/old"}, AllowedActions: []string{"create_body_draft", "update_body_blocks"},
+		AllowedContentTypes: []string{"article"}, AllowedPaths: []string{newPath, "/old"}, AllowedActions: []string{"create_body_draft", "update_body_blocks"},
 		AllowedLanguages: []string{"en"}, MaxDailyProposals: 3, MaxDailyRepairs: 5, MaxDailyOperations: 2,
 		MaxTaskTokens: 220000, MaxDailyTokens: 450000, MaxRepairRounds: 3,
 	}}
 	body, _ := json.Marshal(change)
 	call("PUT", base+"/policy", string(body), "", 200)
 	call("GET", "/api/seo/v1/sites/beta/autonomous", "", "", 404)
+	if release {
+		t.Setenv("ARTEX_SEO_WORDPRESS_RELEASE_PILOT", "")
+		settings := db.SEOReleaseSettings{Enabled: true, Types: []string{"post"}, Statuses: []string{"publish"},
+			Paths: []string{newPath}, Actions: []string{wordpress.PublishDraft}, DailyPublishes: 1, DailyOperations: 2,
+			TaskTokens: 220000, DailyTokens: 450000, DailyCost: 1000000, FinalQA: true, IndependentModels: true, Readback: true}
+		raw, _ := json.Marshal(db.SEOReleasePolicyChange{Settings: settings})
+		call("PUT", base+"/release-policy", string(raw), "", 200)
+		call("PUT", base+"/release-policy", string(raw), "", 409)
+		call("GET", "/api/seo/v1/sites/beta/autonomous/releases", "", "", 404)
+		if wp != nil {
+			armSEOReleaseFixture(t, s, site, owner, *wp)
+		}
+	}
 	waitForProposal := func(mode, path string, want string) db.SEOAutonomousProposal {
 		t.Helper()
 		request := fmt.Sprintf(`{"goal":"Write from captured sources","content":{"mode":%q,"target_path":%q,"language":"en"}}`, mode, path)
@@ -272,8 +314,66 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 		}
 		return detail
 	}
-	approved := waitForProposal("create", "/new", "completed")
+	approved := waitForProposal("create", newPath, "completed")
 	a := approved.Approval
+	if release {
+		var detail db.SEOSharedTask
+		if err := json.Unmarshal(call("GET", siteBase+"/tasks/"+approved.Task.TaskID, "", "", 200), &detail); err != nil {
+			t.Fatal(err)
+		}
+		if detail.AutonomousApproval == nil || detail.Workflow == nil || len(detail.Workflow.Stages) == 0 {
+			t.Fatalf("unexpected release state: %+v", detail)
+		}
+		last := detail.Workflow.Stages[len(detail.Workflow.Stages)-1]
+		var releaseOutput db.SEOReleaseSummary
+		if last.Type != db.SEOReleaseStage || last.Model != nil || last.Dispatch != nil || last.Output == nil ||
+			json.Unmarshal(last.Output.Result, &releaseOutput) != nil {
+			t.Fatalf("invalid shared release stage: %+v", last)
+		}
+		if wp != nil {
+			if len(detail.Releases) != 2 || len(detail.Monitoring) != 1 || releaseOutput.Action != wordpress.PublishDraft ||
+				releaseOutput.Status != "verified" || releaseOutput.Observed == nil || releaseOutput.Observed.URL != site.Origin+newPath {
+				t.Fatalf("shared runtime did not establish two verified operations and a monitor: %+v", releaseOutput)
+			}
+			if _, err := pg.ReleaseSearchWindows(ctx, site.ID, site.Origin+newPath, releaseOutput.Observed.At, time.Now().UTC()); err != nil {
+				t.Fatal(err)
+			}
+			s.scheduleSEOReleaseMonitoring(ctx)
+			s.reconcileConcurrency()
+			deadline := time.Now().Add(20 * time.Second)
+			for time.Now().Before(deadline) {
+				var updated db.SEOSharedTask
+				if err := json.Unmarshal(call("GET", siteBase+"/tasks/"+approved.Task.TaskID, "", "", 200), &updated); err != nil {
+					t.Fatal(err)
+				}
+				if len(updated.Monitoring) == 1 {
+					monitor := updated.Monitoring[0]
+					if monitor.Observation != nil {
+						if monitor.Task == "" || monitor.Observation.Status != "observed" ||
+							monitor.Observation.Public == nil || monitor.Observation.Public.Status != 200 ||
+							monitor.Observation.WordPress == nil || monitor.Observation.WordPress.Hash != releaseOutput.Observed.Hash {
+							t.Fatalf("unverified published page monitoring: %+v", monitor.Observation)
+						}
+						return
+					}
+				}
+				time.Sleep(80 * time.Millisecond)
+			}
+			t.Fatal("the shared monitoring task did not archive a result")
+		}
+		if releaseOutput.Reason != "wrt30_blocked" || len(detail.Releases) != 0 {
+			t.Fatalf("release did not stop at the pilot gate: %+v", last)
+		}
+		var view db.SEOReleaseWorkspace
+		if err := json.Unmarshal(call("GET", base+"/releases", "", "", 200), &view); err != nil ||
+			view.PilotReady || !view.CanManage || view.Policy == nil || !view.Policy.Enabled || len(view.Releases) != 0 {
+			t.Fatalf("unexpected release workspace: %+v, %v", view, err)
+		}
+		if _, err := pg.PendingReleaseMonitoring(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	if a == nil || a.ActorType != "system_policy" || a.ProposalRevision != 2 || len(a.RepairModels) != 1 ||
 		a.WriterModel.Selected.ProfileID == a.FinalModel.Selected.ProfileID {
 		t.Fatalf("repair and independent approval did not bind the final version: %+v", a)
@@ -282,7 +382,7 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 		ProposalRevision: a.ProposalRevision, PolicyRevision: a.PolicyRevision, TargetRevision: a.TargetRevision,
 		QAHash: a.QAHash, ContentHash: a.ContentHash, SourceHash: a.SourceHash, Action: a.AllowedActions[0]}
 	verify := func(input db.SEOAutonomousProof) error {
-		tx, err := pg.BeginSEOBridge(ctx, "alpha", owner)
+		tx, err := pg.BeginSEOBridge(ctx, site.ID, owner)
 		if err != nil {
 			return err
 		}
@@ -328,4 +428,42 @@ VALUES($1,$2,1,now(),now()+interval '1 hour')`, hex.EncodeToString(hash[:]), own
 	if _, err := pg.Exec(`UPDATE seo.autonomous_policy_versions SET enabled=true WHERE site_id='alpha' AND revision=2`); err == nil {
 		t.Fatal("historical site policy was mutable")
 	}
+}
+
+func armSEOReleaseFixture(t *testing.T, s *Server, site db.SEOSite, owner string, wp seoReleaseWorkflowFixture) {
+	t.Helper()
+	client, err := wordpress.New(site.Origin, site.ID, wp.credential, wp.transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile, err := client.DiscoverCapabilities(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := client.GetReleaseIdentity(t.Context(), profile.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.m.pg.BeginSEOBridge(t.Context(), site.ID, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	c, err := tx.SaveConnection(profile, wp.credential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	pilot := wpReleasePilot{Site: c.Site, Connection: c.ID, ConnectionRevision: c.Revision, Remote: c.Remote,
+		Profile: c.ProfileHash, Capability: identity.Revision, Expires: time.Now().Add(15 * time.Minute),
+		PilotEvidence: wordpress.Hash([]byte("isolated R5 fixture configuration"))}
+	path := filepath.Join(t.TempDir(), "pilot.json")
+	raw, _ := json.Marshal(pilot)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_SEO_WORDPRESS_RELEASE_PILOT", "1")
+	t.Setenv("ARTEX_SEO_WORDPRESS_RELEASE_PILOT_FILE", path)
 }

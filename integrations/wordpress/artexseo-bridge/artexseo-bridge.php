@@ -2,7 +2,7 @@
 /**
  * Plugin Name: ARTEXSEO Controlled Execution Bridge
  * Description: Site-bound signed draft operations and transactional execution receipts.
- * Version: 2.0.0
+ * Version: 3.0.0
  * Requires at least: 6.6
  * Requires PHP: 8.1
  */
@@ -630,3 +630,5 @@ function artexseo_bridge_execute_v2(WP_REST_Request $request): WP_REST_Response|
     }
     return artexseo_bridge_uncached($result, 201);
 }
+
+require_once __DIR__ . '/release.php';

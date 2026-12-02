@@ -326,30 +326,38 @@ WHERE a.site_id=$1 AND a.id=$2 AND task.status='done' AND task.deleted_at IS NUL
 	if err != nil {
 		return nil, err
 	}
-	now, err := x.Clock()
-	if err != nil {
-		return nil, err
-	}
-	if a == nil || a.RevokedAt != nil || !now.Before(a.ExpiresAt) ||
-		a.Version != proof.ApprovalVersion || a.ProposalRevision != proof.ProposalRevision || a.PolicyRevision != proof.PolicyRevision ||
-		a.TargetRevision != proof.TargetRevision || a.QAHash != proof.QAHash || a.ContentHash != proof.ContentHash ||
-		a.SourceHash != proof.SourceHash || !slices.Contains(a.AllowedActions, proof.Action) {
-		return nil, ErrSEOAutonomousConflict
-	}
-	if err := requireSEOContentPolicy(x.ctx, x.q, run); err != nil {
-		return nil, err
-	}
-	if err := checkSEOApprovalTarget(x.ctx, x.q, run); err != nil {
-		return nil, err
-	}
-	ev, err := loadSEOApprovalEvidence(x.ctx, x.q, run, a.ProposalRevision)
-	if err != nil {
-		return nil, err
-	}
-	if err := verifySEOApprovalModels(x.ctx, x.q, run, ev); err != nil {
+	if _, err := x.validateAutonomousApproval(run, a, proof); err != nil {
 		return nil, err
 	}
 	return a, nil
+}
+
+func (x *SEOBridgeTx) validateAutonomousApproval(run *SEOContentRun, a *SEOAutonomousApproval, proof SEOAutonomousProof) (seoApprovalEvidence, error) {
+	var ev seoApprovalEvidence
+	now, err := x.Clock()
+	if err != nil {
+		return ev, err
+	}
+	if a == nil || a.ID != proof.ApprovalID || a.RevokedAt != nil || !now.Before(a.ExpiresAt) ||
+		a.Version != proof.ApprovalVersion || a.ProposalRevision != proof.ProposalRevision || a.PolicyRevision != proof.PolicyRevision ||
+		a.TargetRevision != proof.TargetRevision || a.QAHash != proof.QAHash || a.ContentHash != proof.ContentHash ||
+		a.SourceHash != proof.SourceHash || !slices.Contains(a.AllowedActions, proof.Action) {
+		return ev, ErrSEOAutonomousConflict
+	}
+	if err := requireSEOContentPolicy(x.ctx, x.q, run); err != nil {
+		return ev, err
+	}
+	if err := checkSEOApprovalTarget(x.ctx, x.q, run); err != nil {
+		return ev, err
+	}
+	ev, err = loadSEOApprovalEvidence(x.ctx, x.q, run, a.ProposalRevision)
+	if err != nil {
+		return ev, err
+	}
+	if err := verifySEOApprovalModels(x.ctx, x.q, run, ev); err != nil {
+		return ev, err
+	}
+	return ev, nil
 }
 
 func (x *SEOBridgeTx) RevokeAutonomousApproval(owner SEOBridgeMember, id, reason string) error {

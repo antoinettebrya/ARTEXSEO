@@ -17,7 +17,7 @@ WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.
 	}
 	defer rows.Close()
 	view := &SEOWorkflowView{Stages: []SEOWorkflowStage{}}
-	var hasUnknown, hasFailure, needsReplan bool
+	var hasUnknown, hasReleaseUnknown, hasFailure, needsReplan bool
 	for rows.Next() {
 		stage, input, err := scanSEOWorkflowStage(rows, &view.Revision)
 		if err != nil {
@@ -48,6 +48,7 @@ WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.
 		}
 		if stage.Current {
 			hasUnknown = hasUnknown || stage.State == "unknown"
+			hasReleaseUnknown = hasReleaseUnknown || stage.Type == SEOReleaseStage && stage.State == "unknown"
 			hasFailure = hasFailure || stage.State == "failed"
 			if stage.Type == "summary" && stage.State == "succeeded" && stage.Output != nil {
 				view.Report = stage.Output.Result
@@ -57,6 +58,8 @@ WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.
 		view.Stages = append(view.Stages, stage)
 	}
 	switch {
+	case hasReleaseUnknown:
+		view.Recovery = "wordpress_delivery_unknown"
 	case hasUnknown:
 		view.Recovery = "model_delivery_unknown"
 	case task.State == "failed" || task.State == "completed":

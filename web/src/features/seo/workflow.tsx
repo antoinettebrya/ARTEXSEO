@@ -17,6 +17,8 @@ interface Usage {
 
 interface Result {
   summary?: string;
+  status?: string;
+  reason?: string;
   objectives?: string[];
   roles?: string[];
   observations?: { path: string; text: string; evidence_ids: string[] }[];
@@ -59,6 +61,7 @@ export interface Workflow {
 function ResultText({ result }: { result: Result }) {
   return (
     <div className="space-y-3 text-sm">
+      {result.status && <p>{t(result.status)}{result.reason && <> · {t(result.reason)}</>}</p>}
       {result.summary && <p className="whitespace-pre-wrap break-words">{result.summary}</p>}
       {result.article && <p className="break-words">{result.article.draft.title}</p>}
       {result.qa && <p>{t(result.qa.report.overall_status)}</p>}

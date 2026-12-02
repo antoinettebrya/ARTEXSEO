@@ -15,6 +15,7 @@ import { http } from "@/lib/api";
 import { type ConsoleRow, Notice, RecordTable, SEOCollection } from "./records";
 import { seoPath, type SEOSite, sitePath, useSEO, useSEORequest } from "./session";
 import { WorkflowDetails, type Workflow } from "./workflow";
+import { ReleaseHistory, type ReleaseEntry, type ReleaseMonitorEntry } from "./autonomous-release";
 
 interface SEOTask {
   id: string;
@@ -23,6 +24,9 @@ interface SEOTask {
   end_reason?: string;
   read_only: boolean;
   workflow?: Workflow;
+  autonomous_approval?: { approval_id: string; approval_version: number; expires_at: string; revoked_at?: string };
+  releases?: ReleaseEntry[];
+  release_monitoring?: ReleaseMonitorEntry[];
   record: {
     goal?: string;
     plan_result?: {
@@ -264,6 +268,12 @@ export function SEOTasksPanel({ site, detail }: { site: SEOSite; detail: boolean
             ) : (
               <p className="text-muted-foreground text-sm">{t("No plan has been saved.")}</p>
             )}
+            {current.autonomous_approval && <p className="break-all text-sm">
+              {t("Machine approval")} · {current.autonomous_approval.approval_id} / {current.autonomous_approval.approval_version} ·
+              {" "}{t(current.autonomous_approval.revoked_at ? "Revoked" :
+                Date.parse(current.autonomous_approval.expires_at) <= Date.now() ? "Expired" : "approved")}
+            </p>}
+            <ReleaseHistory releases={current.releases ?? []} monitoring={current.release_monitoring ?? []} origin={site.origin} />
             {(current.end_reason || current.record.plan_result?.error) && (
               <p className="text-muted-foreground text-sm">
                 {t(current.end_reason || current.record.plan_result?.error || "")}

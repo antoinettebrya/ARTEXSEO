@@ -52,22 +52,25 @@ type SEOTaskDetails struct {
 }
 
 type SEOSharedTask struct {
-	ID                 string            `json:"id"`
-	SiteID             string            `json:"site_id"`
-	Kind               string            `json:"kind"`
-	State              string            `json:"state"`
-	RuntimeState       string            `json:"runtime_state,omitempty"`
-	EndReason          string            `json:"end_reason,omitempty"`
-	Revision           int               `json:"revision"`
-	SiteProfileVersion *int              `json:"site_profile_version,omitempty"`
-	SharedTaskID       *int64            `json:"shared_task_id,string,omitempty"`
-	ReadOnly           bool              `json:"read_only"`
-	ModelSnapshot      *SEOModelSnapshot `json:"model_snapshot,omitempty"`
-	DispatchedProfile  *SEOProfileRef    `json:"dispatched_profile,omitempty"`
-	Workflow           *SEOWorkflowView  `json:"workflow,omitempty"`
-	Record             json.RawMessage   `json:"record"`
-	CreatedAt          time.Time         `json:"created_at"`
-	UpdatedAt          time.Time         `json:"updated_at"`
+	ID                 string              `json:"id"`
+	SiteID             string              `json:"site_id"`
+	Kind               string              `json:"kind"`
+	State              string              `json:"state"`
+	RuntimeState       string              `json:"runtime_state,omitempty"`
+	EndReason          string              `json:"end_reason,omitempty"`
+	Revision           int                 `json:"revision"`
+	SiteProfileVersion *int                `json:"site_profile_version,omitempty"`
+	SharedTaskID       *int64              `json:"shared_task_id,string,omitempty"`
+	ReadOnly           bool                `json:"read_only"`
+	ModelSnapshot      *SEOModelSnapshot   `json:"model_snapshot,omitempty"`
+	DispatchedProfile  *SEOProfileRef      `json:"dispatched_profile,omitempty"`
+	Workflow           *SEOWorkflowView    `json:"workflow,omitempty"`
+	AutonomousApproval *SEOApprovalStatus  `json:"autonomous_approval,omitempty"`
+	Releases           []SEOReleaseSummary `json:"releases,omitempty"`
+	Monitoring         []SEOReleaseDue     `json:"release_monitoring,omitempty"`
+	Record             json.RawMessage     `json:"record"`
+	CreatedAt          time.Time           `json:"created_at"`
+	UpdatedAt          time.Time           `json:"updated_at"`
 }
 
 type SEOTaskStage struct {
@@ -111,17 +114,17 @@ func (d *DB) CreateSEOSharedTask(ctx context.Context, request SEOTaskRequest, ke
 	if request.Content != nil {
 		return "", nil, ErrSEOBridgeDenied
 	}
-	return d.createSEOSharedTask(ctx, request, key, "", "")
+	return d.createSEOSharedTask(ctx, request, key, "", "", nil)
 }
 
 func (d *DB) CreateSEOAutonomousTask(ctx context.Context, request SEOTaskRequest, key, account, session string) (string, *Task, error) {
 	if request.Content == nil || request.Kind != SEOWorkflowKind || account == "" {
 		return "", nil, ErrSEOBridgeDenied
 	}
-	return d.createSEOSharedTask(ctx, request, key, account, session)
+	return d.createSEOSharedTask(ctx, request, key, account, session, nil)
 }
 
-func (d *DB) createSEOSharedTask(ctx context.Context, request SEOTaskRequest, key, account, session string) (string, *Task, error) {
+func (d *DB) createSEOSharedTask(ctx context.Context, request SEOTaskRequest, key, account, session string, monitor *SEOReleaseMonitorSchedule) (string, *Task, error) {
 	request.Goal = strings.TrimSpace(request.Goal)
 	if request.Kind == "" {
 		request.Kind = "analysis"
@@ -153,7 +156,7 @@ FROM seo.sites WHERE id=$1 FOR UPDATE`, request.SiteID).Scan(&status, &origin, &
 	if err != nil {
 		return "", nil, err
 	}
-	if request.Content != nil {
+	if request.Content != nil && monitor == nil {
 		auth := SEOBridgeTx{q: tx, ctx: ctx, Site: SEOConsoleSite{ID: request.SiteID}}
 		owner, err := auth.Member(account, session)
 		if err != nil {
@@ -210,6 +213,12 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 		}
 	}
 
+	if monitor != nil {
+		if err := verifySEOMonitorAdmission(ctx, tx, monitor, profile); err != nil {
+			return "", nil, err
+		}
+	}
+	monitorOnly := monitor != nil && !monitor.Replan
 	budget := SEOModelBudget{TaskTokens: 12288, StageTokens: 12288, MaxOutputTokens: 768, TimeoutSeconds: 60}
 	var snapshot SEOModelSnapshot
 	var models map[string]SEOModelSnapshot
@@ -217,7 +226,10 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 	var content *SEOContentRun
 	var workflowRevision, timeout int
 	description, summary := "SEO plan", "Prepare a read-only SEO plan"
-	if request.Kind == SEOWorkflowKind {
+	if monitorOnly {
+		workflowRevision, timeout, workflowJSON = 1, 180, []byte("{}")
+		description, summary = "SEO release monitoring", "Check the published page and its current WordPress revision"
+	} else if request.Kind == SEOWorkflowKind {
 		if request.Content != nil {
 			content, err = admitSEOContent(ctx, tx, profile, paths, *request.Content)
 			if err != nil {
@@ -286,7 +298,23 @@ VALUES ($1,$2,$3,$10,'queued',1,now(),now(),
 				return "", nil, err
 			}
 		}
-		if err := seedSEOWorkflow(ctx, tx, request.SiteID, id, shared, intentID, paths, models); err != nil {
+		if monitorOnly {
+			spec := workflowSystemStage(SEOMonitorStage, SEOTechnicalRole, summary, paths, 1, nil)
+			spec.ContractVersion, spec.TokenBudget = seoHostStageContract, 0
+			err = insertSEOWorkflowStage(ctx, tx, request.SiteID, id, shared.ID, shared.ExplorationID, intentID,
+				SEOMonitorStage, 1, 1, spec, SEOModelSnapshot{})
+			if err == nil {
+				_, err = tx.ExecContext(ctx, `INSERT INTO seo.release_monitor_runs(site_id,task_id,operation_id,hours_after)
+VALUES($1,$2,$3,$4)`, request.SiteID, id, monitor.Operation, monitor.Hours)
+			}
+		} else {
+			err = seedSEOWorkflow(ctx, tx, request.SiteID, id, shared, intentID, paths, models)
+			if err == nil && monitor != nil {
+				_, err = tx.ExecContext(ctx, `INSERT INTO seo.release_monitor_replans(site_id,operation_id,hours_after,task_id)
+VALUES($1,$2,$3,$4)`, request.SiteID, monitor.Operation, monitor.Hours, id)
+			}
+		}
+		if err != nil {
 			return "", nil, err
 		}
 	}
@@ -321,6 +349,9 @@ WHERE seo.site_id=$1 AND seo.id=$2`, siteID, id).
 	}
 	if err == nil && task.Kind == SEOWorkflowKind {
 		task.Workflow, err = d.getSEOWorkflowView(ctx, &task)
+		if err == nil {
+			err = d.addSEOReleaseDetails(ctx, &task)
+		}
 	}
 	return task, err
 }

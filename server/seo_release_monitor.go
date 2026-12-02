@@ -1,0 +1,266 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"html"
+	"log"
+	"slices"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/wordpress"
+)
+
+func (s *Server) scheduleSEOReleaseMonitoring(ctx context.Context) {
+	if s.engine.seoHostStage == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	pending, err := s.m.pg.PendingReleaseMonitoring(ctx)
+	if err != nil {
+		return
+	}
+	for _, item := range pending {
+		if item.Replan && currentWPReleasePilot().Site != item.Site {
+			continue
+		}
+		s.concMu.Lock()
+		task, err := s.m.pg.CreateReleaseMonitorTask(ctx, item)
+		if task != nil {
+			s.m.registerTask(task)
+		}
+		s.concMu.Unlock()
+		if err != nil && !errors.Is(err, db.ErrSEOTaskBusy) &&
+			!errors.Is(err, db.ErrSEOReleaseAuthority) && !errors.Is(err, db.ErrSEOAutonomousQuota) &&
+			!errors.Is(err, db.ErrSEOAutonomousPolicy) && !errors.Is(err, db.ErrSEOModelIndependence) && ctx.Err() == nil {
+			log.Printf("[seo] release monitoring admission unavailable for site %s", item.Site)
+		}
+	}
+}
+
+func (s *Server) runSEOReleaseMonitor(ctx context.Context, stage db.SEOClaimedWorkflowStage, token string) (db.SEOWorkflowOutput, error) {
+	schedule, err := s.m.pg.LoadSEOReleaseMonitor(ctx, stage.SiteID, stage.TaskID)
+	if err != nil {
+		return db.SEOWorkflowOutput{}, err
+	}
+	tx, err := s.m.pg.BeginSEOMonitor(ctx, stage.SharedTaskID, stage.Intent, token)
+	if err != nil {
+		return db.SEOWorkflowOutput{}, err
+	}
+	defer tx.Close()
+	prior, err := tx.ReleaseMonitorObservation(schedule)
+	if err != nil {
+		return db.SEOWorkflowOutput{}, err
+	}
+	if prior != nil {
+		raw, err := json.Marshal(prior)
+		return db.SEOWorkflowOutput{Result: raw}, err
+	}
+	record := db.SEOReleaseMonitor{SEOReleaseMonitorSchedule: schedule, Status: "unavailable", IndexStatus: "unknown", At: time.Now().UTC()}
+	op, err := tx.ReleaseOperation(schedule.Operation)
+	if err != nil {
+		return db.SEOWorkflowOutput{}, err
+	}
+	var original *db.SEOOriginalContent
+	if op != nil && op.Summary.Status == "verified" && op.Summary.Receipt != nil && op.Summary.Observed != nil &&
+		tx.Site.Status == "active" && slices.Contains(tx.Site.Paths, schedule.Path) {
+		original, err = s.collectSEOReleaseMonitor(ctx, tx, stage, op, &record)
+		if err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+	}
+	if err := tx.RecordSEOReleaseMonitor(record, original); err != nil {
+		return db.SEOWorkflowOutput{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return db.SEOWorkflowOutput{}, err
+	}
+	raw, err := json.Marshal(record)
+	return db.SEOWorkflowOutput{Result: raw}, err
+}
+
+func (s *Server) collectSEOReleaseMonitor(ctx context.Context, tx *db.SEOBridgeTx, stage db.SEOClaimedWorkflowStage,
+	op *db.SEOReleaseExecution, record *db.SEOReleaseMonitor) (*db.SEOOriginalContent, error) {
+	latest, err := tx.LatestReleaseOperation(op)
+	if err != nil {
+		return nil, err
+	}
+	if !latest {
+		record.Status = "superseded"
+		return nil, nil
+	}
+	g := op.Command.Grant
+	connection, err := tx.Connection("")
+	if err != nil && !errors.Is(err, db.ErrSEOTaskNotFound) {
+		return nil, err
+	}
+	if err != nil || connection.ID != g.Connection || connection.Remote != g.Remote ||
+		connection.Origin != tx.Site.Origin || connection.Status != "verified" {
+		record.Status = "connection_changed"
+		return nil, nil
+	}
+	client, id, err := s.releaseClient(ctx, connection)
+	if err != nil {
+		return nil, nil
+	}
+	object, wpErr := client.ReadReleaseObject(ctx, id, op.Summary.Receipt.ObjectID, record.Path)
+	// Public sampling uses the same restricted HTTPS transport without WordPress credentials.
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	public, pageErr := client.ProbeReleasedPage(probeCtx, record.Path, true)
+	cancel()
+	record.Public = &public
+	record.At = time.Now().UTC()
+	if wpErr != nil {
+		return nil, nil
+	}
+	record.WordPress = &db.SEOReleaseObservation{URL: object.URL, Version: object.Version, Status: object.Fields.Status,
+		Hash: object.Fields.Hash(), Modified: object.Modified, At: record.At}
+	if object.Version != op.Summary.Receipt.Version || object.Fields.Hash() != op.Summary.Receipt.After ||
+		object.RevisionID != op.Summary.Receipt.RevisionID {
+		record.Status = "drift"
+		return nil, nil
+	}
+	target := tx.Site.Origin + record.Path
+	if pageErr != nil || public.Status != 200 || public.URL != target || public.NoIndex || public.BodyEmpty ||
+		public.Title == "" || public.BodyHash == "" || public.Canonical != "" && public.Canonical != target {
+		record.Status = "page_issue"
+		return nil, nil
+	}
+	record.Status = "observed"
+	scope := db.SEOTaskScope{Origin: tx.Site.Origin, Paths: []string{record.Path}}
+	pg := s.m.pg
+	record.Sources = map[string]json.RawMessage{}
+	if evidence, err := pg.ReleaseSearchWindows(ctx, tx.Site.ID, target, op.Summary.Observed.At, record.At); err == nil && len(evidence) > 0 {
+		record.Sources["search_console_windows"], _ = json.Marshal(evidence)
+		record.ReplanReady = record.Hours >= 168 && public.Canonical == target && sustainedSEODecline(evidence)
+	}
+	if evidence, err := pg.SEOWorkflowSearchConsole(ctx, tx.Site.ID, scope, record.At); err == nil {
+		record.Sources["search_console_queries"] = evidence
+	}
+	if evidence, err := pg.SEOWorkflowSERP(ctx, tx.Site.ID, stage.SiteProfileVersion, scope, record.At); err == nil {
+		record.Sources["dataforseo_serp"] = evidence
+	}
+	if evidence, err := pg.SEOWorkflowKeywordMetrics(ctx, tx.Site.ID, stage.SiteProfileVersion, scope, record.At); err == nil {
+		record.Sources["dataforseo_keywords"] = evidence
+	}
+	if evidence, err := pg.SEOWorkflowLinks(ctx, tx.Site.ID, scope, record.At); err == nil {
+		record.Sources["captured_internal_links"] = evidence
+	}
+	// Use the existing registration and permission checks for bounded read-only MCP evidence.
+	if s.engine.seoRegistry != nil {
+		if agent, _, err := s.engine.seoRegistry.workflowAgent(ctx, db.SEOTechnicalRole); err == nil {
+			if m, err := pg.SEOMCP(ctx, tx.Site.ID, seoMCPSummaryTool, false); err == nil && m != nil && m.Enabled && m.Approved {
+				if visible, err := pg.SEOMCPVisible(ctx, agent.ID, m.ID, seoMCPToolName(m.Name)); err == nil && visible {
+					mcpCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+					if data, err := s.engine.seoRegistry.readMCPSummary(mcpCtx, m, stage.SEOTaskStage); err == nil {
+						record.Sources["mcp_page_summary"], _ = json.Marshal(map[string]any{"observed_at": time.Now().UTC(),
+							"connection_revision": m.Revision, "data": data})
+					}
+					cancel()
+				}
+			}
+		}
+	}
+	original := wpReleaseCapturedSource(object.Fields)
+	policy, err := tx.ReleasePolicy()
+	if err != nil {
+		return nil, err
+	}
+	record.ReplanReady = record.ReplanReady && original != nil && policy != nil && policy.Enabled && policy.Replan &&
+		policy.ID == g.Policy && policy.Revision == g.PolicyRevision && g.Action != wordpress.RestoreRelease
+	return original, nil
+}
+
+func sustainedSEODecline(windows []db.SEOReleaseSearchWindow) bool {
+	if len(windows) < 2 {
+		return false
+	}
+	recent := windows[0]
+	recentStart, err := time.Parse(time.DateOnly, recent.From)
+	if err != nil {
+		return false
+	}
+	recentEnd, err := time.Parse(time.DateOnly, recent.Through)
+	if err != nil || recentEnd.Sub(recentStart) < 6*24*time.Hour {
+		return false
+	}
+	for _, prior := range windows[1:] {
+		start, firstErr := time.Parse(time.DateOnly, prior.From)
+		end, lastErr := time.Parse(time.DateOnly, prior.Through)
+		if firstErr != nil || lastErr != nil || prior.Property != recent.Property ||
+			end.Sub(start) != recentEnd.Sub(recentStart) || !end.Before(recentStart) ||
+			recentStart.Sub(end) > 7*24*time.Hour {
+			continue
+		}
+		return prior.Impressions >= 200 && prior.Clicks >= 20 &&
+			float64(recent.Impressions) <= float64(prior.Impressions)*0.7 &&
+			float64(recent.Clicks) <= float64(prior.Clicks)*0.7
+	}
+	return false
+}
+
+func wpReleaseCapturedSource(fields wordpress.ReleaseFields) *db.SEOOriginalContent {
+	spans, err := wpBlockSpans(fields.Content)
+	if err != nil || len(spans) == 0 {
+		return nil
+	}
+	content := &db.SEOOriginalContent{Title: fields.Title, Blocks: make([]db.SEOOriginalBlock, 0, len(spans))}
+	for _, span := range spans {
+		parts := wpPlainMarkup.FindStringSubmatch(span.inner)
+		if len(parts) != 4 || parts[1] != parts[3] {
+			return nil
+		}
+		block := db.SEOOriginalBlock{Kind: span.kind, Text: html.UnescapeString(parts[2])}
+		if span.kind == "heading" && (parts[1] == "h2" || parts[1] == "h3") {
+			block.HeadingLevel = int(parts[1][1] - '0')
+		} else if span.kind != "paragraph" || parts[1] != "p" {
+			return nil
+		}
+		content.Blocks = append(content.Blocks, block)
+	}
+	raw, err := json.Marshal(content)
+	if err != nil || len(raw) > 20000 || !wpReleaseOriginal(content, fields) {
+		return nil
+	}
+	return content
+}
+
+func (s *Server) checkSEOReleaseRollback(ctx context.Context, stage db.SEOClaimedWorkflowStage, token string,
+	op *db.SEOReleaseExecution) (bool, error) {
+	tx, err := s.m.pg.BeginSEORelease(ctx, stage.SharedTaskID, stage.Intent, token)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Close()
+	restore, err := tx.TaskRelease(wordpress.RestoreRelease)
+	if err != nil || restore != nil {
+		return restore != nil, err
+	}
+	c, err := tx.Connection("")
+	if errors.Is(err, db.ErrSEOTaskNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if op.Summary.Observed == nil || time.Since(op.Summary.Observed.At) > time.Minute {
+		return false, nil
+	}
+	if !currentWPReleasePilot().matches(c) || c.ID != op.Command.Grant.Connection || c.Revision != op.Command.Grant.ConnectionRevision {
+		return false, nil
+	}
+	client, err := s.wpConnector(c)
+	if err != nil {
+		return false, nil
+	}
+	for range 2 {
+		page, err := client.ProbeReleasedPage(ctx, op.Command.Path, false)
+		if err != nil || page.Status != 200 || page.URL != c.Origin+op.Command.Path || !page.MainFound || !page.BodyEmpty {
+			return false, nil
+		}
+	}
+	return true, nil
+}

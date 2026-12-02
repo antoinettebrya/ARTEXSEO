@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/internal/wordpress"
 	"github.com/google/uuid"
 	"golang.org/x/text/language"
 )
@@ -189,14 +190,15 @@ type SEOContentRun struct {
 	TaskID     string `json:"task_id"`
 	SiteID     string `json:"site_id"`
 	SEOContentRequest
-	TargetURL   string              `json:"target_url"`
-	PageID      string              `json:"target_page_id,omitempty"`
-	PageVersion string              `json:"source_page_version,omitempty"`
-	Original    *SEOOriginalContent `json:"original,omitempty"`
-	Market      string              `json:"market,omitempty"`
-	ContentType string              `json:"content_type"`
-	Action      string              `json:"action"`
-	Policy      SEOAutonomousPolicy `json:"policy"`
+	TargetURL     string              `json:"target_url"`
+	PageID        string              `json:"target_page_id,omitempty"`
+	PageVersion   string              `json:"source_page_version,omitempty"`
+	Original      *SEOOriginalContent `json:"original,omitempty"`
+	Market        string              `json:"market,omitempty"`
+	ContentType   string              `json:"content_type"`
+	Action        string              `json:"action"`
+	Policy        SEOAutonomousPolicy `json:"policy"`
+	ReleasePolicy *SEOReleasePolicy   `json:"release_policy,omitempty"`
 }
 
 const seoUTCDay = "(date_trunc('day',clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')"
@@ -234,6 +236,20 @@ func admitSEOContent(ctx context.Context, tx *sql.Tx, profile SEOSiteProfile, pa
 	}
 	run := &SEOContentRun{ProposalID: uuid.NewString(), SiteID: profile.ID, SEOContentRequest: request,
 		TargetURL: profile.Origin + request.TargetPath, Market: profile.Market, ContentType: "article", Action: action, Policy: *p}
+	releasePolicy, err := readSEOReleasePolicy(ctx, tx, profile.ID)
+	if err != nil {
+		return nil, err
+	}
+	releaseAction := wordpress.PublishDraft
+	if request.Mode == "update" {
+		releaseAction = wordpress.UpdateReleased
+	}
+	if releasePolicy.allows(request.TargetPath, releaseAction) {
+		if err := releasePolicy.currentOwner(ctx, tx); err != nil {
+			return nil, err
+		}
+		run.ReleasePolicy = releasePolicy
+	}
 	record, page, version, err := currentContentPage(ctx, tx, profile.ID, run.TargetPath, run.TargetURL)
 	if err != nil {
 		return nil, err

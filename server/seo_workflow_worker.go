@@ -111,6 +111,18 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 		return db.SEOWorkflowOutput{}, err
 	}
 	failure := func(code string) (db.SEOWorkflowOutput, error) { return db.SEOWorkflowOutput{Error: code}, nil }
+	if stage.Type == db.SEOReleaseStage || stage.Type == db.SEOMonitorStage {
+		if e.seoHostStage == nil {
+			return failure("host_stage_unavailable")
+		}
+		deadline := time.Now().Add(90 * time.Second)
+		if taskDeadline := e.taskDeadline(t); taskDeadline > 0 {
+			deadline = minTime(deadline, time.Unix(taskDeadline, 0))
+		}
+		hostCtx, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		return e.seoHostStage(hostCtx, stage, token)
+	}
 	if stage.Dispatched {
 		return failure("model_delivery_unknown")
 	}

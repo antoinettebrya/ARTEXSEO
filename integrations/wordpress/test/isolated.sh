@@ -57,8 +57,8 @@ docker exec "$prefix-db" healthcheck.sh --connect --innodb_initialized
 docker run -d --name "$prefix-wp" --network "$prefix" -p 127.0.0.1::80 \
   -e WORDPRESS_DB_HOST="$prefix-db" -e WORDPRESS_DB_USER=wordpress -e WORDPRESS_DB_PASSWORD=fixture-db \
   -e WORDPRESS_DB_NAME=wordpress -e WORDPRESS_DB_CHARSET=utf8mb4 \
-  -e "WORDPRESS_CONFIG_EXTRA=define('ARTEXSEO_PILOT_USER_ID', 2);
-require '/var/www/html/wp-content/.artex-fixture-config.php';
+  -e "WORDPRESS_CONFIG_EXTRA=require '/var/www/html/wp-content/.artex-fixture-config.php';
+if (!defined('ARTEXSEO_PILOT_USER_ID')) { define('ARTEXSEO_PILOT_USER_ID', 2); }
 define('ARTEXSEO_BRIDGE_KEY', '$key');
 define('WP_HOME', 'https://$host');
 define('WP_SITEURL', 'https://$host');
@@ -92,6 +92,7 @@ test "$id" = 2
 wp user add-cap "$id" upload_files
 docker cp integrations/wordpress/artexseo-bridge "$prefix-wp:/var/www/html/wp-content/plugins/"
 check PHP_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/artexseo-bridge.php
+check PHP_release_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release.php
 wp plugin activate artexseo-bridge
 wp rewrite structure '/%postname%/'
 docker exec "$prefix-wp" sh -c 'printf "%s\n" "RewriteEngine On" "RewriteBase /" \
@@ -143,7 +144,7 @@ verify_legacy_rest
 export ARTEX_WP_FIXTURE_COMMAND="$fixture/command.json"
 export ARTEX_WP_FIXTURE_REQUIRED=1
 export ARTEX_TEST_REQUIRE_POSTGRES=1
-if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' > "$fixture/go-tests.json"; then
+if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPressR504$' > "$fixture/go-tests.json"; then
   go_result=0
 else
   go_result=$?
@@ -152,3 +153,27 @@ python3 integrations/wordpress/test/go-results.py "$fixture/go-tests.json" "$res
 check V1_Schema python3 integrations/wordpress/test/schema.py --schema v1
 check V2_Schema python3 integrations/wordpress/test/schema.py --schema v2
 check V2_generated_request python3 integrations/wordpress/test/schema.py --schema v2 "$ARTEX_WP_FIXTURE_COMMAND"
+
+# V3 uses a separate dedicated fixture account after the historical contract run.
+wp role create artexseo-release 'ARTEXSEO Release Fixture'
+wp cap add artexseo-release read edit_posts artexseo_release_posts artexseo_update_published_posts
+release_user="$(wp user create fixture-release fixture-release@example.test --role=artexseo-release --porcelain)"
+(set -o noclobber; umask 077; wp user application-password create fixture-release artex-r504 --porcelain > "$fixture/release-password")
+(set -o noclobber; umask 077; wp user application-password create fixture-admin artex-r504-manual-edit --porcelain > "$fixture/release-admin")
+set_bridge_config "define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');
+define('ARTEXSEO_PILOT_USER_ID', $release_user);
+define('ARTEXSEO_BRIDGE_RELEASE_ENABLED', true);
+define('ARTEXSEO_BRIDGE_RELEASE_PATHS', array('/r504-release/', '/r504-workflow/'));
+define('ARTEXSEO_BRIDGE_RELEASE_RESTORE', true);"
+export ARTEX_WP_FIXTURE_RELEASE_PASSWORD="$fixture/release-password"
+export ARTEX_WP_FIXTURE_RELEASE_ADMIN="$fixture/release-admin"
+export ARTEX_WP_FIXTURE_RELEASE_COMMAND="$fixture/release-command.json"
+export ARTEX_WP_FIXTURE_RELEASE_REQUIRED=1
+if go test -json -race -p 1 -count=1 ./server -run '^TestWordPressR504$' > "$fixture/release-tests.json"; then
+  go_result=0
+else
+  go_result=$?
+fi
+python3 integrations/wordpress/test/go-results.py "$fixture/release-tests.json" "$results" "$go_result" v3
+check V3_Schema python3 integrations/wordpress/test/schema.py --schema v3
+check V3_generated_request python3 integrations/wordpress/test/schema.py --schema v3 "$ARTEX_WP_FIXTURE_RELEASE_COMMAND"

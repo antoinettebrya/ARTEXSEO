@@ -1,0 +1,289 @@
+"use client";
+
+import { useState, type FormEvent } from "react";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { t } from "@/i18n";
+import { http } from "@/lib/api";
+
+import { Notice } from "./records";
+import { sitePath, useSEORequest, type SEOSite } from "./session";
+
+type ReleaseSettings = {
+  auto_publish_enabled: boolean;
+  allowed_post_types: string[];
+  allowed_paths: string[];
+  allowed_actions: string[];
+  allowed_statuses: string[];
+  max_daily_publishes: number;
+  max_daily_updates: number;
+  max_daily_operations: number;
+  max_task_tokens: number;
+  max_daily_tokens: number;
+  max_daily_cost: number;
+  require_final_qa: boolean;
+  require_independent_models: boolean;
+  require_readback: boolean;
+  rollback_if_unchanged: boolean;
+  monitor_intervals_hours: number[];
+  auto_replan_enabled: boolean;
+};
+
+type ReleasePolicy = { revision: number; settings: ReleaseSettings };
+
+export interface ReleaseEntry {
+  operation_id: string;
+  task_id: string;
+  action: string;
+  path: string;
+  status: string;
+  reason?: string;
+  grant?: {
+    approval_id: string;
+    approval_version: number;
+    policy_revision: number;
+    expires_at: string;
+    revoked_at?: string;
+  };
+  receipt?: { remote_object_id: number; remote_revision_id: number };
+  readback?: { url: string; fields_hash: string; post_status: string; observed_at: string };
+}
+
+export interface ReleaseMonitorEntry {
+  operation_id: string;
+  hours_after: number;
+  due_at: string;
+  task_id?: string;
+  next_task_id?: string;
+  task_state?: string;
+  observation?: {
+    status: string;
+    observed_at: string;
+    public_page?: { http_status: number; final_url: string; title: string; noindex: boolean; sitemap: string };
+  };
+}
+
+interface ReleaseWorkspace {
+  policy: ReleasePolicy | null;
+  can_manage: boolean;
+  pilot_configured: boolean;
+  releases: ReleaseEntry[];
+  monitoring: ReleaseMonitorEntry[];
+}
+
+const releaseActions = ["publish_owned_draft", "update_published_post"];
+const releasePath = /^\/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?\/?$/;
+const defaults: ReleaseSettings = {
+  auto_publish_enabled: false,
+  allowed_post_types: ["post"], allowed_paths: [], allowed_actions: ["publish_owned_draft"], allowed_statuses: ["publish"],
+  max_daily_publishes: 1, max_daily_updates: 1, max_daily_operations: 3, max_task_tokens: 200000, max_daily_tokens: 300000,
+  max_daily_cost: 1000000, require_final_qa: true, require_independent_models: true, require_readback: true,
+  rollback_if_unchanged: false, monitor_intervals_hours: [24, 168, 672], auto_replan_enabled: false,
+};
+
+const limits = [
+  ["max_daily_publishes", "Daily publish limit", 0, 120],
+  ["max_daily_updates", "Daily update limit", 0, 120],
+  ["max_daily_operations", "Daily WordPress operation limit", 1, 120],
+  ["max_task_tokens", "Task token limit", 2048, 300000],
+  ["max_daily_tokens", "Daily token limit", 2048, 10000000],
+] as const;
+
+function ReleasePolicyForm({ policy, paths, working, onSave }: {
+  policy: ReleasePolicy | null; paths: string[]; working: boolean; onSave: (settings: ReleaseSettings) => void;
+}) {
+  const [settings, setSettings] = useState<ReleaseSettings>(policy?.settings.auto_publish_enabled ? policy.settings : defaults);
+  const updates = settings.allowed_actions.includes("update_published_post");
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    onSave({
+      ...settings,
+      rollback_if_unchanged: updates && settings.rollback_if_unchanged,
+      auto_replan_enabled: updates && settings.auto_replan_enabled,
+    });
+  }
+  return (
+    <form onSubmit={submit} className="space-y-4">
+      <label className="flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={settings.auto_publish_enabled}
+          onChange={(event) => setSettings({ ...settings, auto_publish_enabled: event.target.checked })} />
+        {t("Enable automatic WordPress release")}
+      </label>
+      {settings.auto_publish_enabled && <>
+        <p className="text-sm text-muted-foreground">{t("Posts only. Independent final QA and readback are required.")}</p>
+        <fieldset className="space-y-2">
+          <legend className="text-sm font-medium">{t("Approved paths")}</legend>
+          <div className="flex flex-wrap gap-3">
+            {paths.filter((path) => path.length <= 161 && releasePath.test(path)).map((path) => (
+              <label key={path} className="flex items-center gap-2 break-all text-sm">
+                <input type="checkbox" checked={settings.allowed_paths.includes(path)} onChange={(event) => setSettings({
+                  ...settings, allowed_paths: event.target.checked ? [...settings.allowed_paths, path] : settings.allowed_paths.filter((item) => item !== path),
+                })} />{path}
+              </label>
+            ))}
+          </div>
+        </fieldset>
+        <fieldset className="space-y-2">
+          <legend className="text-sm font-medium">{t("Allowed actions")}</legend>
+          <div className="flex flex-wrap gap-3">
+            {releaseActions.map((action) => (
+              <label key={action} className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={settings.allowed_actions.includes(action)} onChange={(event) => setSettings({
+                  ...settings, allowed_actions: event.target.checked ? [...settings.allowed_actions, action] : settings.allowed_actions.filter((item) => item !== action),
+                })} />{t(action)}
+              </label>
+            ))}
+          </div>
+        </fieldset>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {limits.map(([key, label, min, max]) => (
+            <label key={key} className="space-y-1 text-sm">{t(label)}
+              <Input required type="number" min={min} max={max} value={settings[key]}
+                onChange={(event) => setSettings({ ...settings, [key]: Number(event.target.value) })} />
+            </label>
+          ))}
+          <label className="space-y-1 text-sm">{t("Daily model cost limit (EUR)")}
+            <Input required type="number" min={0.000001} max={1000} step={0.000001} value={settings.max_daily_cost / 1000000}
+              onChange={(event) => setSettings({ ...settings, max_daily_cost: Math.round(Number(event.target.value) * 1000000) })} />
+          </label>
+        </div>
+        <fieldset className="space-y-2">
+          <legend className="text-sm font-medium">{t("Monitoring intervals")}</legend>
+          <div className="flex flex-wrap gap-3">
+            {[24, 168, 672].map((hours) => (
+              <label key={hours} className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={settings.monitor_intervals_hours.includes(hours)} onChange={(event) => setSettings({
+                  ...settings, monitor_intervals_hours: event.target.checked
+                    ? [...settings.monitor_intervals_hours, hours] : settings.monitor_intervals_hours.filter((item) => item !== hours),
+                })} />{t("{hours} hours after release", { hours })}
+              </label>
+            ))}
+          </div>
+        </fieldset>
+        {updates && <div className="space-y-2">
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={settings.rollback_if_unchanged}
+              onChange={(event) => setSettings({ ...settings, rollback_if_unchanged: event.target.checked })} />{t("Allow conditional restoration")}
+          </label>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={settings.auto_replan_enabled}
+              onChange={(event) => setSettings({ ...settings, auto_replan_enabled: event.target.checked })} />{t("Replan from sustained search decline")}
+          </label>
+        </div>}
+      </>}
+      <Button type="submit" disabled={working} size="sm">{t("Save release policy")}</Button>
+    </form>
+  );
+}
+
+export function ReleaseHistory({ releases, monitoring, origin, onAction, working }: {
+  releases: ReleaseEntry[]; monitoring: ReleaseMonitorEntry[]; origin: string;
+  onAction?: (id: string, action: "revoke" | "reconcile") => void; working?: boolean;
+}) {
+  if (!releases.length && !monitoring.length) return null;
+  return (
+    <div className="space-y-4">
+      {releases.length > 0 && <section className="space-y-2">
+        <h3 className="text-sm font-medium">{t("Release history")}</h3>
+        <ul className="space-y-2">
+          {releases.map((release) => {
+            const unresolved = release.status === "dispatch" || release.status === "delivery_unknown" || release.status === "readback_pending";
+            const finalURL = release.readback?.post_status === "publish" && release.readback.url === origin + release.path ? release.readback.url : "";
+            return <li key={release.operation_id} className="space-y-2 rounded border p-3 text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <code className="break-all">{release.path}</code><span>{t(release.action)}</span>
+                <Badge variant="outline">{t(release.status)}</Badge>
+                {release.grant?.revoked_at && <Badge variant="outline">{t("Revoked")}</Badge>}
+              </div>
+              <p className="break-all text-xs text-muted-foreground">{release.operation_id}</p>
+              {release.reason && <p className="break-words text-muted-foreground">{t(release.reason)}</p>}
+              {release.grant && <p className="break-words text-xs">
+                {t("Policy revision {revision}", { revision: release.grant.policy_revision })} · {release.grant.approval_id} / {release.grant.approval_version}
+              </p>}
+              {release.receipt && <p>
+                {t("Post ID")} {release.receipt.remote_object_id} · {t("Remote revision")} {release.receipt.remote_revision_id}
+              </p>}
+              {release.readback && <p className="break-all text-xs">{t("Independent readback")} · {release.readback.fields_hash}</p>}
+              {finalURL && <a className="break-all underline" href={finalURL} target="_blank" rel="noopener noreferrer">{finalURL}</a>}
+              {onAction && unresolved && <div className="flex flex-wrap gap-2">
+                <Button variant="outline" size="sm" disabled={working} onClick={() => onAction(release.operation_id, "reconcile")}>{t("Reconcile release")}</Button>
+                {!release.grant?.revoked_at && !release.receipt && <Button variant="outline" size="sm" disabled={working}
+                  onClick={() => onAction(release.operation_id, "revoke")}>{t("Revoke release authorization")}</Button>}
+              </div>}
+            </li>;
+          })}
+        </ul>
+      </section>}
+      {monitoring.length > 0 && <section className="space-y-2">
+        <h3 className="text-sm font-medium">{t("Release monitoring")}</h3>
+        <ul className="space-y-2 text-sm">
+          {monitoring.map((item) => (
+            <li key={item.operation_id + "-" + item.hours_after} className="space-y-1 rounded border p-2">
+              <div className="flex flex-wrap gap-x-2">
+                <span>{item.hours_after ? t("{hours} hours after release", { hours: item.hours_after }) : t("Immediate check")}</span>
+                <time dateTime={item.due_at}>{new Date(item.due_at).toLocaleString()}</time>
+                <Badge variant="outline">{t(item.observation?.status || item.task_state || "pending")}</Badge>
+              </div>
+              {item.observation?.public_page && <p className="break-all text-xs text-muted-foreground">
+                HTTP {item.observation.public_page.http_status || "—"} · {item.observation.public_page.title || item.observation.public_page.final_url}
+              </p>}
+              {item.next_task_id && <p className="break-all text-xs">{t("Follow-up SEO task")} · {item.next_task_id}</p>}
+            </li>
+          ))}
+        </ul>
+      </section>}
+    </div>
+  );
+}
+
+export function AutonomousRelease({ site }: { site: SEOSite }) {
+  const url = sitePath(site.id) + "/autonomous";
+  const [request, setRequest] = useState(0);
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState("");
+  const result = useSEORequest<ReleaseWorkspace>(url + "/releases", request);
+  const view = result?.value;
+
+  async function apply(path: string, method: string, data?: object) {
+    setWorking(true);
+    setError("");
+    try {
+      await http(url + path, { method, body: data ? JSON.stringify(data) : undefined });
+      setRequest((value) => value + 1);
+    } catch (problem) {
+      setError(problem instanceof Error ? problem.message : String(problem));
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader><CardTitle>{t("Autonomous WordPress release")}</CardTitle></CardHeader>
+      <CardContent className="space-y-4">
+        {error && <Notice error>{t(error)}</Notice>}
+        {!view && <Notice error={Boolean(result?.error)}>{result?.error ?? t("Loading SEO records…")}</Notice>}
+        {view && <>
+          <div className="flex flex-wrap items-center gap-3">
+            <Badge variant="outline">{t(view.pilot_configured ? "Site pilot authorized" : "wrt30_blocked")}</Badge>
+            {view.policy && <Badge variant="outline">
+              {t("Policy revision {revision}", { revision: view.policy.revision })} · {t(view.policy.settings.auto_publish_enabled ? "Enabled" : "Disabled")}
+            </Badge>}
+            <Button variant="outline" size="sm" disabled={working} onClick={() => setRequest((value) => value + 1)}>{t("Refresh")}</Button>
+          </div>
+          {view.can_manage && <ReleasePolicyForm key={view.policy?.revision ?? 0} policy={view.policy} paths={site.paths} working={working}
+            onSave={(settings) => void apply("/release-policy", "PUT", { expected_revision: view.policy?.revision ?? 0, settings })} />}
+          {view.can_manage && view.policy?.settings.auto_publish_enabled && <Button variant="destructive" size="sm" disabled={working}
+            onClick={() => void apply("/release-policy", "PUT", {
+              expected_revision: view.policy?.revision ?? 0, settings: { auto_publish_enabled: false },
+            })}>{t("Disable automatic release")}</Button>}
+          <ReleaseHistory releases={view.releases} monitoring={view.monitoring} origin={site.origin} working={working}
+            onAction={view.can_manage ? (id, action) => void apply("/releases/" + id + "/" + action, "POST") : undefined} />
+        </>}
+      </CardContent>
+    </Card>
+  );
+}

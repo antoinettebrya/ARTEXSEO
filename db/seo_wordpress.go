@@ -225,6 +225,19 @@ WHERE site_id=$1 AND connection_id=$2 AND source_path=$3 AND object_type IN ('po
 // RememberObject records an immutable mapping and version. No raw remote
 // fields or credentials are surfaced from this ledger.
 func (x *SEOBridgeTx) RememberObject(c SEOBridgeConnection, object SEOBridgeObject, remote wordpress.Object, revision int64) error {
+	if err := x.rememberObjectMapping(c, object); err != nil || remote.Version() == "" {
+		return err
+	}
+	record, _ := json.Marshal(map[string]string{"remote_version": remote.Version(), "status": remote.Status,
+		"fields_hash": wordpress.FieldsHash(remote.Values())})
+	_, err := x.q.ExecContext(x.ctx, `INSERT INTO seo.cms_object_versions
+(site_id,connection_id,object_type,remote_object_id,remote_version,remote_modified_gmt,remote_revision_id,observed_at,record)
+VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,0),clock_timestamp(),$8) ON CONFLICT DO NOTHING`, c.Site, c.ID, object.Kind,
+		object.ID, wordpress.Digest([]string{remote.Version(), wordpress.FieldsHash(remote.Values())}), remote.Modified, revision, string(record))
+	return err
+}
+
+func (x *SEOBridgeTx) rememberObjectMapping(c SEOBridgeConnection, object SEOBridgeObject) error {
 	_, err := x.q.ExecContext(x.ctx, `INSERT INTO seo.cms_objects
 (site_id,connection_id,remote_identity,object_type,remote_object_id,source_path,page_id,created_at)
 VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,''),clock_timestamp()) ON CONFLICT DO NOTHING`,
@@ -238,15 +251,6 @@ WHERE (site_id,connection_id,object_type,remote_object_id)=($1,$2,$3,$4)`, c.Sit
 	if errors.Is(err, sql.ErrNoRows) || err == nil && path != object.Path {
 		return ErrSEOBridgeState
 	}
-	if err != nil || remote.Version() == "" {
-		return err
-	}
-	record, _ := json.Marshal(map[string]string{"remote_version": remote.Version(), "status": remote.Status,
-		"fields_hash": wordpress.FieldsHash(remote.Values())})
-	_, err = x.q.ExecContext(x.ctx, `INSERT INTO seo.cms_object_versions
-(site_id,connection_id,object_type,remote_object_id,remote_version,remote_modified_gmt,remote_revision_id,observed_at,record)
-VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,0),clock_timestamp(),$8) ON CONFLICT DO NOTHING`, c.Site, c.ID, object.Kind,
-		object.ID, wordpress.Digest([]string{remote.Version(), wordpress.FieldsHash(remote.Values())}), remote.Modified, revision, string(record))
 	return err
 }
 

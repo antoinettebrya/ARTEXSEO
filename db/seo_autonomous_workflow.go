@@ -551,6 +551,13 @@ func advanceSEOContent(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, sta
 		} else if err != nil {
 			return nil, err
 		}
+		if w.content.ReleasePolicy != nil {
+			spec := workflowSystemStage(SEOReleaseStage, SEOWordPressRole, "Verify approved content and execute the site release policy",
+				[]string{w.content.TargetPath}, w.generation, []string{stage.Key})
+			spec.ContractVersion, spec.TokenBudget = seoHostStageContract, 0
+			return nil, insertSEOWorkflowStage(ctx, tx, w.site, w.task, w.shared, w.exploration, 0,
+				SEOReleaseStage, w.generation, 1, spec, SEOModelSnapshot{})
+		}
 		return closeSEOWorkflow(ctx, tx, w, "done", "")
 	}
 	next, deps := "review", []string{stage.Key}

@@ -61,3 +61,5 @@ GitHub Actions 的 `wordpress` 作业调用 `integrations/wordpress/test/isolate
 R4-02 本地以 CI 必需模式运行同一脚本，共 21 项 PASS、0 项 FAIL、0 项 SKIPPED。远端结论以对应提交的 Actions 运行记录为准。
 
 WRT-30 保持 **BLOCKED**，待获得专用测试站和明确授权。R4-01 与 R4-02 的外部站点写入次数为 **0**。R4-03 的试点条件、最小权限、操作流程和证据格式见 [外部试点手册](R4_03_EXTERNAL_PILOT.md)。
+
+R5-04 追加 Bridge V3 发布、回执和独立回读，以及专用账号、机器发布授权与站点策略。完整 R5-05 验收与 WRT-30 外部试点各自保留证据。 [R5-04 协议与权限](R5_04_AUTONOMOUS_RELEASE.md)
