@@ -62,4 +62,6 @@ R4-02 本地以 CI 必需模式运行同一脚本，共 21 项 PASS、0 项 FAIL
 
 WRT-30 保持 **BLOCKED**，待获得专用测试站和明确授权。R4-01 与 R4-02 的外部站点写入次数为 **0**。R4-03 的试点条件、最小权限、操作流程和证据格式见 [外部试点手册](R4_03_EXTERNAL_PILOT.md)。
 
-R5-04 追加 Bridge V3 发布、回执和独立回读，以及专用账号、机器发布授权与站点策略。完整 R5-05 验收与 WRT-30 外部试点各自保留证据。 [R5-04 协议与权限](R5_04_AUTONOMOUS_RELEASE.md)
+R5-04 追加 Bridge V3 发布、回执和独立回读，以及专用账号、机器发布授权与站点策略。 [R5-04 协议与权限](R5_04_AUTONOMOUS_RELEASE.md)
+
+R5-05 在固定的 WordPress、PHP、MariaDB 和 PostgreSQL 隔离环境通过真实草稿创建、发布、同对象正文更新、独立回读、丢失响应对账及人工编辑冲突验收。原 `wordpress` 作业同时要求 V2、V3 和双尺寸 Chromium 用例取得实际结果。写入计数来自远端事务回执及两次隔离原生 REST 编辑。WRT-30 保持 **BLOCKED**，外部写入 **0 次**。 [R5-05 验收记录](R5_05_ACCEPTANCE.md)
