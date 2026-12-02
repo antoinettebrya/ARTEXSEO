@@ -70,7 +70,7 @@ func (x *SEOReleaseTx) ReleaseAuthority(action string) (*SEOAutonomousApproval, 
 	if err != nil {
 		return nil, nil, err
 	}
-	if current == nil || current.ID != p.ID || current.Revision != p.Revision {
+	if !current.Authorizes(p) {
 		return nil, nil, ErrSEOReleaseAuthority
 	}
 	if err := p.currentOwner(x.ctx, x.q); err != nil {
@@ -139,17 +139,25 @@ type SEOReleaseObservation struct {
 	FeaturedMedia *int64    `json:"featured_media,omitempty"`
 }
 
+// Applies to queries which join an operation or run's exact immutable policy
+// as bound. Every subsequent authority change ends that authorization.
+const seoLaterReleaseAuthority = `later.site_id=bound.site_id AND later.revision>bound.revision
+ AND (later.id,COALESCE(later.authority_revision,later.revision)) <>
+     (bound.id,COALESCE(bound.authority_revision,bound.revision))`
+
 const seoReleaseSelect = `SELECT op.payload,op.fence_hash,op.before_fields,
 COALESCE(event.record,'{}'::jsonb),LEAST(revoked.revoked_at,policy.revoked_at),send.started_at,send.window_end,recovery.record
-FROM seo.release_operations op LEFT JOIN seo.release_revocations revoked
+FROM seo.release_operations op
+JOIN seo.release_policy_versions bound ON (bound.site_id,bound.id,bound.revision)=(op.site_id,op.policy_id,op.policy_revision)
+LEFT JOIN seo.release_revocations revoked
 ON (revoked.site_id,revoked.operation_id)=(op.site_id,op.id)
 LEFT JOIN seo.release_send_evidence send ON (send.site_id,send.operation_id)=(op.site_id,op.id)
 LEFT JOIN LATERAL (` + seoHostRecoverySelect + `
  WHERE stage.site_id=op.site_id AND stage.seo_task_id=op.task_id AND stage.stage_type='release' AND stage.current_attempt
 ) recovery ON true
 LEFT JOIN LATERAL (
-    SELECT min(created_at) AS revoked_at FROM seo.release_policy_versions
-    WHERE site_id=op.site_id AND revision>op.policy_revision
+    SELECT min(later.created_at) AS revoked_at FROM seo.release_policy_versions later
+    WHERE ` + seoLaterReleaseAuthority + `
 ) policy ON true
 LEFT JOIN LATERAL (
     SELECT record FROM seo.release_execution_events WHERE (site_id,operation_id)=(op.site_id,op.id)

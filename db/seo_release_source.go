@@ -83,15 +83,15 @@ JOIN seo.cms_connections c ON (c.site_id,c.id,c.revision)=(r.site_id,r.connectio
  AND c.status='verified' AND c.is_current AND c.bridge_v2 AND c.canonical_origin=site.origin
 JOIN seo.cms_capabilities cap ON (cap.site_id,cap.connection_id,cap.revision)=(r.site_id,r.connection_id,r.connection_revision)
 JOIN seo.autonomous_policy_versions aut ON (aut.site_id,aut.id,aut.revision)=(source.site_id,source.policy_id,source.policy_revision)
-JOIN seo.release_policy_versions rel ON rel.site_id=r.site_id AND rel.id::text=source.record#>>'{release_policy,policy_id}'
- AND rel.revision=(source.record#>>'{release_policy,revision}')::integer
-JOIN seo.site_memberships member ON (member.site_id,member.account_id,member.revision)=(rel.site_id,rel.actor_id,rel.membership_revision)
+JOIN seo.release_policy_versions bound ON bound.site_id=r.site_id AND bound.id::text=source.record#>>'{release_policy,policy_id}'
+ AND bound.revision=(source.record#>>'{release_policy,revision}')::integer
+JOIN seo.site_memberships member ON (member.site_id,member.account_id,member.revision)=(bound.site_id,bound.actor_id,bound.membership_revision)
  AND member.role='site_owner' AND member.revoked_at IS NULL
 JOIN seo.accounts acct ON acct.id=member.account_id AND acct.status='active'
 WHERE a.expires_at>statement_timestamp() AND aut.enabled
  AND NOT EXISTS (SELECT 1 FROM seo.autonomous_approval_revocations v WHERE (v.site_id,v.approval_id)=(r.site_id,r.approval_id))
  AND NOT EXISTS (SELECT 1 FROM seo.autonomous_policy_versions n WHERE n.site_id=aut.site_id AND n.revision>aut.revision)
- AND NOT EXISTS (SELECT 1 FROM seo.release_policy_versions n WHERE n.site_id=rel.site_id AND n.revision>rel.revision)
+ AND NOT EXISTS (SELECT 1 FROM seo.release_policy_versions later WHERE ` + seoLaterReleaseAuthority + `)
  AND NOT EXISTS (SELECT 1 FROM seo.tasks next WHERE next.site_id=r.site_id AND next.idempotency_key='wordpress-source-'||r.task_id)
  AND (SELECT count(*) FROM seo.autonomous_approvals used WHERE used.site_id=r.site_id AND used.issued_at>=` + seoUTCDay + `)
       < (aut.settings->>'max_daily_operations')::integer`

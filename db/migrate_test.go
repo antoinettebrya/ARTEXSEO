@@ -142,7 +142,8 @@ func assertEmbeddedApplied(t *testing.T, d *DB) []appliedMigration {
 		{11, "0011_traffic_tamper_hooks.sql"}, {12, "0012_lesson_withdrawn.sql"},
 		{13, "0013_lesson_evidence_history.sql"}, {14, "0014_bedrock_gateway_profiles.sql"},
 		{15, "0015_chat_bridges.sql"}, {25, "0025_seo_llm_profiles.sql"}, {26, "0026_seo_task_domain.sql"},
-		{27, "0027_seo_profile_versions_immutable.sql"}, {28, "0028_llm_profile_image_capabilities.sql"}}
+		{27, "0027_seo_profile_versions_immutable.sql"}, {28, "0028_llm_profile_image_capabilities.sql"},
+		{29, "0029_llm_profile_optional_image_price.sql"}}
 	if len(applied) != len(want) {
 		t.Fatalf("schema_migrations = %+v, want the %d shipped migrations", applied, len(want))
 	}

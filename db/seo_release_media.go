@@ -160,6 +160,7 @@ type SEOImageProgress struct {
 	AssetID      string `json:"asset_id,omitempty"`
 	Alt          string `json:"alt,omitempty"`
 	Reserved     bool   `json:"reserved"`
+	PriceKnown   bool   `json:"price_known"`
 	CostMicros   int64  `json:"cost_micros"`
 	AttachmentID int64  `json:"attachment_id,omitempty"`
 }
@@ -167,7 +168,7 @@ type SEOImageProgress struct {
 func (x *SEOBridgeTx) proposalImageProgress(run *SEOContentRun) ([]SEOImageProgress, error) {
 	rows, err := x.q.QueryContext(x.ctx, `SELECT a.plan_id,a.kind,a.generation,a.attempt,
 COALESCE(r.status,'pending'),COALESCE(a.asset_id::text,r.detail->>'asset_id',''),
-COALESCE(r.detail->>'alt',''),COALESCE(r.status='unknown',true),
+COALESCE(r.detail->>'alt',''),COALESCE(r.status='unknown',true),a.reserved_micros>0,
 COALESCE(r.charged_micros,a.reserved_micros),COALESCE((m.record->>'attachment_id')::bigint,0)
 FROM seo.image_attempts a LEFT JOIN seo.image_attempt_results r ON r.attempt_id=a.id
 LEFT JOIN seo.image_media_receipts m ON (m.site_id,m.task_id,m.asset_id)=(a.site_id,a.task_id,a.asset_id)
@@ -180,7 +181,7 @@ WHERE (a.site_id,a.task_id)=($1,$2) ORDER BY a.started_at,a.id`, run.SiteID, run
 	for rows.Next() {
 		var item SEOImageProgress
 		if err := rows.Scan(&item.PlanID, &item.Kind, &item.Generation, &item.Attempt, &item.Status,
-			&item.AssetID, &item.Alt, &item.Reserved, &item.CostMicros, &item.AttachmentID); err != nil {
+			&item.AssetID, &item.Alt, &item.Reserved, &item.PriceKnown, &item.CostMicros, &item.AttachmentID); err != nil {
 			return nil, err
 		}
 		result = append(result, item)

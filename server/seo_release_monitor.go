@@ -239,7 +239,7 @@ func (s *Server) collectSEOReleaseMonitor(ctx context.Context, tx *db.SEOBridgeT
 		return nil, err
 	}
 	record.ReplanReady = record.ReplanReady && original != nil && policy != nil && policy.Enabled && policy.Replan &&
-		policy.ID == g.Policy && policy.Revision == g.PolicyRevision && g.Action != wordpress.RestoreRelease
+		policy.ID == g.Policy && op.Summary.Grant.Revoked == nil && g.Action != wordpress.RestoreRelease
 	return original, nil
 }
 

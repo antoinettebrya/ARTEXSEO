@@ -37,7 +37,7 @@ func buildSEOImageManifest(ctx context.Context, tx *sql.Tx, run *SEOContentRun, 
 	if err != nil {
 		return nil, err
 	}
-	if current == nil || current.ID != run.ReleasePolicy.ID || current.Revision != run.ReleasePolicy.Revision {
+	if !current.Authorizes(run.ReleasePolicy) {
 		return nil, ErrSEOAutonomousConflict
 	}
 	if err := current.currentOwner(ctx, tx); err != nil {

@@ -10,6 +10,7 @@ export interface SEOImagePolicy {
   usage?: "" | "informative" | "decorative";
   purpose_guidance?: string;
   max_attempts: number;
+  retry_unknown?: boolean;
   max_task_cost: number;
   max_daily_cost: number;
 }
@@ -36,8 +37,9 @@ const budgets = [
   ["max_daily_cost", "每日配图及视觉审核预算（欧元）"],
 ] as const;
 
-export function ImagePolicyFields({ policy, onChange }: {
+export function ImagePolicyFields({ policy, blocksAICost, onChange }: {
   policy?: SEOImagePolicy;
+  blocksAICost: boolean;
   onChange: (policy?: SEOImagePolicy) => void;
 }) {
   return (
@@ -55,13 +57,18 @@ export function ImagePolicyFields({ policy, onChange }: {
                 onChange={(event) => onChange({ ...policy, [key]: Number(event.target.value) })} />
             </label>
           ))}
-          {budgets.map(([key, label]) => (
+          {blocksAICost && budgets.map(([key, label]) => (
             <label key={key} className="space-y-1 text-sm">{label}
               <Input required type="number" min={0.000001} max={1000} step={0.000001} value={policy[key] / 1000000}
                 onChange={(event) => onChange({ ...policy, [key]: Math.round(Number(event.target.value) * 1000000) })} />
             </label>
           ))}
         </div>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={policy.retry_unknown ?? false}
+            onChange={(event) => onChange({ ...policy, retry_unknown: event.target.checked })} />
+          允许在生图或视觉审核结果未知时再次尝试，可能重复计费
+        </label>
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={policy.allow_featured} onChange={(event) => onChange({ ...policy, allow_featured: event.target.checked })} />
           允许设置特色图片

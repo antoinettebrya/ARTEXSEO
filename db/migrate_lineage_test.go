@@ -87,11 +87,11 @@ func TestRebuildMigrationLineagesPreserveExistingReceipts(t *testing.T) {
 			var expected []int
 			switch lineage {
 			case "r1":
-				expected = []int{26, 27, 28}
+				expected = []int{26, 27, 28, 29}
 			case "r2":
-				expected = []int{27, 28}
+				expected = []int{27, 28, 29}
 			case "main":
-				expected = []int{25, 26, 27, 28}
+				expected = []int{25, 26, 27, 28, 29}
 			}
 			if len(got) != len(history)+len(expected) {
 				t.Fatalf("migration receipts changed unexpectedly on %s: %d vs %d+%d", lineage, len(got), len(history), len(expected))

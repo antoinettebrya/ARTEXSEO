@@ -353,7 +353,7 @@ function ProfileSheet({
   const [poolExclude, setPoolExclude] = React.useState(false);
   const [imageGeneration, setImageGeneration] = React.useState(false);
   const [visionInput, setVisionInput] = React.useState(false);
-  const [imagePrice, setImagePrice] = React.useState("0");
+  const [imagePrice, setImagePrice] = React.useState("");
   const canGenerateImages = format === "openai" && imageGeneration;
   const [streaming, setStreaming] = React.useState(true); // true = streaming (default); false = non-streaming
   const [maxTokens, setMaxTokens] = React.useState("0"); // per-reply output cap; 0 = not sent
@@ -398,7 +398,7 @@ function ProfileSheet({
     setPoolExclude(profile?.pool_exclude ?? false);
     setImageGeneration(profile?.image_generation ?? false);
     setVisionInput(profile?.vision_input ?? false);
-    setImagePrice(String((profile?.price_image_micros ?? 0) / 1_000_000));
+    setImagePrice(profile?.price_image_micros ? String(profile.price_image_micros / 1_000_000) : "");
     setStreaming(profile?.streaming ?? true);
     setMaxTokens(String(profile?.max_tokens ?? 0));
     setMaxTokensField(fromStore(profile?.max_tokens_field));
@@ -486,7 +486,7 @@ function ProfileSheet({
       return;
     }
     const imagePriceMicros = Math.round(Number(imagePrice) * 1_000_000);
-    if (canGenerateImages && (!Number.isFinite(imagePriceMicros) || imagePriceMicros <= 0 || imagePriceMicros > 100_000_000)) {
+    if (canGenerateImages && (!Number.isFinite(imagePriceMicros) || imagePriceMicros < 0 || imagePriceMicros > 100_000_000)) {
       toast.error("请输入有效的单张图片费用（欧元）");
       return;
     }
@@ -614,8 +614,9 @@ function ProfileSheet({
               </div>
               {canGenerateImages ? (
                 <div className="grid gap-2">
-                  <Label htmlFor="p-image-price">单张图片费用（欧元）</Label>
-                  <Input id="p-image-price" type="number" min="0.000001" max="100" step="0.000001" value={imagePrice} onChange={(e) => setImagePrice(e.target.value)} />
+                  <Label htmlFor="p-image-price">单张图片估算费用（欧元，可选）</Label>
+                  <Input id="p-image-price" type="number" min="0" max="100" step="0.000001" placeholder="未知"
+                    value={imagePrice} onChange={(e) => setImagePrice(e.target.value)} />
                 </div>
               ) : (
                 <div className="flex items-center justify-between gap-4">

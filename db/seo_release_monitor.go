@@ -95,9 +95,10 @@ CROSS JOIN LATERAL (
  WHEN obs.replan_ready AND next.task_id IS NULL AND COALESCE(run.revision,0)<=obs.revision
      AND run.stopped IS NOT TRUE AND source_task.status='done'
      AND NOT source_task.paused AND source_task.deleted_at IS NULL AND source_task.archived_at IS NULL
-     AND EXISTS (SELECT 1 FROM seo.release_policy_versions p WHERE p.site_id=s.site_id AND p.id=op.policy_id
-         AND p.revision=op.policy_revision AND NOT EXISTS (
-           SELECT 1 FROM seo.release_policy_versions later WHERE later.site_id=p.site_id AND later.revision>p.revision
+     AND EXISTS (SELECT 1 FROM seo.release_policy_versions bound
+         WHERE (bound.site_id,bound.id,bound.revision)=(op.site_id,op.policy_id,op.policy_revision)
+         AND NOT EXISTS (
+           SELECT 1 FROM seo.release_policy_versions later WHERE ` + seoLaterReleaseAuthority + `
          ))
  THEN CASE WHEN obs.fresh THEN obs.revision
            WHEN wait.waited_for_quota AND wait.next_attempt_at<=statement_timestamp() THEN obs.revision+1 END
@@ -201,8 +202,8 @@ func verifySEOMonitorAdmission(ctx context.Context, q *sql.Tx, s *SEOReleaseMoni
 		return err
 	}
 	g := op.Command.Grant
-	if p == nil || !p.Replan || !p.allows(s.Path, wordpress.UpdateReleased) || p.Revision != g.PolicyRevision || p.ID != g.Policy ||
-		op.Command.Grant.Action == wordpress.RestoreRelease {
+	if p == nil || !p.Replan || !p.allows(s.Path, wordpress.UpdateReleased) || p.ID != g.Policy ||
+		op.Summary.Grant.Revoked != nil || g.Action == wordpress.RestoreRelease {
 		return ErrSEOReleaseAuthority
 	}
 	if err := p.currentOwner(ctx, q); err != nil {

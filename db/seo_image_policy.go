@@ -22,11 +22,12 @@ type SEOImagePolicy struct {
 	Usage         string `json:"usage,omitempty"`
 	PurposeGuide  string `json:"purpose_guidance,omitempty"`
 	MaxAttempts   int    `json:"max_attempts"`
+	RetryUnknown  bool   `json:"retry_unknown,omitempty"`
 	TaskCost      int64  `json:"max_task_cost"`
 	DailyCost     int64  `json:"max_daily_cost"`
 }
 
-func (p *SEOImagePolicy) valid() bool {
+func (p *SEOImagePolicy) valid(blocksCost bool) bool {
 	if p == nil {
 		return true
 	}
@@ -39,8 +40,9 @@ func (p *SEOImagePolicy) valid() bool {
 		(p.Usage == "" || p.Usage == "informative" || p.Usage == "decorative") &&
 		utf8.ValidString(p.PurposeGuide) && utf8.RuneCountInString(p.PurposeGuide) <= 240 &&
 		!strings.ContainsFunc(p.PurposeGuide, unicode.IsControl) &&
-		p.MaxAttempts >= 1 && p.MaxAttempts <= 3 && p.TaskCost >= 1 &&
-		p.DailyCost >= p.TaskCost && p.DailyCost <= 1000000000
+		p.MaxAttempts >= 1 && p.MaxAttempts <= 3 &&
+		p.TaskCost >= 0 && p.TaskCost <= 1000000000 && p.DailyCost >= 0 && p.DailyCost <= 1000000000 &&
+		(!blocksCost || p.TaskCost > 0 && p.DailyCost >= p.TaskCost)
 }
 
 func (r *SEOContentRun) HasImagePlan() bool {

@@ -26,6 +26,7 @@ type ReleaseSettings = {
   max_task_tokens: number;
   max_daily_tokens: number;
   max_daily_cost: number;
+  ai_cost_mode?: "quality_completion" | "budget_limited";
   require_final_qa: boolean;
   require_independent_models: boolean;
   require_readback: boolean;
@@ -110,7 +111,7 @@ const defaults: ReleaseSettings = {
   auto_publish_enabled: false,
   allowed_post_types: ["post"], allowed_paths: [], allowed_actions: ["publish_owned_draft"], allowed_statuses: ["publish"],
   max_daily_publishes: 1, max_daily_updates: 1, max_daily_operations: 3, max_task_tokens: 200000, max_daily_tokens: 300000,
-  max_daily_cost: 1000000, require_final_qa: true, require_independent_models: true, require_readback: true,
+  max_daily_cost: 1000000, ai_cost_mode: "quality_completion", require_final_qa: true, require_independent_models: true, require_readback: true,
   rollback_if_unchanged: false, monitor_intervals_hours: [24, 168, 672], auto_replan_enabled: false,
 };
 
@@ -130,6 +131,7 @@ function ReleasePolicyForm({ policy, paths, working, onSave }: {
     return { ...policy.settings, monitor_intervals_hours: policy.settings.monitor_intervals_hours ?? [] };
   });
   const updates = settings.allowed_actions.includes("update_published_post");
+  const blocksAICost = settings.ai_cost_mode === "budget_limited";
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     onSave({
@@ -171,6 +173,20 @@ function ReleasePolicyForm({ policy, paths, working, onSave }: {
             ))}
           </div>
         </fieldset>
+        <label className="flex flex-wrap items-center gap-2 text-sm">AI 运行模式
+          <select className="h-9 rounded-md border bg-background px-2" value={settings.ai_cost_mode ?? "quality_completion"}
+            onChange={(event) => {
+              const mode = event.target.value as ReleaseSettings["ai_cost_mode"];
+              if (mode === "budget_limited" && settings.max_daily_cost === 0) {
+                setSettings({ ...settings, ai_cost_mode: mode, max_daily_cost: defaults.max_daily_cost });
+              } else {
+                setSettings({ ...settings, ai_cost_mode: mode });
+              }
+            }}>
+            <option value="quality_completion">质量与完成优先，费用不阻断</option>
+            <option value="budget_limited">按费用预算运行</option>
+          </select>
+        </label>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {limits.map(([key, label, min, max]) => (
             <label key={key} className="space-y-1 text-sm">{t(label)}
@@ -178,12 +194,13 @@ function ReleasePolicyForm({ policy, paths, working, onSave }: {
                 onChange={(event) => setSettings({ ...settings, [key]: Number(event.target.value) })} />
             </label>
           ))}
-          <label className="space-y-1 text-sm">{t("Daily model cost limit (EUR)")}
+          {blocksAICost && <label className="space-y-1 text-sm">{t("Daily model cost limit (EUR)")}
             <Input required type="number" min={0.000001} max={1000} step={0.000001} value={settings.max_daily_cost / 1000000}
               onChange={(event) => setSettings({ ...settings, max_daily_cost: Math.round(Number(event.target.value) * 1000000) })} />
-          </label>
+          </label>}
         </div>
-        <ImagePolicyFields policy={settings.images} onChange={(images) => setSettings({ ...settings, images })} />
+        <ImagePolicyFields policy={settings.images} blocksAICost={blocksAICost}
+          onChange={(images) => setSettings({ ...settings, images })} />
         <fieldset className="space-y-2">
           <legend className="text-sm font-medium">{t("Monitoring intervals")}</legend>
           <div className="flex flex-wrap gap-3">

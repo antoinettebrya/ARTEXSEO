@@ -35,6 +35,12 @@ type seoImageWorkflowCase struct {
 	failRaster     bool
 	timeout        bool
 	cancelInFlight bool
+	fallback       bool
+	qualityMode    bool
+	retryUnknown   bool
+	unpriced       bool
+	firstGenerate  int
+	firstVisual    int
 }
 
 type seoImageWorkflowTest struct {
@@ -51,6 +57,7 @@ type seoImageWorkflowTest struct {
 	visual    atomic.Int32
 	started   chan struct{}
 	profiles  map[string]int64
+	backups   map[string]int64
 }
 
 func newSEOImageWorkflowTest(t *testing.T, scenario seoImageWorkflowCase) *seoImageWorkflowTest {
@@ -65,6 +72,7 @@ func newSEOImageWorkflowTestForSite(t *testing.T, scenario seoImageWorkflowCase,
 		t: t, pg: seoRuntimeTestDB(t), owner: uuid.NewString(), site: site, target: target,
 		started:  make(chan struct{}),
 		profiles: map[string]int64{},
+		backups:  map[string]int64{},
 		policyID: uuid.NewString(),
 	}
 	provider := httptest.NewServer(http.HandlerFunc(f.loopbackProvider(scenario)))
@@ -84,7 +92,11 @@ func newSEOImageWorkflowTestForSite(t *testing.T, scenario seoImageWorkflowCase,
 		}
 	})
 	f.s = &Server{m: manager, engine: engine, ctx: ctx, jwtKey: []byte("fixture-image-key"), skillDir: "../skills"}
-	f.s.llmHealth, _ = newLLMHealthRegistry(ctx, nil)
+	f.s.llmHealth, f.s.llmHealthSync = newLLMHealthRegistry(ctx, f.pg)
+	t.Cleanup(func() {
+		cancel()
+		f.s.FlushLLMHealth()
+	})
 	if err := f.s.prepareSEORegistry(); err != nil {
 		t.Fatal(err)
 	}
@@ -112,10 +124,34 @@ VALUES('image-root-version',$1,'image-root',now()-interval '1 minute',
 		f.bind(role, db.LLMProfile{Name: role, Format: "ollama", Model: "model-" + role, PriceInputPerM: 0.1, PriceOutputPerM: 0.2})
 	}
 	if scenario.count > 0 {
-		f.bind(db.SEOImageGenRole, db.LLMProfile{Name: "mock-image-generator", Format: "openai", Model: "fixture-image",
-			BaseURL: provider.URL + "/v1", APIKey: "local-fixture", ImageGeneration: true, PriceImageMicros: imageFixturePrice})
-		f.bind(db.SEOVisualQARole, db.LLMProfile{Name: "mock-independent-vision", Format: "openai", Model: "fixture-vision",
-			BaseURL: provider.URL + "/v1", APIKey: "local-fixture", VisionInput: true, PriceInputPerM: 0.02, PriceOutputPerM: 0.05})
+		generator := db.LLMProfile{Name: "mock-image-generator", Format: "openai", Model: "fixture-image",
+			BaseURL: provider.URL + "/v1", APIKey: "local-fixture", ImageGeneration: true, PriceImageMicros: imageFixturePrice}
+		reviewer := db.LLMProfile{Name: "mock-independent-vision", Format: "openai", Model: "fixture-vision",
+			BaseURL: provider.URL + "/v1", APIKey: "local-fixture", VisionInput: true, PriceInputPerM: 0.02, PriceOutputPerM: 0.05}
+		if scenario.unpriced {
+			generator.PriceImageMicros, reviewer.PriceInputPerM, reviewer.PriceOutputPerM = 0, 0, 0
+		}
+		f.bind(db.SEOImageGenRole, generator)
+		f.bind(db.SEOVisualQARole, reviewer)
+		if scenario.fallback {
+			for _, binding := range []struct {
+				role    string
+				profile db.LLMProfile
+			}{{db.SEOImageGenRole, generator}, {db.SEOVisualQARole, reviewer}} {
+				backup := binding.profile
+				backup.Name += "-backup"
+				backup.Model += "-backup"
+				id, err := f.pg.SaveProfile(&backup)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.backups[binding.role] = id
+				if _, err := f.pg.SaveSEOModelBinding(ctx, db.SEOModelBinding{Role: binding.role, Revision: 1,
+					PrimaryProfileID: f.profiles[binding.role], BackupProfileIDs: []int64{id}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
 	}
 	if err := f.s.enableSEOSharedTasks(f.textProvider); err != nil {
 		t.Fatal(err)
@@ -135,9 +171,13 @@ VALUES('image-root-version',$1,'image-root',now()-interval '1 minute',
 	}
 	settings := db.SEOReleaseSettings{Enabled: true, Types: []string{"post"}, Paths: []string{f.target},
 		Actions: []string{wordpress.PublishDraft}, Statuses: []string{"publish"}, DailyPublishes: 1, DailyOperations: 3,
-		TaskTokens: 220000, DailyTokens: 450000, DailyCost: 1000000, FinalQA: true, IndependentModels: true, Readback: true,
+		TaskTokens: 220000, DailyTokens: 450000, DailyCost: 1000000, AICostMode: db.SEOAIEnforceBudget,
+		FinalQA: true, IndependentModels: true, Readback: true,
 		Images: &db.SEOImagePolicy{DefaultCount: 1, MaxAssets: 3, MaxBodyUses: 3, AllowFeatured: true,
-			MaxAttempts: 2, TaskCost: budget, DailyCost: 20000}}
+			MaxAttempts: 2, TaskCost: budget, DailyCost: 20000, RetryUnknown: scenario.retryUnknown}}
+	if scenario.qualityMode {
+		settings.AICostMode, settings.DailyCost = db.SEOAIQualityCompletion, 1
+	}
 	rawSettings, err := json.Marshal(settings)
 	if err != nil {
 		t.Fatal(err)
@@ -304,22 +344,27 @@ func (f *seoImageWorkflowTest) loopbackProvider(scenario seoImageWorkflowCase) h
 			return
 		}
 		id := r.Header.Get("X-Client-Request-Id")
-		var task, kind string
+		var task, kind, model string
 		var finalPassed, approvalIssued bool
 		if _, err := uuid.Parse(id); err != nil {
 			reject("request ID did not bind a durable attempt: %v", err)
 			return
 		}
-		if err := f.pg.QueryRowContext(r.Context(), `SELECT a.task_id,a.kind,
+		if err := f.pg.QueryRowContext(r.Context(), `SELECT a.task_id,a.kind,a.model->>'model',
 EXISTS(SELECT 1 FROM seo.task_stages q WHERE (q.site_id,q.seo_task_id)=(a.site_id,a.task_id) AND q.stage_type='final_qa' AND q.state='succeeded'),
 EXISTS(SELECT 1 FROM seo.autonomous_approvals p WHERE (p.site_id,p.task_id)=(a.site_id,a.task_id))
 FROM seo.image_attempts a WHERE a.site_id=$1 AND a.id=$2`, f.site.ID, id).
-			Scan(&task, &kind, &finalPassed, &approvalIssued); err != nil || !finalPassed || approvalIssued {
+			Scan(&task, &kind, &model, &finalPassed, &approvalIssued); err != nil || !finalPassed || approvalIssued {
 			reject("paid image request exceeded its QA or approval boundary: %t %t %v", finalPassed, approvalIssued, err)
 			return
 		}
 		w.Header().Set("X-Request-Id", "fixture-"+id)
 		w.Header().Set("Content-Type", "application/json")
+		hasAnchor := func(prompt string) bool {
+			return strings.Contains(prompt, `"language":"zh-cn"`) && strings.Contains(prompt, `"heading":"Overview"`) &&
+				strings.Contains(prompt, `"anchor":"slot-2"`) && strings.Contains(prompt, `"target":"The capture describes the topic.`) &&
+				!strings.Contains(prompt, "Review the stored evidence before drawing conclusions.")
+		}
 		switch r.URL.Path {
 		case "/v1/images/generations":
 			var request struct {
@@ -329,8 +374,8 @@ FROM seo.image_attempts a WHERE a.site_id=$1 AND a.id=$2`, f.site.ID, id).
 				N      int    `json:"n"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || kind != "generate" ||
-				request.Model != "fixture-image" || request.Size != "1024x1024" || request.N != 1 ||
-				!strings.Contains(request.Prompt, "Show the evidence in context") {
+				request.Model != model || request.Size != "1024x1024" || request.N != 1 ||
+				!strings.Contains(request.Prompt, "Show the evidence in context") || !hasAnchor(request.Prompt) {
 				reject("the generator did not receive approved plan and profile: %v", err)
 				return
 			}
@@ -348,6 +393,10 @@ FROM seo.image_attempts a WHERE a.site_id=$1 AND a.id=$2`, f.site.ID, id).
 			}
 			if scenario.timeout {
 				w.WriteHeader(http.StatusGatewayTimeout)
+				return
+			}
+			if n == 1 && scenario.firstGenerate != 0 {
+				w.WriteHeader(scenario.firstGenerate)
 				return
 			}
 			var providerAsset bytes.Buffer
@@ -382,7 +431,7 @@ FROM seo.image_attempts a WHERE a.site_id=$1 AND a.id=$2`, f.site.ID, id).
 				} `json:"messages"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || kind != "visual" ||
-				request.Model != "fixture-vision" || len(request.Messages) != 1 || len(request.Messages[0].Content) != 2 {
+				request.Model != model || len(request.Messages) != 1 || len(request.Messages[0].Content) != 2 {
 				reject("the independent profile did not receive a single multimodal input: %v", err)
 				return
 			}
@@ -396,11 +445,15 @@ JOIN seo.image_attempts a ON (a.site_id,a.task_id,a.asset_id)=(x.site_id,x.task_
 WHERE a.site_id=$1 AND a.task_id=$2 AND a.id=$3`, f.site.ID, task, id).Scan(&stored, &width, &height); dbErr != nil ||
 				!mimeOK || err != nil || !bytes.Equal(actual, stored) || len(actual) < 20 || string(actual[8:16]) != "WEBPVP8L" ||
 				width != 24 || height != 24 || blocks[1].Type != "image_url" ||
-				!strings.Contains(blocks[0].Text, "Show the evidence in context") {
+				!strings.Contains(blocks[0].Text, "Show the evidence in context") || !hasAnchor(blocks[0].Text) {
 				reject("visual QA did not receive exactly the sanitized, cropped asset: %v %v", err, dbErr)
 				return
 			}
 			n := f.visual.Add(1)
+			if n == 1 && scenario.firstVisual != 0 {
+				w.WriteHeader(scenario.firstVisual)
+				return
+			}
 			verdict := `{"status":"passed","alt":"已审核的资料流程插图","reason":"图片与用途一致"}`
 			if scenario.rejectFirst && n == 1 {
 				verdict = `{"status":"rejected","alt":"","reason":"字体不清晰"}`
@@ -473,7 +526,9 @@ func (f *seoImageWorkflowTest) assertApproval(task db.SEOSharedTask, count int) 
 		if err := rows.Scan(&kind, &modelData); err != nil {
 			f.t.Fatal(err)
 		}
-		if err := json.Unmarshal(modelData, &model); err != nil || model.ProfileID != f.profiles[roles[kind]] {
+		role := roles[kind]
+		if err := json.Unmarshal(modelData, &model); err != nil || role == "" ||
+			(model.ProfileID != f.profiles[role] && model.ProfileID != f.backups[role]) {
 			f.t.Fatalf("incorrect frozen provider profile for %s: %v", kind, err)
 		}
 		calls++
@@ -537,6 +592,7 @@ func TestSEOImageWorkflowFailsClosed(t *testing.T) {
 	}{
 		{"invalid raster exhausts two generations", seoImageWorkflowCase{count: 1, failRaster: true}, db.ErrSEOImageRequired.Error(), 2},
 		{"unknown timeout keeps one reservation", seoImageWorkflowCase{count: 1, timeout: true}, db.ErrSEOImageDeliveryUnknown.Error(), 1},
+		{"authorized unknown retries stop at task attempt limit", seoImageWorkflowCase{count: 1, timeout: true, qualityMode: true, retryUnknown: true}, db.ErrSEOImageDeliveryUnknown.Error(), 2},
 		{"budget rejects before provider", seoImageWorkflowCase{count: 1, taskCost: imageFixturePrice - 1}, db.ErrSEOAutonomousQuota.Error(), 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -557,6 +613,149 @@ FROM seo.image_attempts a LEFT JOIN seo.image_attempt_results r ON r.attempt_id=
 			}
 			if again := f.submit(tc.count); again != id || f.generated.Load() != int32(tc.wantAttempts) {
 				t.Fatal("idempotent submission replayed an uncertain provider request")
+			}
+		})
+	}
+}
+
+func TestSEOImageWorkflowFrozenModelContinuation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input seoImageWorkflowCase
+		first string
+	}{
+		{"known failure rotates and records model health", seoImageWorkflowCase{count: 1, fallback: true,
+			firstGenerate: http.StatusTooManyRequests, firstVisual: http.StatusUnauthorized}, "retry"},
+		{"authorized unknown rotates and leaves original evidence", seoImageWorkflowCase{count: 1, fallback: true,
+			qualityMode: true, retryUnknown: true, taskCost: 1, firstGenerate: http.StatusGatewayTimeout, firstVisual: http.StatusGatewayTimeout}, "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSEOImageWorkflowTest(t, tc.input)
+			id := f.submit(1)
+			f.assertApproval(f.terminal(id), 1)
+			if f.generated.Load() != 2 || f.visual.Load() != 2 {
+				t.Fatalf("expected exactly one fallback per role, got %d generation and %d review calls",
+					f.generated.Load(), f.visual.Load())
+			}
+			rows, err := f.pg.QueryContext(t.Context(), `SELECT a.id,a.kind,a.model->>'profile_id',a.asset_id::text,
+a.model->>'profile_revision',r.status,r.detail->>'provider_request_id',r.charged_micros
+FROM seo.image_attempts a JOIN seo.image_attempt_results r ON r.attempt_id=a.id
+WHERE (a.site_id,a.task_id)=($1,$2) ORDER BY a.kind,a.generation,a.attempt`, f.site.ID, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			var reviewedAsset string
+			var seen int
+			for rows.Next() {
+				var attemptID, kind, status, remote string
+				var profile, revision, charged int64
+				var asset *string
+				if err := rows.Scan(&attemptID, &kind, &profile, &asset, &revision, &status, &remote, &charged); err != nil {
+					t.Fatal(err)
+				}
+				role, successful := db.SEOImageGenRole, "generated"
+				if kind == "visual" {
+					role, successful = db.SEOVisualQARole, "passed"
+					if asset == nil || reviewedAsset != "" && *asset != reviewedAsset {
+						t.Fatal("visual continuation changed the sanitized asset")
+					}
+					reviewedAsset = *asset
+				}
+				wantStatus, wantProfile := tc.first, f.profiles[role]
+				if seen%2 != 0 {
+					wantStatus, wantProfile = successful, f.backups[role]
+				}
+				if status != wantStatus || profile != wantProfile || revision < 1 || remote != "fixture-"+attemptID ||
+					tc.first == "unknown" && seen%2 == 0 && charged <= 0 {
+					t.Fatalf("invalid durable attempt %d: %s profile=%d revision=%d charge=%d", seen, status, profile, revision, charged)
+				}
+				seen++
+			}
+			if err := rows.Err(); err != nil || seen != 4 {
+				t.Fatalf("unexpected number of attempts: %d, %v", seen, err)
+			}
+			var manifests, assets int
+			if err := f.pg.QueryRowContext(t.Context(), `SELECT
+(SELECT count(*) FROM seo.image_manifests WHERE (site_id,task_id)=($1,$2)),
+(SELECT count(*) FROM seo.image_assets WHERE (site_id,task_id)=($1,$2))`, f.site.ID, id).
+				Scan(&manifests, &assets); err != nil || manifests != 1 || assets != 1 {
+				t.Fatalf("the retry produced another approved output: manifests=%d assets=%d %v", manifests, assets, err)
+			}
+			genHealth := f.s.llmHealth.Get(f.profiles[db.SEOImageGenRole])
+			visualHealth := f.s.llmHealth.Get(f.profiles[db.SEOVisualQARole])
+			if genHealth.Fails != 1 || tc.first == "unknown" && visualHealth.Fails != 1 ||
+				tc.first != "unknown" && !visualHealth.Open() {
+				t.Fatalf("model health did not distinguish temporary and hard failures: %+v %+v", genHealth, visualHealth)
+			}
+			if tc.first != "unknown" {
+				waitSEOAcceptanceFor(t, 5*time.Second, "shared persisted visual breaker", func() bool {
+					health, err := f.pg.LoadLLMHealth()
+					return err == nil && slices.ContainsFunc(health, func(row db.LLMHealth) bool {
+						return row.ProfileID == f.profiles[db.SEOVisualQARole] && row.Trips == 1
+					})
+				})
+			}
+		})
+	}
+}
+
+func TestSEOImageWorkflowQualityModeWithUnpricedProfiles(t *testing.T) {
+	f := newSEOImageWorkflowTest(t, seoImageWorkflowCase{count: 1, qualityMode: true, unpriced: true})
+	id := f.submit(1)
+	f.assertApproval(f.terminal(id), 1)
+	var attempts, unpriced int
+	if err := f.pg.QueryRowContext(t.Context(), `SELECT count(*),count(*) FILTER (WHERE reserved_micros=0)
+FROM seo.image_attempts WHERE (site_id,task_id)=($1,$2)`, f.site.ID, id).Scan(&attempts, &unpriced); err != nil ||
+		attempts != 2 || unpriced != attempts {
+		t.Fatalf("unpriced calls were skipped or priced incorrectly: %d/%d %v", unpriced, attempts, err)
+	}
+}
+
+func TestSEOImageWorkflowRetainsFrozenPreferences(t *testing.T) {
+	for _, timeout := range []bool{false, true} {
+		t.Run(fmt.Sprintf("provider unknown=%v", timeout), func(t *testing.T) {
+			f := newSEOImageWorkflowTest(t, seoImageWorkflowCase{count: 1, timeout: timeout})
+			ready, resume := make(chan struct{}), make(chan struct{})
+			host := f.s.engine.seoHostStage
+			var first atomic.Bool
+			f.s.engine.seoHostStage = func(ctx context.Context, stage db.SEOClaimedWorkflowStage, token string) (db.SEOWorkflowOutput, error) {
+				if stage.Type == db.SEOImageStage && first.CompareAndSwap(false, true) {
+					close(ready)
+					select {
+					case <-resume:
+					case <-ctx.Done():
+						return db.SEOWorkflowOutput{}, ctx.Err()
+					}
+				}
+				return host(ctx, stage, token)
+			}
+			id := f.submit(1)
+			select {
+			case <-ready:
+			case <-time.After(15 * time.Second):
+				t.Fatal("the workflow did not reach the image stage")
+			}
+			var settings db.SEOReleaseSettings
+			var raw []byte
+			if err := f.pg.QueryRowContext(t.Context(), `SELECT settings FROM seo.release_policy_versions
+WHERE site_id=$1 AND revision=1`, f.site.ID).Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(raw, &settings); err != nil {
+				t.Fatal(err)
+			}
+			settings.AICostMode, settings.Images.RetryUnknown = db.SEOAIQualityCompletion, true
+			f.call(http.MethodPut, f.autonomous()+"/release-policy",
+				db.SEOReleasePolicyChange{Revision: 1, Settings: settings}, "", http.StatusOK)
+			close(resume)
+			task := f.terminal(id)
+			if !timeout {
+				f.assertApproval(task, 1)
+			} else if task.State != "failed" || task.EndReason != db.ErrSEOImageDeliveryUnknown.Error() ||
+				task.AutonomousApproval != nil || f.generated.Load() != 1 {
+				t.Fatalf("live preferences changed the frozen retry decision: state=%s reason=%s calls=%d",
+					task.State, task.EndReason, f.generated.Load())
 			}
 		})
 	}

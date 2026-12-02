@@ -296,7 +296,7 @@ FROM seo.autonomous_content_runs WHERE site_id=$1 AND created_at>=`+seoUTCDay, p
 		if images.AllowFeatured {
 			maxUses++
 		}
-		if !images.valid() || count < 0 || count > min(images.MaxAssets, maxUses) {
+		if !images.valid(run.ReleasePolicy.BlocksAICost()) || count < 0 || count > min(images.MaxAssets, maxUses) {
 			return nil, ErrSEOTaskInput
 		}
 		run.ImageCount = &count

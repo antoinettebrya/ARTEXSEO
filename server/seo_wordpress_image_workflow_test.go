@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -88,8 +89,23 @@ func TestWordPressR603ImageWorkflow(t *testing.T) {
 					TaskCost: 20000, DailyCost: 20000,
 				},
 			}
-			f.call(http.MethodPut, f.autonomous()+"/release-policy",
-				db.SEOReleasePolicyChange{Revision: 1, Settings: settings}, "", http.StatusOK)
+			savePolicy := func(revision int) db.SEOReleasePolicy {
+				t.Helper()
+				var policy db.SEOReleasePolicy
+				if err := json.Unmarshal(f.call(http.MethodPut, f.autonomous()+"/release-policy",
+					db.SEOReleasePolicyChange{Revision: revision, Settings: settings}, "", http.StatusOK), &policy); err != nil {
+					t.Fatal(err)
+				}
+				return policy
+			}
+			settings.AICostMode = db.SEOAIEnforceBudget
+			frozen := savePolicy(1)
+			var ready <-chan struct{}
+			var unblock func()
+			if tc.count > 1 {
+				ready, unblock = gateFixtureImageFinalQA(f)
+				defer unblock()
+			}
 
 			// Use the same Scheduler for graph dispatch, queued activities
 			// and pending host release retries as an ordinary site task.
@@ -105,7 +121,23 @@ func TestWordPressR603ImageWorkflow(t *testing.T) {
 				cancel()
 				<-done
 			}()
-			task := f.terminal(f.submit(tc.count))
+			taskID := f.submit(tc.count)
+			var preferred db.SEOReleasePolicy
+			if ready != nil {
+				select {
+				case <-ready:
+				case <-time.After(12 * time.Second):
+					t.Fatal("final QA never reached the frozen-policy gate")
+				}
+				settings.AICostMode, settings.Images.RetryUnknown = db.SEOAIQualityCompletion, true
+				preferred = savePolicy(frozen.Revision)
+				if preferred.Revision == frozen.Revision || !preferred.Authorizes(&frozen) ||
+					preferred.BlocksAICost() || !preferred.Images.RetryUnknown {
+					t.Fatalf("AI preferences did not advance independently of release authority: %+v", preferred)
+				}
+				unblock()
+			}
+			task := f.terminal(taskID)
 			if task.State != "completed" || task.Workflow == nil || task.AutonomousApproval == nil || len(task.Releases) != 2 {
 				t.Fatalf("shared publish chain not completed: state=%s approval=%v operations=%+v workflow=%+v",
 					task.State, task.AutonomousApproval != nil, task.Releases, task.Workflow)
@@ -119,7 +151,8 @@ func TestWordPressR603ImageWorkflow(t *testing.T) {
 			for i := range task.Releases {
 				release := &task.Releases[i]
 				if release.Status != "verified" || release.Grant == nil || release.Grant.Approval != task.AutonomousApproval.ID ||
-					release.Receipt == nil || release.Observed == nil {
+					release.Grant.Policy != frozen.ID || release.Grant.PolicyRevision != frozen.Revision ||
+					release.Grant.Revoked != nil || release.Receipt == nil || release.Observed == nil {
 					t.Fatalf("release did not reuse the approved shared task and independent bridge verification: %+v", release)
 				}
 				if release.Action == wordpress.PublishDraft {
@@ -136,11 +169,51 @@ func TestWordPressR603ImageWorkflow(t *testing.T) {
 				return
 			}
 			assertImageWorkflowPublication(t, f, client, identity, task, *publish, tc.target, tc.count)
+			if ready != nil {
+				settings.DailyOperations--
+				changed := savePolicy(preferred.Revision)
+				settings.DailyOperations++
+				restored := savePolicy(changed.Revision)
+				if changed.Authorizes(&frozen) || restored.Authorizes(&frozen) {
+					t.Fatal("an intervening authority change allowed the frozen release again")
+				}
+				history := f.status(taskID).Releases
+				if len(history) != len(task.Releases) {
+					t.Fatalf("authority change hid historical release receipts: %+v", history)
+				}
+				for _, release := range history {
+					if release.Grant == nil || release.Grant.Revoked == nil || !release.Grant.Revoked.Equal(changed.Created) {
+						t.Fatalf("grant did not retain the first authority cutoff after policy restoration: %+v", release)
+					}
+				}
+			}
 		})
 	}
 	t.Run("StructuredUpdateRetainsProtectedBodyAndThumbnail", func(t *testing.T) {
 		testStructuredImageWorkflowUpdate(t, wp.transport.base, credential)
 	})
+}
+
+func gateFixtureImageFinalQA(f *seoImageWorkflowTest) (<-chan struct{}, func()) {
+	started, resume := make(chan struct{}), make(chan struct{})
+	markStarted := sync.OnceFunc(func() { close(started) })
+	provider := f.s.engine.seoPlanProvider
+	f.s.engine.seoPlanProvider = func(ref db.SEOProfileRef, profile *db.LLMProfile) (llm.Provider, error) {
+		base, err := provider(ref, profile)
+		if err != nil || ref.ProfileID != f.profiles[db.SEOFinalQARole] {
+			return base, err
+		}
+		return seoWorkflowFixtureProvider{complete: func(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+			markStarted()
+			select {
+			case <-resume:
+				return base.Complete(ctx, req)
+			case <-ctx.Done():
+				return llm.Message{}, "", llm.Usage{}, ctx.Err()
+			}
+		}}, nil
+	}
+	return started, sync.OnceFunc(func() { close(resume) })
 }
 
 func assertImageWorkflowPublication(t *testing.T, f *seoImageWorkflowTest, client wordpress.Connector,
@@ -157,6 +230,7 @@ WHERE (site_id,task_id,approval_id)=($1,$2,$3)`,
 	var manifest db.SEOImageManifest
 	if err := json.Unmarshal(raw, &manifest); err != nil || len(manifest.Images) != count || manifest.Path != target ||
 		manifest.TextQAHash != publish.Grant.QAHash || publish.Receipt.Contract != wordpress.MediaPublishContract ||
+		manifest.Policy != publish.Grant.Policy || manifest.PolicyRevision != publish.Grant.PolicyRevision ||
 		publish.Receipt.Manifest != hash || !wordpress.ValidHash(hash) {
 		t.Fatalf("publish did not preserve its authorized graph manifest: %+v %v", manifest, err)
 	}

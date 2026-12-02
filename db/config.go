@@ -198,8 +198,8 @@ func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 		p.PoolExclude = true
 	}
 	if (p.ImageGeneration || p.VisionInput) && p.Format != "openai" ||
-		p.ImageGeneration && (p.VisionInput || p.PriceImageMicros <= 0) ||
-		!p.ImageGeneration && p.PriceImageMicros != 0 || p.PriceImageMicros > 100_000_000 {
+		p.ImageGeneration && p.VisionInput ||
+		!p.ImageGeneration && p.PriceImageMicros != 0 || p.PriceImageMicros < 0 || p.PriceImageMicros > 100_000_000 {
 		return 0, ErrLLMProfileImageCapability
 	}
 	// Pasted keys can carry surrounding whitespace; every reader that goes

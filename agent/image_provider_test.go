@@ -84,7 +84,10 @@ func TestOpenAIImageProviderDoesNotReplayUncertainDelivery(t *testing.T) {
 		{http.StatusTemporaryRedirect, true, false, false},
 		{http.StatusBadGateway, true, false, false},
 		{http.StatusTooManyRequests, false, true, false},
-		{http.StatusForbidden, false, false, false},
+		{http.StatusUnauthorized, false, true, false},
+		{http.StatusPaymentRequired, false, true, false},
+		{http.StatusForbidden, false, true, false},
+		{http.StatusBadRequest, false, false, false},
 		{http.StatusOK, false, false, true},
 	} {
 		t.Run(http.StatusText(tc.code), func(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"reflect"
 	"slices"
 	"time"
 
@@ -17,6 +18,9 @@ const (
 	SEOReleaseStage      = "release"
 	SEOMonitorStage      = "monitor"
 	seoHostStageContract = 4
+
+	SEOAIQualityCompletion = "quality_completion"
+	SEOAIEnforceBudget     = "budget_limited"
 )
 
 func isSEOHostStage(kind string) bool {
@@ -37,6 +41,7 @@ type SEOReleaseSettings struct {
 	TaskTokens        int64           `json:"max_task_tokens"`
 	DailyTokens       int64           `json:"max_daily_tokens"`
 	DailyCost         int64           `json:"max_daily_cost"`
+	AICostMode        string          `json:"ai_cost_mode,omitempty"`
 	FinalQA           bool            `json:"require_final_qa"`
 	IndependentModels bool            `json:"require_independent_models"`
 	Readback          bool            `json:"require_readback"`
@@ -50,6 +55,7 @@ type SEOReleasePolicy struct {
 	ID                 string    `json:"policy_id"`
 	Site               string    `json:"site_id"`
 	Revision           int       `json:"revision"`
+	AuthorityRevision  int       `json:"authority_revision,omitempty"`
 	Owner              string    `json:"actor_id"`
 	MembershipRevision int       `json:"membership_revision"`
 	Created            time.Time `json:"created_at"`
@@ -64,33 +70,65 @@ type SEOReleasePolicyChange struct {
 func readSEOReleasePolicy(ctx context.Context, q seoReadRow, site string) (*SEOReleasePolicy, error) {
 	p := SEOReleasePolicy{Site: site}
 	var raw []byte
-	err := q.QueryRowContext(ctx, `SELECT id,revision,actor_id,membership_revision,created_at,settings
+	err := q.QueryRowContext(ctx, `SELECT id,revision,COALESCE(authority_revision,revision),actor_id,membership_revision,created_at,settings
 FROM seo.release_policy_versions WHERE site_id=$1 ORDER BY revision DESC LIMIT 1`, site).
-		Scan(&p.ID, &p.Revision, &p.Owner, &p.MembershipRevision, &p.Created, &raw)
+		Scan(&p.ID, &p.Revision, &p.AuthorityRevision, &p.Owner, &p.MembershipRevision, &p.Created, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return &p, json.Unmarshal(raw, &p.SEOReleaseSettings)
+	if err := json.Unmarshal(raw, &p.SEOReleaseSettings); err != nil {
+		return nil, err
+	}
+	// Apply the current default to site settings used for new tasks. Older
+	// task snapshots are decoded directly and retain the legacy budget gate.
+	if p.Enabled && p.AICostMode == "" {
+		p.AICostMode = SEOAIQualityCompletion
+	}
+	return &p, nil
 }
 
 func (x *SEOBridgeTx) ReleasePolicy() (*SEOReleasePolicy, error) {
 	return readSEOReleasePolicy(x.ctx, x.q, x.Site.ID)
 }
 
+func (p *SEOReleasePolicy) EffectiveAuthorityRevision() int {
+	if p.AuthorityRevision != 0 {
+		return p.AuthorityRevision
+	}
+	return p.Revision
+}
+
+func (p *SEOReleasePolicy) SameAuthority(id string, revision int) bool {
+	return p != nil && p.Enabled && p.ID == id && revision > 0 && p.EffectiveAuthorityRevision() == revision
+}
+
+func (p *SEOReleasePolicy) Authorizes(frozen *SEOReleasePolicy) bool {
+	return frozen != nil && frozen.Enabled && p.SameAuthority(frozen.ID, frozen.EffectiveAuthorityRevision()) &&
+		p.Site == frozen.Site && p.Owner == frozen.Owner && p.MembershipRevision == frozen.MembershipRevision
+}
+
+// BlocksAICost preserves the monetary gates for policies and task snapshots
+// saved before the quality/completion mode was introduced.
+func (s SEOReleaseSettings) BlocksAICost() bool {
+	return s.AICostMode != SEOAIQualityCompletion
+}
+
 func validSEOReleaseSettings(s SEOReleaseSettings, paths []string) bool {
 	if !s.Enabled {
 		return true
 	}
-	if !s.Images.valid() || !s.FinalQA || !s.IndependentModels || !s.Readback || !slices.Equal(s.Types, []string{"post"}) ||
+	blocksCost := s.BlocksAICost()
+	if (s.AICostMode != "" && s.AICostMode != SEOAIQualityCompletion && s.AICostMode != SEOAIEnforceBudget) ||
+		!s.Images.valid(blocksCost) || !s.FinalQA || !s.IndependentModels || !s.Readback || !slices.Equal(s.Types, []string{"post"}) ||
 		!slices.Equal(s.Statuses, []string{"publish"}) || len(s.Paths) == 0 || !validSEOPaths(s.Paths) ||
 		len(s.Actions) < 1 || len(s.Actions) > 2 || s.DailyOperations < 1 || s.DailyOperations > 120 ||
 		s.DailyPublishes < 0 || s.DailyPublishes > s.DailyOperations ||
 		s.DailyUpdates < 0 || s.DailyUpdates > s.DailyOperations ||
 		s.TaskTokens < 2048 || s.TaskTokens > 300000 || s.DailyTokens < s.TaskTokens || s.DailyTokens > 10000000 ||
-		s.DailyCost < 1 || s.DailyCost > 1000000000 || len(s.MonitorHours) > 3 {
+		s.DailyCost < 0 || s.DailyCost > 1000000000 || blocksCost && s.DailyCost == 0 || len(s.MonitorHours) > 3 {
 		return false
 	}
 	for _, p := range s.Paths {
@@ -129,6 +167,12 @@ func (x *SEOBridgeTx) SaveReleasePolicy(owner SEOBridgeMember, change SEORelease
 	if p.Revision != change.Revision {
 		return nil, ErrSEOAutonomousConflict
 	}
+	if change.Settings.Enabled && change.Settings.AICostMode == "" {
+		change.Settings.AICostMode = SEOAIQualityCompletion
+		if p.Enabled {
+			change.Settings.AICostMode = p.AICostMode
+		}
+	}
 	if change.Settings.Enabled && x.Site.Status != "active" || !validSEOReleaseSettings(change.Settings, x.Site.Paths) {
 		return nil, ErrSEOTaskInput
 	}
@@ -136,15 +180,36 @@ func (x *SEOBridgeTx) SaveReleasePolicy(owner SEOBridgeMember, change SEORelease
 	if !change.Settings.Enabled {
 		change.Settings = SEOReleaseSettings{}
 	}
+	var authority int
+	if p.Enabled && change.Settings.Enabled && p.Owner == owner.ID && p.MembershipRevision == owner.Revision &&
+		reflect.DeepEqual(seoReleaseAuthoritySettings(p.SEOReleaseSettings), seoReleaseAuthoritySettings(change.Settings)) {
+		authority = p.EffectiveAuthorityRevision()
+	}
 	body, err := json.Marshal(change.Settings)
 	if err != nil {
 		return nil, err
 	}
 	p.Revision++
 	p.Owner, p.MembershipRevision, p.SEOReleaseSettings = owner.ID, owner.Revision, change.Settings
-	err = x.q.QueryRowContext(x.ctx, `INSERT INTO seo.release_policy_versions(site_id,id,revision,actor_id,membership_revision,settings)
-VALUES($1,$2,$3,$4,$5,$6) RETURNING created_at`, p.Site, p.ID, p.Revision, p.Owner, p.MembershipRevision, body).Scan(&p.Created)
+	err = x.q.QueryRowContext(x.ctx, `INSERT INTO seo.release_policy_versions(site_id,id,revision,actor_id,membership_revision,settings,authority_revision)
+VALUES($1,$2,$3,$4,$5,$6,NULLIF($7::integer,0)) RETURNING created_at,COALESCE(authority_revision,revision)`,
+		p.Site, p.ID, p.Revision, p.Owner, p.MembershipRevision, body, authority).Scan(&p.Created, &p.AuthorityRevision)
 	return p, err
+}
+
+// Running tasks keep their frozen AI costs and retry opt-in across these preferences.
+// Other settings still invalidate the previous release authority.
+func seoReleaseAuthoritySettings(settings SEOReleaseSettings) SEOReleaseSettings {
+	settings.AICostMode, settings.DailyCost = "", 0
+	if len(settings.MonitorHours) == 0 {
+		settings.MonitorHours = nil
+	}
+	if settings.Images != nil {
+		images := *settings.Images
+		images.TaskCost, images.DailyCost, images.RetryUnknown = 0, 0, false
+		settings.Images = &images
+	}
+	return settings
 }
 
 func (p *SEOReleasePolicy) allows(path, action string) bool {
@@ -181,8 +246,9 @@ func validateSEOReleaseCost(ctx context.Context, q seoReadRow, run *SEOContentRu
 	if p == nil {
 		return nil
 	}
+	blocksCost := p.BlocksAICost()
 	var extra float64
-	if reserve > 0 {
+	if blocksCost && reserve > 0 {
 		priceCap := max(price.InputPerM, price.OutputPerM, price.CacheReadPerM, price.CacheWritePerM)
 		if price.Currency != "EUR" || price.InputPerM <= 0 || price.OutputPerM <= 0 ||
 			math.IsInf(priceCap, 0) || math.IsNaN(priceCap) {
@@ -204,10 +270,10 @@ SELECT COALESCE(sum(tokens) FILTER (WHERE seo_task_id=$2),0),
        COALESCE(sum(tokens) FILTER (WHERE today),0),
        COALESCE(sum(GREATEST(actual_cost,ceil(tokens*GREATEST(
            (price->>'input_per_m')::numeric,(price->>'output_per_m')::numeric,
-           (price->>'cache_read_per_m')::numeric,(price->>'cache_write_per_m')::numeric)))) FILTER (WHERE today),0),
-       count(*) FILTER (WHERE today AND ((price->>'currency') IS DISTINCT FROM 'EUR'
+           (price->>'cache_read_per_m')::numeric,(price->>'cache_write_per_m')::numeric)))) FILTER (WHERE $3::boolean AND today),0),
+       count(*) FILTER (WHERE $3::boolean AND today AND ((price->>'currency') IS DISTINCT FROM 'EUR'
            OR COALESCE((price->>'input_per_m')::numeric,0)<=0 OR COALESCE((price->>'output_per_m')::numeric,0)<=0))
-FROM charged`, run.SiteID, run.TaskID).Scan(&task, &daily, &cost, &unpriced)
+FROM charged`, run.SiteID, run.TaskID, blocksCost).Scan(&task, &daily, &cost, &unpriced)
 	if err != nil {
 		return err
 	}
@@ -217,9 +283,8 @@ FROM charged`, run.SiteID, run.TaskID).Scan(&task, &daily, &cost, &unpriced)
 	}
 	task += images.TaskTokens
 	daily += images.DayTokens
-	cost += float64(images.DayMicros)
 	if task+int64(reserve) > p.TaskTokens || daily+int64(reserve) > p.DailyTokens ||
-		cost+extra > float64(p.DailyCost) || unpriced != 0 {
+		blocksCost && (cost+float64(images.DayMicros)+extra > float64(p.DailyCost) || unpriced != 0 || images.UnpricedDay != 0) {
 		return ErrSEOAutonomousQuota
 	}
 	return nil

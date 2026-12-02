@@ -84,7 +84,7 @@ interface ProposalDetail {
 
 interface ImageAttempt {
   plan_id: string; kind: string; generation: number; attempt: number; status: string;
-  asset_id?: string; alt?: string; cost_micros: number; reserved: boolean; attachment_id?: number;
+  asset_id?: string; alt?: string; cost_micros: number; reserved: boolean; price_known: boolean; attachment_id?: number;
 }
 
 const imageStatus: Record<string, string> = {
@@ -331,7 +331,7 @@ function ProposalView({
             {image.asset_id && <img className="h-16 w-20 rounded object-contain" src={previewRoot + encodeURIComponent(image.asset_id)} alt={image.alt ?? ""} loading="lazy" />}
             <span>{image.plan_id} · 第 {image.generation} 版 · {image.kind === "visual" ? "视觉审核" : "图片生成"}</span>
             <Badge variant="outline">{imageStatus[image.status] ?? image.status}</Badge>
-            <span>{image.reserved ? "预留" : "费用"} €{(image.cost_micros / 1000000).toFixed(6)}</span>
+            <span>{image.price_known ? `${image.reserved ? "费用预留" : "估算费用"} €${(image.cost_micros / 1000000).toFixed(6)}` : "费用未知"}</span>
             {!!image.attachment_id && <span>已验证附件 #{image.attachment_id}</span>}
           </li>)}
         </ul>
