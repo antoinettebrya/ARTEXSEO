@@ -111,9 +111,9 @@ func editorialSystemPrompt(kind string, version int) []string {
 	if version == db.SEOImageEditorialContract {
 		if kind == "write" || kind == "repair" {
 			schema = imageEditorialDraftSchema
-			text += " Use SEOArticleBody@2 and SEOImages@1. Keep the same headings and paragraph text in sections and body_v2. Use distinct node IDs and anchor images after specific nodes, or leave after empty for a featured-only image. Create exactly editorial.image_count plans. Review image policy limits. Use scoped relative links and typed emphasis or lists where useful. In fixed slots use plain text only. Original protected blocks are read-only."
+			text += " Use SEOArticleBody@2 and SEOImages@1. Keep the same headings and paragraph text in sections and body_v2. Use distinct node IDs and anchor images after specific nodes, or leave after empty for a featured-only image. Create exactly editorial.image_count plans. Follow the frozen image_policy usage and purpose_guidance where provided. Use scoped relative links and typed emphasis or lists where useful. In fixed slots use plain text only. Original protected blocks are read-only."
 		} else {
-			text += " Review the full body_v2 and images plan for source fidelity, site scope, intended position, accessibility, and fit with the protected list, alt and caption context. Judge the plan before images are generated."
+			text += " Review the full body_v2 and images plan for source fidelity, site scope, intended position, accessibility, and fit with the frozen image policy and protected list, alt and caption context. Judge the plan before images are generated."
 		}
 	}
 	body, _ := json.Marshal(schema)
@@ -247,6 +247,9 @@ func validEditorialImages(d db.SEOArticleDraft, input db.SEOWorkflowInput) bool 
 	}
 	bodyUses := 0
 	for _, item := range d.Images {
+		if policy.Usage != "" && item.Usage != policy.Usage {
+			return false
+		}
 		if item.After != "" {
 			bodyUses++
 		}

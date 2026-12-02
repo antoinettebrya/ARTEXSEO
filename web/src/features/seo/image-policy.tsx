@@ -7,6 +7,8 @@ export interface SEOImagePolicy {
   max_assets: number;
   max_body_uses: number;
   allow_featured: boolean;
+  usage?: "" | "informative" | "decorative";
+  purpose_guidance?: string;
   max_attempts: number;
   max_task_cost: number;
   max_daily_cost: number;
@@ -63,6 +65,18 @@ export function ImagePolicyFields({ policy, onChange }: {
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={policy.allow_featured} onChange={(event) => onChange({ ...policy, allow_featured: event.target.checked })} />
           允许设置特色图片
+        </label>
+        <label className="flex items-center gap-2 text-sm">图片用途
+          <select className="h-9 rounded-md border bg-background px-2" value={policy.usage ?? ""}
+            onChange={(event) => onChange({ ...policy, usage: event.target.value as SEOImagePolicy["usage"] })}>
+            <option value="">按正文需求选择</option>
+            <option value="informative">仅信息性配图</option>
+            <option value="decorative">仅装饰性配图</option>
+          </select>
+        </label>
+        <label className="block space-y-1 text-sm">配图内容要求
+          <Input maxLength={240} value={policy.purpose_guidance ?? ""}
+            onChange={(event) => onChange({ ...policy, purpose_guidance: event.target.value })} />
         </label>
       </>}
     </fieldset>

@@ -73,6 +73,14 @@ func TestSEOImageEditorialVersionAndFrozenPolicy(t *testing.T) {
 				t.Fatal("approved same-site link was rejected")
 			}
 			if count > 0 {
+				input.Editorial.ImagePolicy.Usage = "decorative"
+				if validEditorialDraft(draft, input) {
+					t.Fatal("an informative asset bypassed a decorative-only policy")
+				}
+				input.Editorial.ImagePolicy.Usage = "informative"
+				if !validEditorialDraft(draft, input) {
+					t.Fatal("an asset matching the frozen site usage was rejected")
+				}
 				draft.Images[0].After = "missing-slot"
 				if validEditorialDraft(draft, input) {
 					t.Fatal("image placement was accepted outside the approved body")
