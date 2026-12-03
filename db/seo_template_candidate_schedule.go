@@ -77,7 +77,12 @@ ORDER BY p.created_at,c.site_id LIMIT 12`, mounted)
 		v.SourceDigest = seoDigest(raw)
 		out = append(out, v)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	directory, err := d.dueSEOTemplateDirectory(ctx, mounted)
+	return append(out, directory...), err
 }
 
 func (v SEOTemplateImplementationDue) IdempotencyKey(source string) string {

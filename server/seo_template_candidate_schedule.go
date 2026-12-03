@@ -70,20 +70,40 @@ func (s *Server) dueSEOTemplateImplementations(ctx context.Context) []seoRoutine
 	return candidates
 }
 
-func (s *Server) startSEOTemplateImplementation(ctx context.Context, due db.SEOTemplateImplementationDue, config seoMountedTheme) bool {
+func (s *Server) startSEOTemplateImplementation(ctx context.Context, due db.SEOTemplateImplementationDue, config seoMountedTheme) (started bool) {
 	p := due.Policy
 	implementation := p.Settings.Implementation
 	if implementation == nil {
 		return false
 	}
+	waitReason := "template_source_preflight_unavailable"
+	if due.Directory != nil {
+		defer func() {
+			if !started {
+				_ = s.m.pg.DeferSEOTemplateDirectory(ctx, due, waitReason)
+			}
+		}()
+	}
 	classic := implementation.BlockID == "" && implementation.ElementorID == 0
 	if classic && config.Root == "" || !classic && config.Preview == "" ||
 		implementation.AutoPublish && (config.Preview == "" || classic && (config.KeyFile == "" || config.Socket == "")) {
+		waitReason = "template_directory_runner_unavailable"
 		return false
 	}
 	task := db.SEOTemplateImplementationRequest{Site: p.Site, Connection: due.Connection, ConnectionRevision: due.ConnectionRevision,
 		Goal: "检查已授权模板的页面展示与 SEO 信息，提出可以通过隔离验证的必要改动。", PolicyRevision: p.Revision,
 		Evidence: due.Evidence, Preview: config.Preview != ""}
+	if due.Directory != nil {
+		task.Impact, task.DirectoryBasis = &due.Directory.Impact, due.DirectoryBasis
+		switch due.Directory.Basis {
+		case "directory_first_review":
+			task.Goal = "按冻结目录首次检查该模板对象。如无必要改动，记录无需修改。"
+		case "directory_source_changed":
+			task.Goal = "根据冻结目录中已更新的来源或已确认的影响关系复核该对象，仅提出必要改动。"
+		default:
+			task.Goal = "按站点复查策略检查该模板对象。如无必要改动，记录无需修改。"
+		}
+	}
 	var sourceVersion string
 	if implementation.ElementorID > 0 {
 		doc, err := s.collectSEONativeElementorSource(ctx, due, implementation.ElementorID)
@@ -131,6 +151,7 @@ func (s *Server) startSEOTemplateImplementation(ctx context.Context, due db.SEOT
 	defer s.concMu.Unlock()
 	_, shared, err := s.m.pg.CreateSEOTemplateImplementation(ctx, task, due.IdempotencyKey(sourceVersion))
 	if err != nil || shared == nil {
+		waitReason = "template_directory_admission_waiting"
 		return false
 	}
 	s.m.registerTask(shared)
@@ -175,7 +196,11 @@ func (s *Server) collectSEONativeBlockSource(ctx context.Context, due db.SEOTemp
 	if err != nil {
 		return empty, err
 	}
-	source, ok := db.FindSEOTemplateBlock(*evidence, blockID)
+	var kind string
+	if due.Directory != nil {
+		kind = due.Directory.Kind
+	}
+	source, ok := db.FindSEOTemplateBlock(*evidence, blockID, kind)
 	if !ok {
 		return empty, db.ErrSEOReleaseAuthority
 	}
@@ -192,6 +217,14 @@ func (s *Server) collectSEONativeElementorSource(ctx context.Context, due db.SEO
 		evidence.ObjectType != "post" && evidence.ObjectType != "page" {
 		return empty, db.ErrSEOReleaseAuthority
 	}
-	return client.ReadElementorDocument(ctx, identity, wordpress.ElementorDeploymentTarget{ObjectID: objectID,
+	doc, err := client.ReadElementorDocument(ctx, identity, wordpress.ElementorDeploymentTarget{ObjectID: objectID,
 		ObjectType: evidence.ObjectType, DocumentType: "wp-" + evidence.ObjectType, Path: evidence.Path})
+	if err != nil || due.Directory == nil {
+		return doc, err
+	}
+	current, err := client.DiscoverActiveTemplate(ctx, identity, evidence.Path)
+	if err != nil || current.Digest != evidence.Digest {
+		return empty, db.ErrSEOReleaseAuthority
+	}
+	return doc, nil
 }
