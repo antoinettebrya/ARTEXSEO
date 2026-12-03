@@ -78,17 +78,20 @@ func TestOpenAIImageProviderSendsBytesToIndependentVisionRoute(t *testing.T) {
 
 func TestOpenAIImageProviderDoesNotReplayUncertainDelivery(t *testing.T) {
 	for _, tc := range []struct {
-		code                    int
-		unknown, retry, charged bool
+		code                               int
+		reason                             string
+		unknown, retry, alternate, charged bool
 	}{
-		{http.StatusTemporaryRedirect, true, false, false},
-		{http.StatusBadGateway, true, false, false},
-		{http.StatusTooManyRequests, false, true, false},
-		{http.StatusUnauthorized, false, true, false},
-		{http.StatusPaymentRequired, false, true, false},
-		{http.StatusForbidden, false, true, false},
-		{http.StatusBadRequest, false, false, false},
-		{http.StatusOK, false, false, true},
+		{http.StatusTemporaryRedirect, "image_delivery_unknown", true, false, false, false},
+		{http.StatusBadGateway, "image_delivery_unknown", true, false, false, false},
+		{http.StatusTooManyRequests, "image_provider_rate_limited", false, true, false, false},
+		{http.StatusUnauthorized, "image_provider_access_denied", false, true, true, false},
+		{http.StatusPaymentRequired, "image_provider_billing_unavailable", false, true, true, false},
+		{http.StatusForbidden, "image_provider_access_denied", false, true, true, false},
+		{http.StatusNotFound, "image_provider_model_unavailable", false, true, true, false},
+		{http.StatusBadRequest, "image_provider_invalid_request", false, false, false, false},
+		{http.StatusUnprocessableEntity, "image_provider_invalid_request", false, false, false, false},
+		{http.StatusOK, "image_provider_response_invalid", false, false, false, true},
 	} {
 		t.Run(http.StatusText(tc.code), func(t *testing.T) {
 			var calls atomic.Int32
@@ -107,8 +110,34 @@ func TestOpenAIImageProviderDoesNotReplayUncertainDelivery(t *testing.T) {
 			}
 			_, _, err = p.Generate(t.Context(), "once", "generate once", "1024x1024", 4096)
 			var failure *ImageCallError
-			if !errors.As(err, &failure) || failure.Unknown != tc.unknown || failure.Retry != tc.retry || failure.Charged != tc.charged || calls.Load() != 1 {
+			if !errors.As(err, &failure) || failure.Code != tc.reason || failure.Unknown != tc.unknown || failure.Retry != tc.retry ||
+				failure.AlternateOnly != tc.alternate || failure.Charged != tc.charged || calls.Load() != 1 {
 				t.Fatalf("unexpected provider retry or delivery state: %v, calls=%d", err, calls.Load())
+			}
+		})
+	}
+}
+
+func TestOpenAIImageProviderRequiresModelEvidenceForCapabilityFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, want string
+		alternate        bool
+	}{
+		{"unsupported model", `{"error":{"code":"model_not_supported","param":"model","message":"fixture-sensitive"}}`,
+			"image_provider_capability_unsupported", true},
+		{"unsupported model value", `{"error":{"code":"unsupported_value","param":"model"}}`,
+			"image_provider_capability_unsupported", true},
+		{"missing model", `{"error":{"code":"model_not_found"}}`, "image_provider_model_unavailable", true},
+		{"unsupported size", `{"error":{"code":"unsupported_value","param":"size"}}`, "image_provider_invalid_request", false},
+		{"prose only", `{"error":{"message":"model_not_supported fixture-sensitive"}}`, "image_provider_invalid_request", false},
+		{"contradictory parameter", `{"error":{"code":"unsupported_model","param":"size"}}`, "image_provider_invalid_request", false},
+		{"oversize", `{"error":{"code":"unsupported_model"}}` + strings.Repeat(" ", 8192), "image_provider_invalid_request", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failure := classifyImageRejection(http.StatusUnprocessableEntity, strings.NewReader(tc.body))
+			if failure.Code != tc.want || failure.HTTPStatus != http.StatusUnprocessableEntity || failure.AlternateOnly != tc.alternate ||
+				failure.Retry != tc.alternate || failure.Unknown || failure.Charged || strings.Contains(failure.Error(), "fixture-sensitive") {
+				t.Fatalf("unexpected rejected request classification: %+v", failure)
 			}
 		})
 	}

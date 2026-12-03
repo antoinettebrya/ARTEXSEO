@@ -705,6 +705,49 @@ WHERE (a.site_id,a.task_id)=($1,$2) ORDER BY a.kind,a.generation,a.attempt`, f.s
 	}
 }
 
+func TestSEOImageWorkflowRejectsInvalidRequestsWithoutFallback(t *testing.T) {
+	const reason = "image_provider_invalid_request"
+	for _, operation := range []struct {
+		kind string
+		role string
+	}{
+		{"generate", db.SEOImageGenRole},
+		{"visual", db.SEOVisualQARole},
+	} {
+		for _, status := range []int{http.StatusBadRequest, http.StatusUnprocessableEntity} {
+			t.Run(fmt.Sprintf("%s/%d", operation.kind, status), func(t *testing.T) {
+				scenario := seoImageWorkflowCase{count: 1, fallback: true, qualityMode: true, retryUnknown: true}
+				var wantVisual int32
+				if operation.kind == "generate" {
+					scenario.firstGenerate = status
+				} else {
+					scenario.firstVisual, wantVisual = status, 1
+				}
+				f := newSEOImageWorkflowTest(t, scenario)
+				id := f.submit(1)
+				task := f.terminal(id)
+				if task.State != "failed" || task.EndReason != reason || task.AutonomousApproval != nil ||
+					len(task.Releases) != 0 || f.generated.Load() != 1 || f.visual.Load() != wantVisual {
+					t.Fatalf("invalid request was retried or lost: state=%s reason=%s generation=%d vision=%d",
+						task.State, task.EndReason, f.generated.Load(), f.visual.Load())
+				}
+				var calls, matchingDenied, backups int
+				err := f.pg.QueryRowContext(t.Context(), `SELECT count(*),
+count(*) FILTER (WHERE a.kind=$3 AND a.model->>'profile_id'=$4 AND r.status='denied' AND r.detail->>'reason'=$5
+  AND r.detail->>'provider_http_status'=$6 AND r.detail->>'provider_request_id'='fixture-'||a.id::text
+  AND NOT (r.detail ? 'alternate_only') AND r.charged_micros=0),
+count(*) FILTER (WHERE a.kind=$3 AND a.model->>'profile_id'=$7)
+FROM seo.image_attempts a LEFT JOIN seo.image_attempt_results r ON r.attempt_id=a.id
+WHERE (a.site_id,a.task_id)=($1,$2)`, f.site.ID, id, operation.kind, fmt.Sprint(f.profiles[operation.role]),
+					reason, fmt.Sprint(status), fmt.Sprint(f.backups[operation.role])).Scan(&calls, &matchingDenied, &backups)
+				if err != nil || calls != 1+int(wantVisual) || matchingDenied != 1 || backups != 0 {
+					t.Fatalf("invalid request evidence changed: attempts=%d denied=%d backup attempts=%d error=%v", calls, matchingDenied, backups, err)
+				}
+			})
+		}
+	}
+}
+
 func TestSEOImageWorkflowQualityModeWithUnpricedProfiles(t *testing.T) {
 	f := newSEOImageWorkflowTest(t, seoImageWorkflowCase{count: 1, qualityMode: true, unpriced: true})
 	id := f.submit(1)

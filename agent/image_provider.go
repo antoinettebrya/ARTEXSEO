@@ -33,11 +33,12 @@ type ImageProvider struct {
 }
 
 type ImageCallError struct {
-	Code       string
-	HTTPStatus int
-	Unknown    bool
-	Retry      bool
-	Charged    bool
+	Code          string
+	HTTPStatus    int
+	Unknown       bool
+	Retry         bool
+	AlternateOnly bool
+	Charged       bool
 }
 
 func (e *ImageCallError) Error() string {
@@ -150,10 +151,14 @@ func (p *ImageProvider) post(ctx context.Context, route, requestID string, reque
 		// Once the provider returns 200, a malformed reply can still be billed.
 	case http.StatusTooManyRequests:
 		return remoteID, &ImageCallError{Code: "image_provider_rate_limited", HTTPStatus: resp.StatusCode, Retry: true}
-	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusNotFound:
-		return remoteID, &ImageCallError{Code: "image_provider_unavailable", HTTPStatus: resp.StatusCode, Retry: true}
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return remoteID, &ImageCallError{Code: "image_provider_access_denied", HTTPStatus: resp.StatusCode, Retry: true, AlternateOnly: true}
+	case http.StatusPaymentRequired:
+		return remoteID, &ImageCallError{Code: "image_provider_billing_unavailable", HTTPStatus: resp.StatusCode, Retry: true, AlternateOnly: true}
+	case http.StatusNotFound:
+		return remoteID, &ImageCallError{Code: "image_provider_model_unavailable", HTTPStatus: resp.StatusCode, Retry: true, AlternateOnly: true}
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:
-		return remoteID, &ImageCallError{Code: "image_provider_rejected", HTTPStatus: resp.StatusCode}
+		return remoteID, classifyImageRejection(resp.StatusCode, resp.Body)
 	default:
 		return remoteID, &ImageCallError{Code: "image_delivery_unknown", HTTPStatus: resp.StatusCode, Unknown: true}
 	}
@@ -168,6 +173,38 @@ func (p *ImageProvider) post(ctx context.Context, route, requestID string, reque
 		return remoteID, &ImageCallError{Code: "image_provider_response_invalid", Charged: true}
 	}
 	return remoteID, nil
+}
+
+// An invalid request stays terminal unless machine-readable evidence identifies
+// the selected model as the problem. Never classify from provider prose.
+func classifyImageRejection(status int, body io.Reader) *ImageCallError {
+	failure := &ImageCallError{Code: "image_provider_invalid_request", HTTPStatus: status}
+	const maxErrorBytes = 8 << 10
+	raw, err := io.ReadAll(io.LimitReader(body, maxErrorBytes+1))
+	if err != nil || len(raw) > maxErrorBytes {
+		return failure
+	}
+	var envelope struct {
+		Error struct {
+			Code  string `json:"code"`
+			Param string `json:"param"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &envelope) != nil {
+		return failure
+	}
+	code, param := envelope.Error.Code, envelope.Error.Param
+	switch {
+	case (param == "" || param == "model") && (code == "model_not_supported" || code == "unsupported_model"),
+		code == "unsupported_value" && param == "model":
+		failure.Code = "image_provider_capability_unsupported"
+	case (param == "" || param == "model") && code == "model_not_found":
+		failure.Code = "image_provider_model_unavailable"
+	default:
+		return failure
+	}
+	failure.Retry, failure.AlternateOnly = true, true
+	return failure
 }
 
 func (p *ImageProvider) Generate(ctx context.Context, requestID, prompt, size string, maxBytes int) ([]byte, string, error) {

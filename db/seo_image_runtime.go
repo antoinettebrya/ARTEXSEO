@@ -114,15 +114,17 @@ type SEOImageAttempt struct {
 }
 
 type SEOImageOutcome struct {
-	Status        string `json:"-"`
-	Reason        string `json:"reason,omitempty"`
-	RemoteID      string `json:"provider_request_id,omitempty"`
-	Alt           string `json:"alt,omitempty"`
-	AssetID       string `json:"asset_id,omitempty"`
-	AssetSHA256   string `json:"asset_sha256,omitempty"`
-	InputTokens   int    `json:"input_tokens,omitempty"`
-	OutputTokens  int    `json:"output_tokens,omitempty"`
-	ChargedMicros int64  `json:"charged_micros"`
+	Status             string `json:"-"`
+	Reason             string `json:"reason,omitempty"`
+	RemoteID           string `json:"provider_request_id,omitempty"`
+	ProviderHTTPStatus int    `json:"provider_http_status,omitempty"`
+	AlternateOnly      bool   `json:"alternate_only,omitempty"`
+	Alt                string `json:"alt,omitempty"`
+	AssetID            string `json:"asset_id,omitempty"`
+	AssetSHA256        string `json:"asset_sha256,omitempty"`
+	InputTokens        int    `json:"input_tokens,omitempty"`
+	OutputTokens       int    `json:"output_tokens,omitempty"`
+	ChargedMicros      int64  `json:"charged_micros"`
 }
 
 type seoImageHistory struct {
@@ -133,7 +135,7 @@ type seoImageHistory struct {
 }
 
 func (h seoImageHistory) disablesCandidate() bool {
-	return h.Status == "denied" || h.Status == "retry" && h.Reason == "image_provider_unavailable"
+	return h.Status == "retry" && (h.AlternateOnly || h.Reason == "image_provider_unavailable")
 }
 
 type SEOImageWork struct {
@@ -217,17 +219,20 @@ func exhaustedSEOImage(plan seoimage.PlanItem, previous seoImageHistory) (SEOIma
 		return SEOImageStep{}, ErrSEOImageDeliveryUnknown
 	}
 	if plan.Required {
+		if (previous.Status == "denied" || previous.Status == "retry") && previous.Reason != "" {
+			return SEOImageStep{}, errors.New(previous.Reason)
+		}
 		return SEOImageStep{}, ErrSEOImageRequired
 	}
 	return SEOImageStep{}, nil
 }
 
 func (w SEOImageWork) retry(plan seoimage.PlanItem, step SEOImageStep, ordinal int, previous seoImageHistory) (SEOImageStep, error) {
-	if ordinal > w.Policy.MaxAttempts || previous.Status == "unknown" && !w.Policy.RetryUnknown {
+	if previous.Status == "denied" || ordinal > w.Policy.MaxAttempts || previous.Status == "unknown" && !w.Policy.RetryUnknown {
 		return exhaustedSEOImage(plan, previous)
 	}
 	switch previous.Status {
-	case "retry", "denied", "unknown":
+	case "retry", "unknown":
 		step.PreviousProfileID = previous.Model.ProfileID
 		step.previousID = previous.ID
 		step.afterUnknown = previous.Status == "unknown"
@@ -275,8 +280,8 @@ func (s SEOImageStep) role() string {
 
 // Candidates preserves the frozen ordering inside each group. After a provider
 // failure or uncertain call, unused alternatives precede previously tried ones.
-// A provider denial excludes that candidate from the remaining attempts for the
-// current generation role or the current visual check.
+// A model-specific provider failure excludes that candidate from the remaining
+// attempts for the current generation role or visual check.
 func (w SEOImageWork) Candidates(plan seoimage.PlanItem, step SEOImageStep, snapshot SEOModelSnapshot) []SEOModelCandidate {
 	tried := make(map[int64]bool)
 	denied := make(map[int64]bool)

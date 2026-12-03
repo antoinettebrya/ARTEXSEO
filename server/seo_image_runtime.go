@@ -55,9 +55,14 @@ func imageGenSize(aspect string) string {
 func imageProviderOutcome(err error, requestID string, reservedMicros int64) db.SEOImageOutcome {
 	out := db.SEOImageOutcome{Status: "unknown", Reason: "image_delivery_unknown", RemoteID: requestID, ChargedMicros: reservedMicros}
 	var providerErr *agent.ImageCallError
-	if !errors.As(err, &providerErr) || providerErr.Unknown {
+	if !errors.As(err, &providerErr) {
 		return out
 	}
+	out.ProviderHTTPStatus = providerErr.HTTPStatus
+	if providerErr.Unknown {
+		return out
+	}
+	out.AlternateOnly = providerErr.AlternateOnly
 	out.Status, out.Reason = "denied", providerErr.Code
 	if providerErr.Retry || providerErr.Charged {
 		out.Status = "retry"

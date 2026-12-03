@@ -46,7 +46,7 @@ func TestSEOImageContinuationUsesDurableGenerationAndReviewHistory(t *testing.T)
 	assertNext("", 0, 0, "", nil)
 }
 
-func TestSEOImageUnknownAndKnownDenialUseFrozenAlternatives(t *testing.T) {
+func TestSEOImageUnknownAndModelFailureUseFrozenAlternatives(t *testing.T) {
 	plan := seoimage.PlanItem{ID: "first", Required: true}
 	candidates := []SEOModelCandidate{
 		{SEOProfileRef: SEOProfileRef{ProfileID: 1}, Model: "primary"},
@@ -75,7 +75,8 @@ func TestSEOImageUnknownAndKnownDenialUseFrozenAlternatives(t *testing.T) {
 	}
 	assertNext("generate", 2, 1, true, 2, 3, 1)
 	gen2 := generation
-	gen2.ID, gen2.Generation, gen2.Model, gen2.Status = "two", 2, candidates[1], "denied"
+	gen2.ID, gen2.Generation, gen2.Model, gen2.Status = "two", 2, candidates[1], "retry"
+	gen2.Reason, gen2.AlternateOnly = "image_provider_capability_unsupported", true
 	work.history = append(work.history, gen2)
 	assertNext("generate", 3, 1, false, 3, 1)
 	gen3 := gen2
@@ -90,6 +91,26 @@ func TestSEOImageUnknownAndKnownDenialUseFrozenAlternatives(t *testing.T) {
 		SEOImageOutcome: SEOImageOutcome{Status: "unknown"}}
 	work.history = append(work.history, review1)
 	assertNext("visual", 3, 2, true, 2, 3, 1)
+}
+
+func TestSEOImageDenialRetainsReasonAndStopsPlan(t *testing.T) {
+	plan := seoimage.PlanItem{ID: "locked", Required: true}
+	work := SEOImageWork{Policy: SEOImagePolicy{MaxAttempts: 3, RetryUnknown: true}}
+	for _, reason := range []string{"image_provider_rejected", "image_provider_invalid_request", "image_visual_budget_exceeded"} {
+		work.history = []seoImageHistory{{
+			SEOImageAttempt: SEOImageAttempt{PlanID: plan.ID, Kind: "generate", Generation: 1, Attempt: 1},
+			SEOImageOutcome: SEOImageOutcome{Status: "denied", Reason: reason},
+		}}
+		next, err := work.Next(plan)
+		if err == nil || err.Error() != reason || next.Kind != "" {
+			t.Fatalf("denial %s was retried or lost: %+v %v", reason, next, err)
+		}
+	}
+	plan.Required = false
+	next, err := work.Next(plan)
+	if err != nil || next.Kind != "" {
+		t.Fatalf("optional denial blocked the rest of the article: %+v %v", next, err)
+	}
 }
 
 func TestSEOImageUnknownReceiptSurvivesLateSettlement(t *testing.T) {
