@@ -211,6 +211,8 @@ AND v.observed_at>=statement_timestamp()-make_interval(hours=>$7)`,
 				return nil, ErrSEOReleaseAuthority
 			}
 			available["document.json\n"+wordpress.Hash(buf)] = true
+			resolved = append(resolved, SEOTemplateResolvedRoute{Route: path, Context: observation.Evidence.Context, Evidence: id,
+				Source: fmt.Sprintf("elementor:%d", req.Elementor.ObjectID), TemplateHash: req.Elementor.SourceHash})
 			continue
 		}
 		if native {
@@ -221,12 +223,16 @@ AND v.observed_at>=statement_timestamp()-make_interval(hours=>$7)`,
 				return nil, ErrSEOReleaseAuthority
 			}
 			available["template.html\n"+source.Hash] = true
+			resolved = append(resolved, SEOTemplateResolvedRoute{Route: path, Context: observation.Evidence.Context, Evidence: id,
+				Source: source.BlockID, TemplateHash: source.Hash})
 			impacts = append(impacts, source.ID)
 			continue
 		}
 		if observation.Evidence.Source.Adapter != "classic_theme" || observation.Evidence.ParentTheme != observation.Evidence.Theme {
 			return nil, ErrSEOReleaseAuthority
 		}
+		resolved = append(resolved, SEOTemplateResolvedRoute{Route: path, Context: observation.Evidence.Context, Evidence: id,
+			Source: observation.Evidence.Source.RelativePath, TemplateHash: observation.Evidence.Source.Hash})
 		for _, source := range append([]wordpress.TemplateSource{observation.Evidence.Source}, observation.Evidence.Parts...) {
 			if slices.Contains(p.Settings.Implementation.Files, source.RelativePath) && source.Theme == p.Settings.Implementation.Theme {
 				available[source.RelativePath+"\n"+source.Hash] = true
