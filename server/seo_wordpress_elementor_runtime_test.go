@@ -1,0 +1,246 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/wordpress"
+	"github.com/Autumn-27/norma/llm"
+)
+
+type elementorCanaryTransport struct {
+	base           http.RoundTripper
+	plans          atomic.Int32
+	sends          atomic.Int32
+	lookupFailures atomic.Int32
+	restoreID      atomic.Pointer[string]
+}
+
+func (x *elementorCanaryTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	var deployment int32
+	if r.Method == http.MethodPost {
+		if strings.HasSuffix(r.URL.Path, "/preflight") {
+			x.plans.Add(1)
+		}
+		if r.URL.Path == "/wp-json/artexseo/v3/template-deployments" {
+			deployment = x.sends.Add(1)
+		}
+	}
+	if id := x.restoreID.Load(); id != nil && r.Method == http.MethodGet &&
+		r.URL.Path == "/wp-json/artexseo/v3/template-deployments/"+*id && x.lookupFailures.CompareAndSwap(0, 1) {
+		return nil, context.DeadlineExceeded
+	}
+	response, err := x.base.RoundTrip(r)
+	if deployment != 2 || err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+		return response, err
+	}
+	var receipt wordpress.TemplateDeploymentReceipt
+	defer response.Body.Close()
+	if err := json.NewDecoder(response.Body).Decode(&receipt); err != nil || !wordpress.ValidID(receipt.OperationID) || !wordpress.ValidID(receipt.Parent) {
+		return nil, errors.New("the second deployment was not a signed native restoration")
+	}
+	// Simulate the already-applied restoration losing its HTTP response and
+	// the first original-operation GET timing out. Native saves must not repeat.
+	x.restoreID.Store(&receipt.OperationID)
+	return nil, context.DeadlineExceeded
+}
+
+func TestSEOElementorSharedRecovery(t *testing.T) {
+	dir := os.Getenv("ARTEX_WP_ELEMENTOR_RUNTIME_DIR")
+	if dir == "" {
+		t.Skip("requires integrations/wordpress/test/elementor-runtime.sh")
+	}
+	ctx := t.Context()
+	const route = "/native-elementor/"
+	object, err := strconv.ParseInt(os.Getenv("ARTEX_WP_ELEMENTOR_OBJECT"), 10, 64)
+	if err != nil || object < 1 {
+		t.Fatalf("fixture object: %v", err)
+	}
+	runner := filepath.Join(dir, "preview")
+	if _, err := os.Stat(runner); err != nil {
+		t.Fatal(err)
+	}
+	wp := newWPFixture(t)
+	site := db.SEOSite{ID: wpFixtureSite, Name: "原生 Elementor 验收", Origin: wpFixtureOrigin, Pages: []string{"/", route}, Language: "zh-cn"}
+	f := newSEOImageWorkflowTestForSite(t, seoImageWorkflowCase{}, site, route)
+	scope := &elementorCanaryTransport{base: wp.transport.base}
+	f.s.seoWordPressTransport = scope
+	armSEOReleaseFixture(t, f.s, site, f.owner, seoReleaseWorkflowFixture{transport: &wpReleaseFixtureTransport{base: scope}, credential: wp.credential})
+	client, err := wordpress.New(site.Origin, site.ID, wp.credential, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile, err := client.DiscoverCapabilities(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := client.GetReleaseIdentity(ctx, profile.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, err := client.DiscoverActiveTemplate(ctx, identity, route)
+	if err != nil || live.Status != "resolved" || live.Builder == nil {
+		t.Fatalf("live discovery: %+v %v", live, err)
+	}
+	target := wordpress.ElementorDeploymentTarget{ObjectID: object, ObjectType: "page", DocumentType: "wp-page", Path: route}
+	before, err := client.ReadElementorDocument(ctx, identity, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mount := filepath.Join(t.TempDir(), "preview.json")
+	raw, _ := json.Marshal([]seoMountedTheme{{Site: site.ID, Preview: runner}})
+	if err := os.WriteFile(mount, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_SEO_THEME_SOURCE_CONFIG", mount)
+	var writer, review, visual atomic.Int32
+	const changed = "隔离运行器已审核标题"
+	const name = "document.json"
+	f.s.engine.seoPlanProvider = func(ref db.SEOProfileRef, _ *db.LLMProfile) (llm.Provider, error) {
+		return seoWorkflowFixtureProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+			var input db.SEOWorkflowInput
+			for _, msg := range req.Messages {
+				if msg.Role == llm.RoleUser && json.Unmarshal([]byte(msg.Text()), &input) == nil && input.Template != nil {
+					break
+				}
+			}
+			if input.Template == nil || input.Template.Run.Elementor == nil || len(input.Template.Run.Files) != 1 ||
+				len(input.Template.Run.Native) != 1 || len(req.Tools) != 0 {
+				return llm.Message{}, "", llm.Usage{}, errors.New("native document was not frozen into independent role input")
+			}
+			template := input.Template
+			doc := template.Run.Elementor
+			if doc.ObjectID != object || template.Run.Native[0].Route != route || template.Run.Files[0].Path != name {
+				return llm.Message{}, "", llm.Usage{}, errors.New("incorrect source scope")
+			}
+			edit := wordpress.ElementorEdits{Contract: wordpress.ElementorEditContract, SourceHash: doc.SourceHash,
+				Changes: []wordpress.ElementorEdit{{Node: "caab002", Field: "title", Value: json.RawMessage(strconv.Quote(changed))}}}
+			patch, _ := json.Marshal(edit)
+			var output any
+			if input.Definition.Role == db.SEOContentRole && ref.ProfileID == f.profiles[db.SEOContentRole] {
+				output = map[string]any{"changes": []db.SEOTemplateProposedChange{{Path: name, Before: template.Run.Files[0].Hash, Text: string(patch)}}}
+				writer.Add(1)
+			} else if input.Definition.Role == db.SEOReviewerRole && ref.ProfileID == f.profiles[db.SEOReviewerRole] &&
+				template.Candidate != nil && len(template.CandidateFiles) == 1 &&
+				strings.Contains(template.CandidateFiles[0].Text, changed) {
+				output = db.SEOTemplateCodeReview{Candidate: template.Candidate.Hash, Verdict: "passed", Findings: []string{}}
+				review.Add(1)
+			} else {
+				return llm.Message{}, "", llm.Usage{}, fmt.Errorf("unexpected role or no exact patch: %s", input.Definition.Role)
+			}
+			raw, err := json.Marshal(output)
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(string(raw))}}, "end_turn",
+				llm.Usage{InputTokens: 400, OutputTokens: 200}, err
+		}}, nil
+	}
+	visualModel := httptest.NewServer(sharedThemeVisualModel(t, f.pg, 2, &visual))
+	defer visualModel.Close()
+	f.bind(db.SEOVisualQARole, db.LLMProfile{Name: "原生视觉独立审核", Format: "openai", Model: "isolated-template-vision",
+		BaseURL: visualModel.URL + "/v1", APIKey: "loopback-fixture", VisionInput: true, MaxTokens: 1800, PriceInputPerM: .01, PriceOutputPerM: .01})
+	tx, err := f.pg.BeginSEOBridge(ctx, site.ID, f.owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	_, err = tx.SaveSEOTemplatePolicy(db.SEOBridgeMember{ID: f.owner, Role: "site_owner", Revision: 1}, db.SEOTemplateDiscoveryChange{
+		Settings: db.SEOTemplateDiscoverySettings{Enabled: true, Paths: []string{route}, Batch: 1, IntervalHours: 24,
+			Implementation: &db.SEOTemplateImplementationSettings{Theme: live.Theme, Routes: []string{route}, Files: []string{name},
+				ElementorID: object, AutoPublish: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if t.Failed() {
+			var rows []byte
+			_ = f.pg.QueryRowContext(ctx, `SELECT COALESCE(jsonb_agg(jsonb_build_array(task.state,stage.stage_type,
+               stage.state,stage.output_snapshot->>'error',stage.output_snapshot->'result') ORDER BY stage.created_at),'[]'::jsonb)
+               FROM seo.tasks task JOIN seo.task_stages stage ON (task.site_id,task.id)=(stage.site_id,stage.seo_task_id) WHERE task.site_id=$1`, site.ID).Scan(&rows)
+			t.Logf("stage states: %s", string(rows))
+			_ = f.pg.QueryRowContext(ctx, `SELECT COALESCE(jsonb_agg(jsonb_build_array(route,status,reason)),'[]'::jsonb) FROM seo.template_source_versions WHERE site_id=$1`, site.ID).Scan(&rows)
+			t.Logf("source states: %s", string(rows))
+			if out, err := os.ReadFile(filepath.Join(dir, "renderer.log")); err == nil {
+				t.Logf("renderer errors: %s", string(out))
+			}
+		}
+	}()
+	scheduler := newScheduler(f.s)
+	scheduler.tick = 150 * time.Millisecond
+	run, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); scheduler.Run(run) }()
+	defer func() { cancel(); <-done }()
+	var taskID string
+	waitSEOAcceptanceFor(t, 40*time.Second, "native Elementor Scheduler admission", func() bool {
+		err := f.pg.QueryRowContext(ctx, `SELECT task_id FROM seo.template_implementation_runs WHERE site_id=$1`, site.ID).Scan(&taskID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal(err)
+		}
+		return err == nil
+	})
+	var task db.SEOSharedTask
+	waitSEOAcceptanceFor(t, 75*time.Second, "native Elementor canary", func() bool {
+		task = f.status(taskID)
+		return task.State == "failed" || task.State == "completed"
+	})
+	if task.State != "completed" || writer.Load() != 1 || review.Load() != 1 || visual.Load() != 1 {
+		t.Fatalf("state=%s reason=%s writer=%d code=%d visual=%d", task.State, task.EndReason, writer.Load(), review.Load(), visual.Load())
+	}
+	proof, exists, err := f.pg.SEOTemplatePreview(ctx, site.ID, taskID)
+	if err != nil || !exists || len(proof.Frames) != 2 || !wordpress.ValidHash(proof.NativeTarget) {
+		t.Fatalf("two real frames required: %+v %v", proof, err)
+	}
+	loadOperation := func(action string) wordpress.TemplateDeployment {
+		t.Helper()
+		var raw []byte
+		var op wordpress.TemplateDeployment
+		err := f.pg.QueryRowContext(ctx, `SELECT record FROM seo.template_native_releases WHERE (site_id,task_id,action)=($1,$2,$3)`,
+			site.ID, taskID, action).Scan(&raw)
+		if err != nil || json.Unmarshal(raw, &op) != nil || !wordpress.ValidID(op.OperationID) {
+			t.Fatalf("missing %s command in shared workflow ledger: %v", action, err)
+		}
+		return op
+	}
+	apply, restored := loadOperation("apply"), loadOperation("restore")
+	var restoredEvents, lostEvents int
+	err = f.pg.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE event='restored'), count(*) FILTER (WHERE event='delivery_unknown')
+FROM seo.template_native_release_events WHERE (site_id,operation_id)=($1,$2)`, site.ID, restored.OperationID).Scan(&restoredEvents, &lostEvents)
+	if err != nil || restoredEvents != 1 || lostEvents != 1 || apply.TargetVersion != proof.NativeTarget || restored.Parent != apply.OperationID ||
+		restored.BaseVersion != apply.TargetVersion || restored.TargetVersion != before.SourceHash ||
+		scope.plans.Load() != 1 || scope.sends.Load() != 2 || scope.lookupFailures.Load() != 1 {
+		t.Fatalf("native restore was not recovered: restored=%d unknown=%d preflights=%d posts=%d lost reads=%d error=%v",
+			restoredEvents, lostEvents, scope.plans.Load(), scope.sends.Load(), scope.lookupFailures.Load(), err)
+	}
+	var writes, completed, lostResponses int
+	err = f.pg.QueryRowContext(ctx, `SELECT
+(SELECT count(*) FROM seo.template_dispatches WHERE (site_id,task_id)=($1,$2) AND attempts=1),
+(SELECT count(*) FROM seo.template_dispatches WHERE (site_id,task_id)=($1,$2) AND state='restored'),
+(SELECT count(*) FROM seo.template_dispatch_events WHERE (site_id,operation_id)=($1,$3) AND state='delivery_unknown' AND reason LIKE 'response_lost:%')`,
+		site.ID, taskID, restored.OperationID).Scan(&writes, &completed, &lostResponses)
+	if err != nil || writes != 2 || completed != 2 || lostResponses != 1 {
+		t.Fatalf("durable native recovery ledger: sends=%d terminal=%d lost responses=%d error=%v", writes, completed, lostResponses, err)
+	}
+	verified, err := client.ReadElementorDocument(ctx, identity, target)
+	if err != nil || verified.SourceHash != before.SourceHash || verified.AuthorID != before.AuthorID || verified.URL != before.URL ||
+		!client.VerifyElementorPublicSlots(ctx, route, before, apply, true) {
+		t.Fatalf("original native version and independent public render were not restored: %v", err)
+	}
+	t.Logf("verified original native document and public render for task %s, apply %s, restore %s", taskID, apply.OperationID, restored.OperationID)
+}

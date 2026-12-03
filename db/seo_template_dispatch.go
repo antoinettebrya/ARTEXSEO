@@ -1,0 +1,170 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"time"
+)
+
+// Template dispatch has its own durable status, while execution continues to
+// run through the original task, Scheduler and Intent lease.
+type SEOTemplateDispatchState struct {
+	State    string     `json:"state"`
+	Attempts int        `json:"attempts"`
+	NextAt   *time.Time `json:"next_at,omitempty"`
+	Reason   string     `json:"reason,omitempty"`
+}
+
+type SEOTemplateDispatchView struct {
+	Operation string `json:"operation_id"`
+	Action    string `json:"action"`
+	SEOTemplateDispatchState
+}
+
+func (d *DB) templateDispatchView(ctx context.Context, site, task string) ([]SEOTemplateDispatchView, error) {
+	rows, err := d.QueryContext(ctx, `SELECT operation_id,action,state,attempts,next_at,reason FROM seo.template_dispatches
+WHERE (site_id,task_id)=($1,$2) ORDER BY action`, site, task)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SEOTemplateDispatchView
+	for rows.Next() {
+		var dispatch SEOTemplateDispatchView
+		if err := rows.Scan(&dispatch.Operation, &dispatch.Action, &dispatch.State, &dispatch.Attempts, &dispatch.NextAt, &dispatch.Reason); err != nil {
+			return nil, err
+		}
+		out = append(out, dispatch)
+	}
+	return out, rows.Err()
+}
+
+const templateDispatchPending = `('reserved','sending','not_sent','delivery_unknown','readback_pending')`
+
+func reserveSEOTemplateDispatch(x *SEOBridgeTx, task lockedSEOWorkflow, op, transport, action string) error {
+	_, err := x.q.ExecContext(x.ctx, `WITH reserved AS (
+INSERT INTO seo.template_dispatches(site_id,task_id,operation_id,transport,action,state)
+VALUES($1,$2,$3,$4,$5,'reserved') ON CONFLICT DO NOTHING RETURNING *
+)
+INSERT INTO seo.template_dispatch_events(site_id,operation_id,action,state,attempt,reason)
+SELECT site_id,operation_id,action,state,attempts,reason FROM reserved`, task.site, task.task, op, transport, action)
+	return err
+}
+
+func (d *DB) SEOTemplateDispatch(ctx context.Context, shared, intent int64, token, op, action string) (SEOTemplateDispatchState, error) {
+	var out SEOTemplateDispatchState
+	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)
+	if err != nil {
+		return out, err
+	}
+	defer tx.Close()
+	err = tx.q.QueryRowContext(ctx, `SELECT state,attempts,next_at,reason FROM seo.template_dispatches
+WHERE (site_id,task_id,operation_id,action)=($1,$2,$3,$4)`, task.site, task.task, op, action).
+		Scan(&out.State, &out.Attempts, &out.NextAt, &out.Reason)
+	if err != nil {
+		return out, err
+	}
+	return out, tx.Commit()
+}
+
+// BeginSEOTemplateDispatch commits a send fence before remote I/O. A file
+// worker's locked status may establish that a prepared pointer never moved.
+// Native operations are eligible only when this ledger proves no send.
+func (d *DB) BeginSEOTemplateDispatch(ctx context.Context, shared, intent int64, token, op, action string, confirmedNotExecuted bool) (bool, error) {
+	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Close()
+	run, err := readSEOTemplateImplementationRun(ctx, tx.q, task.site, task.task)
+	if err != nil {
+		return false, err
+	}
+	if tx.Site.Status != "active" || !run.Policy.AutoPublish {
+		return false, ErrSEOReleaseAuthority
+	}
+	if _, err := prepareSEOTemplateImplementation(ctx, tx.q, run.SEOTemplateImplementationRequest); err != nil {
+		return false, err
+	}
+	var withinDeadline, profilesActive bool
+	err = tx.q.QueryRowContext(ctx, `SELECT COALESCE(task.deadline_at>clock_timestamp(),true),
+EXISTS(SELECT 1 FROM seo.template_candidates c JOIN seo.template_code_reviews review USING(site_id,task_id,revision)
+JOIN seo.template_visual_attempts vision ON (vision.site_id,vision.task_id,vision.candidate_sha256)=(c.site_id,c.task_id,c.candidate_sha256)
+JOIN seo.template_visual_results result ON (result.site_id,result.attempt_id)=(vision.site_id,vision.id)
+WHERE (c.site_id,c.task_id)=($2,$3) AND review.verdict='passed' AND result.record->>'status'='passed'
+AND c.revision=(SELECT max(revision) FROM seo.template_candidates WHERE (site_id,task_id)=($2,$3))
+AND 3=(SELECT count(*) FROM public.llm_profiles p WHERE p.seo_revoked_at IS NULL AND p.id IN (
+ NULLIF(c.record#>>'{writer_profile,profile_id}','')::bigint,
+ NULLIF(review.record#>>'{reviewer_profile,profile_id}','')::bigint,
+ NULLIF(vision.profile->>'profile_id','')::bigint)))
+FROM public.tasks task WHERE task.id=$1`, shared, task.site, task.task).Scan(&withinDeadline, &profilesActive)
+	if err != nil {
+		return false, err
+	}
+	if !withinDeadline || !profilesActive {
+		return false, ErrSEOReleaseAuthority
+	}
+	if _, err := tx.q.ExecContext(ctx, `SET LOCAL synchronous_commit = on`); err != nil {
+		return false, err
+	}
+	res, err := tx.q.ExecContext(ctx, `WITH started AS (
+UPDATE seo.template_dispatches SET state='sending',attempts=attempts+1,reason='',next_at=NULL
+WHERE (site_id,task_id,operation_id,action)=($1,$2,$3,$4) AND recover_until>clock_timestamp()
+AND (state IN ('reserved','not_sent') OR $5 AND transport='file' AND state IN ('sending','delivery_unknown','readback_pending'))
+RETURNING *)
+INSERT INTO seo.template_dispatch_events(site_id,operation_id,action,state,attempt,reason)
+SELECT site_id,operation_id,action,state,attempts,reason FROM started`, task.site, task.task, op, action, confirmedNotExecuted)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n != 1 {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+func (d *DB) RecordSEOTemplateDispatch(ctx context.Context, shared, intent int64, token, op, action, state, reason string) error {
+	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)
+	if err != nil {
+		return err
+	}
+	defer tx.Close()
+	_, err = tx.q.ExecContext(ctx, `WITH observed AS (
+UPDATE seo.template_dispatches SET state=$5,reason=$6,next_at=NULL
+WHERE (site_id,task_id,operation_id,action)=($1,$2,$3,$4) AND state IN `+templateDispatchPending+`
+AND (state,reason) IS DISTINCT FROM ($5,$6) RETURNING *)
+INSERT INTO seo.template_dispatch_events(site_id,operation_id,action,state,attempt,reason)
+SELECT site_id,operation_id,action,state,attempts,reason FROM observed`, task.site, task.task, op, action, state, reason)
+	if err != nil {
+		return err
+	}
+	if state == "conflict" {
+		if _, err := tx.q.ExecContext(ctx, `UPDATE seo.template_route_states route SET next_at=LEAST(route.next_at,clock_timestamp())
+FROM seo.template_implementation_runs run WHERE (run.site_id,run.task_id)=($1,$2)
+AND route.site_id=run.site_id AND route.latest_version::text=run.record->'evidence_versions'->>route.route`, task.site, task.task); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func templateRecoveryPending(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow) (bool, error) {
+	var pending bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seo.template_dispatches
+WHERE (site_id,task_id)=($1,$2) AND state IN `+templateDispatchPending+` AND recover_until>clock_timestamp())`,
+		w.site, w.task).Scan(&pending)
+	return pending, err
+}
+
+func stopSEOTemplateDispatches(ctx context.Context, tx *sql.Tx, shared int64, reason string) error {
+	_, err := tx.ExecContext(ctx, `WITH closed AS (
+UPDATE seo.template_dispatches dispatch SET state=CASE
+ WHEN dispatch.state IN ('reserved','not_sent') THEN 'not_executed'
+ WHEN $2='cancelled' THEN 'cancelled' ELSE 'exhausted' END,
+ reason=$2,next_at=NULL FROM seo.tasks task WHERE task.shared_task_id=$1
+ AND (dispatch.site_id,dispatch.task_id)=(task.site_id,task.id) AND dispatch.state IN `+templateDispatchPending+` RETURNING dispatch.*)
+INSERT INTO seo.template_dispatch_events(site_id,operation_id,action,state,attempt,reason)
+SELECT site_id,operation_id,action,state,attempts,reason FROM closed`, shared, reason)
+	return err
+}

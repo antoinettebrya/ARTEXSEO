@@ -152,13 +152,14 @@ func TestWordPressR604ElementorDeployment(t *testing.T) {
 		if err := json.Unmarshal(managedFixtureFile(t, "ARTEX_WP_ELEMENTOR_ORIGINAL"), &original); err != nil {
 			t.Fatal(err)
 		}
-		cmd.Parent, cmd.Task = original.OperationID, original.Task
-		cmd.BaseVersion, cmd.TargetVersion = original.TargetVersion, original.BaseVersion
-		payload, err := json.Marshal(fixture.Patch.ElementorDeploymentTarget)
+		prior, err := client.LookupTemplateDeployment(ctx, original.OperationID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		cmd.Patch = string(payload)
+		cmd, err = BuildElementorRestoreCommand(original, prior, fixture.Patch.ElementorDeploymentTarget, cmd.OperationID, cmd.Deadline)
+		if err != nil {
+			t.Fatal(err)
+		}
 	} else {
 		cmd.Patch = string(managedFixtureFile(t, "ARTEX_WP_ELEMENTOR_WIRE_PLAN"))
 	}
@@ -189,8 +190,18 @@ func TestWordPressR604ElementorDeployment(t *testing.T) {
 	if phase == "publish" {
 		stale := cmd
 		stale.OperationID = uuid.NewString()
-		if err := send(stale); !errors.Is(err, ErrConflict) {
+		var refusal *TemplateDeploymentSendFailure
+		if err := send(stale); !errors.Is(err, ErrConflict) || !errors.As(err, &refusal) || refusal.State != TemplateDeploymentRejected ||
+			refusal.Code != "artexseo_elementor_deployment_source_changed" {
 			t.Fatalf("stale source accepted as a new operation: %v", err)
+		}
+		stale.Deadline = time.Now().Add(-5 * time.Second)
+		if err := client.ConfirmTemplateDeploymentNotExecuted(ctx, stale); err != nil {
+			t.Fatalf("signed expired absence: %v", err)
+		}
+		stale.OperationID = cmd.OperationID
+		if err := client.ConfirmTemplateDeploymentNotExecuted(ctx, stale); !errors.Is(err, ErrConflict) {
+			t.Fatalf("signed absence ignored an existing operation: %v", err)
 		}
 		encoded, err := json.Marshal(cmd)
 		if err != nil {

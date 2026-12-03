@@ -112,6 +112,16 @@ check_elementor Elementor_pilot_scope configure_elementor_pilot
 check_elementor Elementor_fixture_seed seed_elementor
 object="$(awk '/^[1-9][0-9]*$/ {print; exit}' "$fixture/elementor-seed.log")"
 test -n "$object"
+if [ -n "${2:-}" ]; then
+  case "$2" in
+    --runtime-preview|--runtime-target)
+      # shellcheck source=integrations/wordpress/test/elementor-runtime-site.sh
+      source integrations/wordpress/test/elementor-runtime-site.sh
+      exit
+      ;;
+    *) exit 2 ;;
+  esac
+fi
 check_elementor Elementor_public_baseline node integrations/wordpress/test/elementor-browser.cjs "$object" original
 check_elementor Elementor_native_preflight_and_conflicts preview_elementor "$object"
 check_elementor Elementor_signed_read_and_preflight signed_elementor plan

@@ -162,6 +162,21 @@ switch ($args[0] ?? '') {
 case 'seed':
     fixture_elementor_seed();
     break;
+case 'runtime-render':
+    $object_id = (int) $args[1];
+    $current = artexseo_elementor_snapshot($object_id);
+    $edits = json_decode(base64_decode($args[2], true), true, 32, JSON_THROW_ON_ERROR);
+    $plan = artexseo_elementor_plan($current, $edits);
+    fixture_elementor_assert($current['document']->save(array('elements' => $plan['elements'])), 'preview native save failed');
+    $document = artexseo_elementor_snapshot($object_id);
+    fixture_elementor_assert($document['snapshot']['source_hash'] === $plan['target_hash'], 'preview native reopen target mismatch');
+    echo wp_json_encode(array('target_hash' => $plan['target_hash'], 'core' => get_bloginfo('version'))) . PHP_EOL;
+    break;
+case 'runtime-fail-published':
+    $object_id = (int) $args[1];
+    $source = artexseo_elementor_snapshot($object_id)['snapshot']['source_hash'];
+    update_option('artexseo_fixture_elementor_runtime_fault', array('object' => $object_id, 'original' => $source), false);
+    break;
 case 'plan':
     fixture_elementor_preview((int) ($args[1] ?? 0));
     break;

@@ -70,7 +70,15 @@ export interface Workflow {
   usage: Usage;
   report?: Result;
   recovery?: string;
+  template_dispatch?: { operation_id: string; action: string; state: string; attempts: number; next_at?: string; reason?: string }[];
 }
+
+const templateDispatchStatus: Record<string, string> = {
+  reserved: "已预留，待发送", sending: "派发中", not_sent: "确认尚未送达", delivery_unknown: "待核对原操作",
+  readback_pending: "等待独立回读", rejected: "发布端明确拒绝", not_executed: "已确认未执行", verified: "已公开验证",
+  restored: "已完成恢复并回读", conflict: "当前版本冲突", expired: "许可过期", authority_changed: "当前授权已变更",
+  exhausted: "对账时限已用完", cancelled: "任务已取消",
+};
 
 function ResultText({ result }: { result: Result }) {
   if (result.template_diff?.length) {
@@ -192,6 +200,16 @@ export function WorkflowDetails({
         {typeof workflow.usage.cost_eur === "number" && <span>{t("Recorded model cost")} €{workflow.usage.cost_eur.toFixed(4)}</span>}
       </div>
       {workflow.recovery && <p role="status" className="text-sm text-muted-foreground">{t(workflow.recovery)}</p>}
+      {Boolean(workflow.template_dispatch?.length) && <ul className="space-y-2 rounded-md border p-3 text-sm">
+        {workflow.template_dispatch?.map((dispatch) => <li key={dispatch.action} className="break-words">
+          <p>{dispatch.action === "restore" ? "恢复" : "发布"} · {templateDispatchStatus[dispatch.state] ?? dispatch.state} · 发送尝试 {dispatch.attempts} 次</p>
+          <p className="text-xs text-muted-foreground">
+            <code>{dispatch.operation_id}</code>
+            {dispatch.reason && <> · {pageCatalogStateLabel(dispatch.reason)}</>}
+            {dispatch.next_at && <> · 下次核对 {new Date(dispatch.next_at).toLocaleString("zh-CN", { hour12: false })}</>}
+          </p>
+        </li>)}
+      </ul>}
       {canRecover && workflow.revision < 3 && (
         <Button variant="outline" size="sm" disabled={working} onClick={() => onControl("replan")}>{t("Replan workflow")}</Button>
       )}

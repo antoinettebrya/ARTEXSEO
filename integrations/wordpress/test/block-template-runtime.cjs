@@ -78,7 +78,7 @@ echo wp_json_encode(array('wordpress'=>get_bloginfo('version'),'validator'=>'nat
       });
       assert.ok(body.includes("共享流程更新区块"));
       const screenshot = await page.screenshot({fullPage:true,animations:"disabled"});
-      captures.push({route:"/",width,template_sha256:bodyHash,public_body_sha256:digest(body),screenshot:screenshot.toString("base64")});
+      captures.push({route:"/",width,template_sha256:bodyHash,public_body_sha256:digest(body),public_html:(await response.body()).toString("utf8"),screenshot:screenshot.toString("base64")});
       await preview.close();
     }
     process.stdout.write(JSON.stringify({contract_version: request.contract_version,candidate_sha256:request.candidate_sha256,

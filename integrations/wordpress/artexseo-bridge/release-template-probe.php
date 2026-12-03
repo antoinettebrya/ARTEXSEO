@@ -37,6 +37,8 @@ function artexseo_template_probe_claim(): array {
 final class Artexseo_Template_Observation {
     private array $sources = array();
     private array $included = array();
+    private string $assetMarkup = '';
+    private array $styleFiles = array();
     private array $elementorLibraries = array();
     private string $elementorMarkupTail = '';
     private array $details;
@@ -65,9 +67,12 @@ final class Artexseo_Template_Observation {
         } elseif ($subject instanceof WP_Post_Type) {
             $this->details['object_type'] = 'post_type:' . $subject->name;
         }
-        // Initial includes are WordPress bootstrap files. Only observe theme
-        // PHP loaded by this actual top-level template and its dependencies.
+        // Theme bootstrap helpers, such as the active functions.php, are
+        // real dependencies. WordPress and plugin paths fail the theme scope.
         $this->included = get_included_files();
+        foreach ($this->included as $file) {
+            $this->classicPart($file);
+        }
     }
 
     private function record(array $source): void {
@@ -182,6 +187,74 @@ final class Artexseo_Template_Observation {
         $this->elementorMarkupTail = substr($chunk, -64);
     }
 
+    private function observeStylesheet(string $url, int $depth = 0, string $parent = ''): void {
+        if ($depth > 4 || count($this->styleFiles) >= 32 || strlen($url) > 768 || strpbrk($url, "\\<>") !== false) {
+            return;
+        }
+        if ($parent !== '' && !preg_match('#^(?:[a-z][a-z0-9+.-]*:|/)#i', $url)) {
+            $url = substr($parent, 0, (int) strrpos($parent, '/') + 1) . $url;
+        }
+        if (str_starts_with($url, '//')) {
+            $url = 'https:' . $url;
+        } elseif (str_starts_with($url, '/')) {
+            $url = $this->claim['origin'] . $url;
+        }
+        $parts = wp_parse_url($url);
+        if (!is_array($parts) || ($parts['scheme'] ?? '') !== 'https' ||
+            'https://' . ($parts['host'] ?? '') !== $this->claim['origin'] ||
+            isset($parts['user']) || isset($parts['pass']) || isset($parts['port']) || isset($parts['fragment']) || !isset($parts['path'])) {
+            return;
+        }
+        $path = $parts['path'];
+        foreach (array(array(get_stylesheet_directory_uri(), get_stylesheet_directory()),
+            array(get_template_directory_uri(), get_template_directory())) as list($uri, $directory)) {
+            $base = rtrim((string) wp_parse_url($uri, PHP_URL_PATH), '/') . '/';
+            if ($base === '/' || !str_starts_with($path, $base)) {
+                continue;
+            }
+            $relative = substr($path, strlen($base));
+            if (preg_match('#^(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.css$#D', $relative) !== 1 ||
+                isset($this->styleFiles[$path])) {
+                return;
+            }
+            $file = realpath($directory . '/' . $relative);
+            if ($file === false || artexseo_template_path_under($file, $directory) !== $relative) {
+                return;
+            }
+            $this->styleFiles[$path] = true;
+            $source = artexseo_template_file_source($file, 'classic_css', 'stylesheet');
+            if (!$source) {
+                $this->incomplete = true;
+                return;
+            }
+            $this->record($source);
+            // Support ordinary local, relative CSS imports. Other formats
+            // stay outside the editable discovery scope.
+            $css = file_get_contents($file, false, null, 0, 1024 * 1024);
+            if (is_string($css)) {
+                $clean = preg_replace('#/\*.*?\*/#s', '', $css);
+                if (is_string($clean) && preg_match_all('~@import\s+(?:url\(\s*)?([\x22\x27]?)([a-zA-Z0-9_./-]+\.css)\1~i', $clean, $imports)) {
+                    foreach (array_slice($imports[2], 0, 32) as $import) {
+                        $this->observeStylesheet($import, $depth + 1, $this->claim['origin'] . $path);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    private function observeStylesheets(): void {
+        $tags = new WP_HTML_Tag_Processor($this->assetMarkup);
+        while ($tags->next_tag('LINK')) {
+            $relationship = $tags->get_attribute('rel');
+            $href = $tags->get_attribute('href');
+            if (is_string($relationship) && is_string($href) &&
+                preg_match('/(?:^|\s)stylesheet(?:$|\s)/i', $relationship) === 1) {
+                $this->observeStylesheet($href);
+            }
+        }
+    }
+
     public function finish(): void {
         foreach (array_diff(get_included_files(), $this->included) as $file) {
             $this->classicPart($file);
@@ -192,9 +265,13 @@ final class Artexseo_Template_Observation {
 
     public function buffer(string $html, int $phase): string {
         $this->observeElementorMarkup($html);
+        if (strlen($this->assetMarkup) < 256 * 1024) {
+            $this->assetMarkup .= substr($html, 0, 256 * 1024 - strlen($this->assetMarkup));
+        }
         if (!($phase & PHP_OUTPUT_HANDLER_FINAL)) {
             return '';
         }
+        $this->observeStylesheets();
         $details = $this->details;
         if (!$details['source']) {
             $details['status'] = 'unsupported';

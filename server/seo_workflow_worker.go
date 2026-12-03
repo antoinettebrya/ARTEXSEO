@@ -130,7 +130,10 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 			timeout = 8 * time.Minute
 		}
 		deadline := time.Now().Add(timeout)
-		if taskDeadline := e.taskDeadline(t); taskDeadline > 0 {
+		// Template sends still require the original task deadline in the
+		// dispatch transaction. An existing operation's read-only recovery
+		// has its own durable horizon and may outlive that deadline.
+		if taskDeadline := e.taskDeadline(t); taskDeadline > 0 && stage.Type != db.SEOTemplatePublishStage {
 			deadline = minTime(deadline, time.Unix(taskDeadline, 0))
 		}
 		hostCtx, cancel := context.WithDeadline(ctx, deadline)

@@ -424,6 +424,7 @@ add_action('rest_api_init', static function (): void {
 });
 
 function artexseo_elementor_deployment_apply(mysqli $db, array $wire, array $patch, ?array $parent): array {
+    // Restore selects the exact parent target. Only the parent journal supplies inverse edits.
     $keys = array('object_id', 'object_type', 'document_type', 'path');
     if ($parent === null) {
         $keys = array_merge($keys, array('edits', 'approved_attachment_ids'));
@@ -476,7 +477,7 @@ function artexseo_elementor_deployment_save(mysqli $db, array $wire, array $patc
             artexseo_elementor_hash($parent['target']) !== artexseo_elementor_hash($target) ||
             ($parent['before_version'] ?? '') !== $wire['target_version'] ||
             ($parent['after_version'] ?? '') !== $wire['base_version'] ||
-            !is_array($stored['rollback_patch'] ?? null)) {
+            !is_array($stored['rollback_patch'] ?? null) || ($stored['rollback_patch']['source_hash'] ?? '') !== $wire['base_version']) {
             throw new DomainException('elementor_deployment_parent_changed');
         }
         $edits = $stored['rollback_patch'];

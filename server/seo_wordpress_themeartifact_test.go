@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,7 +67,8 @@ func TestWordPressThemeArtifactLifecycle(t *testing.T) {
 	if err := os.Chmod(socket, 0600); err != nil {
 		t.Fatal(err)
 	}
-	worker := &http.Server{Handler: themeArtifactFixtureRelay(t, driver), ReadHeaderTimeout: 5 * time.Second}
+	fault := &themeFixtureDispatchFault{}
+	worker := &http.Server{Handler: themeArtifactFixtureRelay(t, driver, fault), ReadHeaderTimeout: 5 * time.Second}
 	go worker.Serve(listener)
 	defer worker.Close()
 	control, err := themeartifact.NewControlClient(socket, store.Policy, key)
@@ -131,7 +133,8 @@ func TestWordPressThemeArtifactLifecycle(t *testing.T) {
 		t.Fatal("out-of-process restore did not restore the exact verified render")
 	}
 	t.Run("SharedRuntimePreviewVisualAndPublish", func(t *testing.T) {
-		assertSharedWordPressTemplateRuntime(t, root, driver, socket, store.Policy, candidate)
+		fault.armed.Store(true)
+		assertSharedWordPressTemplateRuntime(t, root, driver, socket, store.Policy, candidate, fault)
 	})
 }
 
@@ -143,11 +146,39 @@ func themeArtifactDriver(t *testing.T, driver, action string) {
 	}
 }
 
-func themeArtifactFixtureRelay(t *testing.T, driver string) http.Handler {
+type themeFixtureDispatchFault struct {
+	armed          atomic.Bool
+	interruption   atomic.Pointer[string]
+	applies        atomic.Int32
+	statusRequests atomic.Int32
+}
+
+func themeArtifactFixtureRelay(t *testing.T, driver string, fault *themeFixtureDispatchFault) http.Handler {
 	t.Helper()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		command := exec.CommandContext(r.Context(), driver, "request")
-		command.Stdin = r.Body
+		if fault.armed.Load() {
+			payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+			var packet themeartifact.ControlRequest
+			if err != nil || json.Unmarshal(payload, &packet) != nil {
+				http.Error(w, "invalid isolated worker packet", http.StatusBadRequest)
+				return
+			}
+			switch packet.Action {
+			case "apply":
+				fault.applies.Add(1)
+			case "status":
+				fault.statusRequests.Add(1)
+				operation := packet.Operation
+				if fault.interruption.CompareAndSwap(nil, &operation) {
+					http.Error(w, "isolated status interruption before apply", http.StatusServiceUnavailable)
+					return
+				}
+			}
+			command.Stdin = bytes.NewReader(payload)
+		} else {
+			command.Stdin = r.Body
+		}
 		raw, err := command.Output()
 		if err != nil {
 			t.Logf("isolated theme worker relay: %v", err)
@@ -213,9 +244,10 @@ img { object-fit: cover; border-radius: 8px; }
 	return files
 }
 
-func themeArtifactScreens(t *testing.T, mode, label string) []themeartifact.Check {
+func themeArtifactScreens(t *testing.T, mode, label string, argsForChecks ...string) []themeartifact.Check {
 	t.Helper()
-	output, err := exec.CommandContext(t.Context(), "node", "../integrations/wordpress/test/theme-artifact-browser.cjs", mode, label).CombinedOutput()
+	args := append([]string{"../integrations/wordpress/test/theme-artifact-browser.cjs", mode, label}, argsForChecks...)
+	output, err := exec.CommandContext(t.Context(), "node", args...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("isolated Chromium at 1440px and 412px: %s: %v", output, err)
 	}

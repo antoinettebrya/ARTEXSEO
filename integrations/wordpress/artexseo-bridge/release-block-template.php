@@ -84,27 +84,51 @@ function artexseo_block_template_protected(string $content): ?array {
     return null;
 }
 
-function artexseo_block_template_attributes(array $attrs, string $name): bool {
-    foreach ($attrs as $key => $value) {
-        $valid = match ($key) {
-            'align' => in_array($value, array('wide','full','left','center','right'), true),
-            'className' => is_string($value) && preg_match('/^[a-zA-Z0-9 _-]{1,100}$/D', $value) === 1,
-            'level' => $name === 'core/heading' && is_int($value) && $value >= 1 && $value <= 6,
-            'ordered' => $name === 'core/list' && is_bool($value),
-            'tagName' => $name === 'core/group' && in_array($value, array('div','main','header','footer','section','article','aside'), true),
-            'layout' => in_array($name, array('core/group','core/buttons'), true) && is_array($value) && $value !== array() &&
-                array_diff_key($value, array_fill_keys(array('type','orientation','justifyContent','flexWrap'), true)) === array() &&
-                (!isset($value['type']) || in_array($value['type'], array('default','constrained','flex','flow'), true)) &&
-                (!isset($value['orientation']) || in_array($value['orientation'], array('horizontal','vertical'), true)) &&
-                (!isset($value['justifyContent']) || in_array($value['justifyContent'], array('left','center','right','space-between'), true)) &&
-                (!isset($value['flexWrap']) || in_array($value['flexWrap'], array('wrap','nowrap'), true)),
-            default => false,
-        };
-        if (!$valid) {
-            return false;
+function artexseo_block_template_attribute_allowed(string $key, mixed $value, string $name): bool {
+    return match ($key) {
+        'align' => in_array($value, array('wide','full','left','center','right'), true),
+        'className' => is_string($value) && preg_match('/^[a-zA-Z0-9 _-]{1,100}$/D', $value) === 1,
+        'level' => $name === 'core/heading' && is_int($value) && $value >= 1 && $value <= 6,
+        'ordered' => $name === 'core/list' && is_bool($value),
+        'tagName' => $name === 'core/group' && in_array($value, array('div','main','header','footer','section','article','aside'), true),
+        'layout' => in_array($name, array('core/group','core/buttons'), true) && is_array($value) && $value !== array() &&
+            array_diff_key($value, array_fill_keys(array('type','orientation','justifyContent','flexWrap'), true)) === array() &&
+            (!isset($value['type']) || in_array($value['type'], array('default','constrained','flex','flow'), true)) &&
+            (!isset($value['orientation']) || in_array($value['orientation'], array('horizontal','vertical'), true)) &&
+            (!isset($value['justifyContent']) || in_array($value['justifyContent'], array('left','center','right','space-between'), true)) &&
+            (!isset($value['flexWrap']) || in_array($value['flexWrap'], array('wrap','nowrap'), true)),
+        default => false,
+    };
+}
+
+function artexseo_block_template_frozen_attributes(array $attrs, string $name): array {
+    return array_filter($attrs, static fn(mixed $value, string $key): bool =>
+        !artexseo_block_template_attribute_allowed($key, $value, $name), ARRAY_FILTER_USE_BOTH);
+}
+
+function artexseo_block_template_html_projection(string $html): array {
+    $tags = new WP_HTML_Tag_Processor($html);
+    $frozen = array();
+    $offset = 0;
+    while ($tags->next_tag()) {
+        $tag = $tags->get_tag();
+        foreach ($tags->get_attribute_names_with_prefix('') ?? array() as $key) {
+            $value = $tags->get_attribute($key);
+            if (is_string($value) && (($key === 'class' && preg_match('/^[a-zA-Z0-9 _-]{1,160}$/D', $value) === 1) ||
+                ($key === 'href' && $tag === 'A' && artexseo_template_safe_path($value)))) {
+                continue;
+            }
+            // Keep complete existing values at their original block/tag
+            // location. KSES validates the separately projected mutable HTML.
+            $frozen[$offset][$tag][$key] = $value;
+            $tags->remove_attribute($key);
         }
+        $offset++;
     }
-    return true;
+    // The tag processor leaves whitespace where an attribute was removed.
+    // Normalize only this validation copy, which is never written back.
+    $projected = $frozen ? preg_replace('/[ \t\r\n]+>/', '>', $tags->get_updated_html()) : $html;
+    return array($projected, $frozen);
 }
 
 function artexseo_block_template_markup(string $html): bool {
@@ -128,18 +152,30 @@ function artexseo_block_template_markup(string $html): bool {
     return true;
 }
 
-function artexseo_block_template_static(array $nodes, int &$count): bool {
+function artexseo_block_template_static(array $nodes, int &$count, array &$frozen, string $parent, bool $candidate): bool {
+    $ordinal = 0;
     foreach ($nodes as $block) {
         if (++$count > 256) {
             return false;
         }
         $name = $block['blockName'];
         if ($name === null) {
-            if (trim($block['innerHTML']) !== '') {
+            if ($candidate && trim($block['innerHTML']) !== '') {
                 return false;
             }
-        } elseif (artexseo_block_template_supported($name) && (!artexseo_block_template_attributes($block['attrs'], $name) ||
-            !artexseo_block_template_markup($block['innerHTML']) || !artexseo_block_template_static($block['innerBlocks'], $count))) {
+            continue;
+        }
+        $path = $parent . '/' . $ordinal++;
+        if (!artexseo_block_template_supported($name)) {
+            continue;
+        }
+        [$html, $existing_markup] = artexseo_block_template_html_projection($block['innerHTML']);
+        $attrs = artexseo_block_template_frozen_attributes($block['attrs'], $name);
+        if ($attrs || $existing_markup) {
+            $frozen[$path] = array($name, $attrs, $existing_markup);
+        }
+        if (($candidate && !artexseo_block_template_markup($html)) ||
+            !artexseo_block_template_static($block['innerBlocks'], $count, $frozen, $path, $candidate)) {
             return false;
         }
     }
@@ -148,8 +184,14 @@ function artexseo_block_template_static(array $nodes, int &$count): bool {
 
 function artexseo_block_template_update_valid(string $before, string $after): bool {
     $old = artexseo_block_template_protected($before);
-    $count = 0;
-    return $old !== null && $old === artexseo_block_template_protected($after) && artexseo_block_template_static(parse_blocks($after), $count);
+    if ($old === null || $old !== artexseo_block_template_protected($after)) {
+        return false;
+    }
+    $before_count = $after_count = 0;
+    $before_attrs = $after_attrs = array();
+    return artexseo_block_template_static(parse_blocks($before), $before_count, $before_attrs, '', false) &&
+        artexseo_block_template_static(parse_blocks($after), $after_count, $after_attrs, '', true) &&
+        $before_attrs === $after_attrs;
 }
 
 function artexseo_block_template_current(string $kind, string $block, int $post): array {

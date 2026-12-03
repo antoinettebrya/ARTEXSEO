@@ -37,8 +37,9 @@ JOIN LATERAL (
 WHERE c.is_current AND c.status='verified' AND c.bridge_v2 AND c.site_id=ANY($1::text[])
  AND p.settings->>'enabled'='true' AND jsonb_typeof(p.settings->'implementation')='object'
  AND NOT EXISTS(SELECT 1 FROM seo.tasks t WHERE t.site_id=c.site_id AND t.state IN ('queued','running'))
- AND NOT EXISTS(SELECT 1 FROM seo.template_implementation_runs r JOIN seo.tasks t ON (t.site_id,t.id)=(r.site_id,r.task_id)
-   WHERE r.site_id=c.site_id AND t.created_at>statement_timestamp()-interval '1 day')
+ AND NOT EXISTS(SELECT 1 FROM seo.template_implementation_runs r
+   WHERE r.site_id=c.site_id AND r.policy_revision=p.revision
+   AND r.record->'evidence_versions'=proof.versions)
 ORDER BY p.created_at,c.site_id LIMIT 12`, mounted)
 	if err != nil {
 		return nil, err
@@ -78,7 +79,10 @@ ORDER BY p.created_at,c.site_id LIMIT 12`, mounted)
 }
 
 func (v SEOTemplateImplementationDue) IdempotencyKey(source string) string {
-	return "template-candidate-" + seoDigest([]byte(fmt.Sprintf("%d:%s:%s", v.Policy.Revision, v.SourceDigest, source)))
+	// Within a collection cycle, the same source only produces one task.
+	// Recapture is a different cycle, even when its effective bytes match.
+	cycle, _ := json.Marshal(v.Evidence)
+	return "template-candidate-" + seoDigest([]byte(fmt.Sprintf("%d:%s:%s:%s", v.Policy.Revision, v.SourceDigest, source, seoDigest(cycle))))
 }
 
 func (v SEOTemplateImplementationDue) Paths() []string {

@@ -54,13 +54,15 @@ func TestWordPressR604TemplateSources(t *testing.T) {
 $root = get_theme_root();
 mkdir($root . '/artex-source-parent');
 mkdir($root . '/artex-source-child');
+mkdir($root . '/artex-source-child/assets');
 file_put_contents($root . '/artex-source-parent/style.css', "/*\nTheme Name: ARTEX Source Parent\nVersion: 1.1\n*/\n");
-file_put_contents($root . '/artex-source-child/style.css', "/*\nTheme Name: ARTEX Source Child\nTemplate: artex-source-parent\nVersion: 1.2\n*/\n");
+file_put_contents($root . '/artex-source-child/style.css', "/*\nTheme Name: ARTEX Source Child\nTemplate: artex-source-parent\nVersion: 1.2\n*/\n@import url('assets/imported.css');\n");
+file_put_contents($root . '/artex-source-child/assets/imported.css', 'body{margin:0}');
 $layout = '<?php get_header(); ?><main>活动模板</main><?php get_footer();';
 file_put_contents($root . '/artex-source-parent/index.php', $layout);
 file_put_contents($root . '/artex-source-parent/front-page.php', $layout . "\n// 真实首页\n");
 file_put_contents($root . '/artex-source-parent/home.php', $layout . "\n// 博客索引\n");
-file_put_contents($root . '/artex-source-parent/header.php', '<?php include __DIR__ . "/navigation.php"; ?><header>父主题页头</header>');
+file_put_contents($root . '/artex-source-parent/header.php', '<?php include __DIR__ . "/navigation.php"; ?><header>父主题页头</header><link rel="stylesheet" href="<?= esc_url(get_stylesheet_uri()) ?>">');
 $menu = wp_create_nav_menu('Observed classic navigation');
 if (is_wp_error($menu)) { WP_CLI::error($menu); }
 wp_update_nav_menu_item($menu, 0, array('menu-item-title'=>'首页','menu-item-url'=>home_url('/'),'menu-item-status'=>'publish'));
@@ -87,7 +89,16 @@ update_option('page_for_posts', $blog);
 			!slices.ContainsFunc(out.Parts, func(p TemplateSource) bool { return p.Role == "header" && p.Theme == out.ParentTheme }) ||
 			!slices.ContainsFunc(out.Parts, func(p TemplateSource) bool { return p.Role == "navigation" && p.RelativePath == "navigation.php" }) ||
 			!slices.ContainsFunc(out.Parts, func(p TemplateSource) bool { return p.Kind == "classic_menu" && p.TermID > 0 }) ||
-			!slices.ContainsFunc(out.Parts, func(p TemplateSource) bool { return p.Role == "footer" && p.Theme == out.Theme }) {
+			!slices.ContainsFunc(out.Parts, func(p TemplateSource) bool { return p.Role == "footer" && p.Theme == out.Theme }) ||
+			!slices.ContainsFunc(out.Parts, func(p TemplateSource) bool {
+				return p.Kind == "classic_css" && p.Adapter == "classic_theme" && p.Theme == out.Theme && p.RelativePath == "style.css"
+			}) ||
+			!slices.ContainsFunc(out.Parts, func(p TemplateSource) bool {
+				return p.Kind == "classic_css" && p.RelativePath == "assets/imported.css" && p.Hash == Hash([]byte("body{margin:0}"))
+			}) ||
+			!slices.ContainsFunc(out.Parts, func(p TemplateSource) bool {
+				return p.Kind == "classic_php" && p.Role == "include" && p.RelativePath == "functions.php"
+			}) {
 			t.Fatalf("classic native source and dependencies: %+v", out)
 		}
 		blog := read(t, classic, "/blog-index/")
@@ -145,8 +156,10 @@ $navigation = wp_insert_post(array('post_type'=>'wp_navigation','post_status'=>'
     'post_content'=>'<!-- wp:navigation-link {"label":"首页","url":"/"} /-->'));
 $header = wp_insert_post(array('post_type'=>'wp_template_part','post_status'=>'publish','post_title'=>'数据库页头','post_name'=>'header',
     'post_content'=>'<!-- wp:navigation {"ref":'.$navigation.'} /--><!-- wp:template-part {"slug":"nested"} /-->'));
+$styled = '<!-- wp:paragraph {"style":{"color":{"text":"#123456"},"spacing":{"padding":{"top":"12px"}},"typography":{"fontSize":"22px"}}} -->' .
+    '<p class="has-text-color" style="color:#123456;padding-top:12px;font-size:22px">样式保留原文</p><!-- /wp:paragraph -->';
 $front = wp_insert_post(array('post_type'=>'wp_template','post_status'=>'publish','post_title'=>'数据库首页','post_name'=>'front-page',
-    'post_content'=>'<!-- wp:template-part {"slug":"header"} /--><!-- wp:paragraph --><p>数据库首页生效</p><!-- /wp:paragraph --><!-- wp:template-part {"slug":"footer"} /-->'));
+    'post_content'=>'<!-- wp:template-part {"slug":"header"} /--><!-- wp:paragraph --><p>数据库首页生效</p><!-- /wp:paragraph -->' . $styled . '<!-- wp:template-part {"slug":"footer"} /-->'));
 foreach (array($header,$front) as $id) { wp_set_object_terms($id, $theme, 'wp_theme'); }
 wp_set_object_terms($header, 'header', 'wp_template_part_area');
 echo $front . ' ' . $header . ' ' . $navigation;
@@ -177,6 +190,9 @@ echo $front . ' ' . $header . ' ' . $navigation;
 		if os.Getenv("ARTEX_WP_FIXTURE_TEMPLATE_DEPLOY_REQUIRED") == "1" {
 			t.Run("NativeBlockTemplateApplyAndRestore", func(t *testing.T) {
 				testNativeBlockTemplateDeployment(t, client, id, active)
+			})
+			t.Run("StyledAttributesLifecycle", func(t *testing.T) {
+				testStyledBlockTemplateLifecycle(t, client, id, read(t, id, "/"))
 			})
 		}
 	})

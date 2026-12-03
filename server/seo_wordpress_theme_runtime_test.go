@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,14 +27,15 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-func assertSharedWordPressTemplateRuntime(t *testing.T, staging, driver, socket string, policy themeartifact.Policy, original map[string][]byte) {
+func assertSharedWordPressTemplateRuntime(t *testing.T, staging, driver, socket string, policy themeartifact.Policy, original map[string][]byte, fault *themeFixtureDispatchFault) {
 	t.Helper()
 	ctx := t.Context()
 	site := db.SEOSite{ID: wpFixtureSite, Name: "共享主题验收", Origin: wpFixtureOrigin,
 		Pages: policy.Routes, Language: "zh-cn"}
 	f := newSEOImageWorkflowTestForSite(t, seoImageWorkflowCase{}, site, "/artex-theme-article/")
 	wp := newWPFixture(t)
-	scope := &wpReleaseFixtureTransport{base: wp.transport.base}
+	staleCSS := &themeStaleCSSFixture{base: wp.transport.base, css: string(original["style.css"]), dispatch: fault}
+	scope := &wpReleaseFixtureTransport{base: staleCSS}
 	f.s.seoWordPressTransport = scope
 	credential := wordpress.Credential{Login: "fixture-release", Signing: wp.credential.Signing,
 		Password: strings.TrimSpace(string(wpFixtureFile(t, "ARTEX_WP_FIXTURE_RELEASE_PASSWORD")))}
@@ -73,7 +75,12 @@ func assertSharedWordPressTemplateRuntime(t *testing.T, staging, driver, socket 
 	if originalCode == nextCode {
 		t.Fatal("the fixture did not supply a meaningful native template change")
 	}
-	f.s.engine.seoPlanProvider = sharedThemeTextModel(t, f, originalCode, nextCode, &writer, &review)
+	themeCSS := string(original["style.css"])
+	nextCSS := strings.Replace(themeCSS, "#d9ebef", "#afc3d6", 1)
+	if themeCSS == nextCSS {
+		t.Fatal("the fixture did not supply a meaningful CSS change")
+	}
+	f.s.engine.seoPlanProvider = sharedThemeTextModel(t, f, originalCode, nextCode, themeCSS, nextCSS, &writer, &review)
 	v := httptest.NewServer(sharedThemeVisualModel(t, f.pg, 4, &visual))
 	defer v.Close()
 	f.bind(db.SEOVisualQARole, db.LLMProfile{Name: "共享模板视觉审核", Format: "openai", Model: "isolated-template-vision",
@@ -86,7 +93,7 @@ func assertSharedWordPressTemplateRuntime(t *testing.T, staging, driver, socket 
 	defer tx.Close()
 	_, err = tx.SaveSEOTemplatePolicy(db.SEOBridgeMember{ID: f.owner, Role: "site_owner", Revision: 1}, db.SEOTemplateDiscoveryChange{
 		Settings: db.SEOTemplateDiscoverySettings{Enabled: true, Paths: policy.Routes, Batch: 2, IntervalHours: 24,
-			Implementation: &db.SEOTemplateImplementationSettings{Theme: policy.Theme, Routes: policy.Routes, Files: []string{"index.php"}, AutoPublish: true}},
+			Implementation: &db.SEOTemplateImplementationSettings{Theme: policy.Theme, Routes: policy.Routes, Files: []string{"index.php", "style.css"}, AutoPublish: true}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -140,19 +147,51 @@ FROM seo.template_source_versions WHERE site_id=$1`, site.ID).Scan(&routes); err
 	if err != nil || !exists || len(proof.Frames) != 4 {
 		t.Fatalf("missing frozen preview audit: %+v %v", proof, err)
 	}
-	public := themeArtifactScreens(t, "active", "共享流程已发布")
+	public := themeArtifactScreens(t, "active", "共享流程已发布", "rgb(175, 195, 214)")
 	assertThemeTemplate(t, public, []byte(nextCode))
-	var releases, verified int
+	var releases, verified, pending int
 	if err := f.pg.QueryRowContext(ctx, `SELECT
 (SELECT count(*) FROM seo.template_file_releases WHERE (site_id,task_id)=($1,$2)),
-(SELECT count(*) FROM seo.template_file_release_events WHERE (site_id,task_id)=($1,$2) AND event='verified')`, site.ID, taskID).
-		Scan(&releases, &verified); err != nil ||
-		releases != 1 || verified != 1 {
-		t.Fatalf("expected one verified file operation: releases=%d verified=%d err=%v", releases, verified, err)
+(SELECT count(*) FROM seo.template_file_release_events WHERE (site_id,task_id)=($1,$2) AND event='verified'),
+(SELECT count(*) FROM seo.template_file_release_events WHERE (site_id,task_id)=($1,$2) AND event='readback_pending')`, site.ID, taskID).
+		Scan(&releases, &verified, &pending); err != nil ||
+		releases != 1 || verified != 1 || pending != 1 || !staleCSS.served.Load() {
+		t.Fatalf("expected one verified file operation after stale CSS cache: releases=%d verified=%d pending=%d stale=%v err=%v",
+			releases, verified, pending, staleCSS.served.Load(), err)
 	}
+	var operation, state string
+	var attempts int
+	err = f.pg.QueryRowContext(ctx, `SELECT operation_id,state,attempts FROM seo.template_dispatches
+WHERE (site_id,task_id,action)=($1,$2,'apply')`, site.ID, taskID).Scan(&operation, &state, &attempts)
+	interrupted := fault.interruption.Load()
+	if err != nil || interrupted == nil || *interrupted != operation || state != "verified" ||
+		attempts != 1 || fault.applies.Load() != 1 || fault.statusRequests.Load() < 2 {
+		t.Fatalf("pre-send restart did not reconcile the original reservation: state=%s attempts=%d apply=%d status=%d err=%v",
+			state, attempts, fault.applies.Load(), fault.statusRequests.Load(), err)
+	}
+	t.Logf("isolated classic template: reserved=%s apply=%d status=%d css_pending=%d verified=%d",
+		operation, fault.applies.Load(), fault.statusRequests.Load(), pending, verified)
 }
 
-func sharedThemeTextModel(t *testing.T, f *seoImageWorkflowTest, source, candidate string, writer, reviewer *atomic.Int32) seoPlanProvider {
+type themeStaleCSSFixture struct {
+	base     http.RoundTripper
+	css      string
+	dispatch *themeFixtureDispatchFault
+	served   atomic.Bool
+}
+
+func (f *themeStaleCSSFixture) RoundTrip(r *http.Request) (*http.Response, error) {
+	response, err := f.base.RoundTrip(r)
+	if err == nil && response.StatusCode == http.StatusOK && r.URL.Path == "/wp-content/themes/artex-managed/style.css" &&
+		f.dispatch.applies.Load() > 0 && f.served.CompareAndSwap(false, true) {
+		response.Body.Close()
+		response.Body = io.NopCloser(strings.NewReader(f.css))
+		response.ContentLength = int64(len(f.css))
+	}
+	return response, err
+}
+
+func sharedThemeTextModel(t *testing.T, f *seoImageWorkflowTest, source, candidate, sourceCSS, candidateCSS string, writer, reviewer *atomic.Int32) seoPlanProvider {
 	t.Helper()
 	return func(ref db.SEOProfileRef, _ *db.LLMProfile) (llm.Provider, error) {
 		return seoWorkflowFixtureProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
@@ -162,7 +201,8 @@ func sharedThemeTextModel(t *testing.T, f *seoImageWorkflowTest, source, candida
 					break
 				}
 			}
-			if input.Template == nil || len(input.Template.Run.Files) != 1 || input.Template.Run.Files[0].Text != source ||
+			if input.Template == nil || len(input.Template.Run.Files) != 2 || input.Template.Run.Files[0].Text != source ||
+				input.Template.Run.Files[1].Path != "style.css" || input.Template.Run.Files[1].Text != sourceCSS ||
 				len(input.Template.Run.Native) != 2 || len(req.Tools) != 0 {
 				return llm.Message{}, "", llm.Usage{}, errors.New("expected exact archived template bytes and two native routes")
 			}
@@ -175,10 +215,12 @@ func sharedThemeTextModel(t *testing.T, f *seoImageWorkflowTest, source, candida
 				writer.Add(1)
 				response = map[string]any{"changes": []db.SEOTemplateProposedChange{
 					{Path: "index.php", Before: themeartifact.Digest([]byte(source)), Text: candidate},
+					{Path: "style.css", Before: themeartifact.Digest([]byte(sourceCSS)), Text: candidateCSS},
 				}}
 			case db.SEOReviewerRole:
 				if ref.ProfileID != f.profiles[db.SEOReviewerRole] || input.Template.Candidate == nil ||
-					len(input.Template.CandidateFiles) != 1 || input.Template.CandidateFiles[0].Text != candidate {
+					len(input.Template.CandidateFiles) != 2 || input.Template.CandidateFiles[0].Text != candidate ||
+					input.Template.CandidateFiles[1].Path != "style.css" || input.Template.CandidateFiles[1].Text != candidateCSS {
 					return llm.Message{}, "", llm.Usage{}, errors.New("independent code review did not receive the exact candidate")
 				}
 				reviewer.Add(1)

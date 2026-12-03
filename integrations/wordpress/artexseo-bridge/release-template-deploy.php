@@ -154,6 +154,73 @@ function artexseo_template_deployment_lookup(WP_REST_Request $request): WP_REST_
     }
 }
 
+function artexseo_template_operation_lock_name(string $table, string $operation): string {
+    return hash('sha256', DB_NAME . '/' . $table . '/template-operation/' . $operation);
+}
+
+function artexseo_template_deployment_absence(WP_REST_Request $request): WP_REST_Response|WP_Error {
+    global $wpdb;
+    $operation = $request['id'];
+    $site = artexseo_bridge_scope();
+    $remote = get_option('artexseo_bridge_identity');
+    $secret = artexseo_bridge_secret();
+    $nonce = $request->get_param('challenge');
+    $expires = $request->get_param('expires_ms');
+    $deadline = $request->get_param('deadline_ms');
+    $payload_hash = $request->get_param('payload_sha256');
+    $proof = $request->get_param('proof');
+    $now = (int) floor(microtime(true) * 1000);
+    if (!artexseo_bridge_uuid($operation) || $site === '' || !artexseo_bridge_uuid($remote) || $secret === '' ||
+        !artexseo_bridge_uuid($nonce) || !is_string($expires) || !preg_match('/^[0-9]{13}$/D', $expires) ||
+        !is_string($deadline) || !preg_match('/^[0-9]{13}$/D', $deadline) || (int) $expires <= $now ||
+        (int) $expires > $now + 10000 || !artexseo_bridge_hash($payload_hash) || !artexseo_bridge_hash($proof)) {
+        return artexseo_bridge_error('template_absence_permit', 403);
+    }
+    $tuple = array(ARTEXSEO_TEMPLATE_DEPLOY_CONTRACT, 'absence', $operation, $site, $remote, $nonce, $expires, $deadline, $payload_hash);
+    if (!hash_equals(hash_hmac('sha256', implode("\n", $tuple), $secret), $proof)) {
+        return artexseo_bridge_error('template_absence_permit', 403);
+    }
+    if ($now < (int) $deadline + 2000) {
+        return artexseo_bridge_error('template_absence_unsettled', 409);
+    }
+    if (!artexseo_release_storage()) {
+        return artexseo_bridge_error('storage', 503);
+    }
+    $db = $wpdb->dbh;
+    $table = artexseo_bridge_table();
+    $lock = artexseo_template_operation_lock_name($table, $operation);
+    $held = false;
+    try {
+        $row = artexseo_bridge_row($db, $wpdb->prepare('SELECT GET_LOCK(%s,0) AS held', $lock));
+        $held = (int) ($row['held'] ?? 0) === 1;
+        if (!$held) {
+            return artexseo_bridge_error('template_absence_unsettled', 409);
+        }
+        // The same operation lock is held from POST admission through commit.
+        // A late executor must recheck its permit while holding that lock.
+        $row = artexseo_bridge_row($db, $wpdb->prepare("SELECT execution_id FROM $table WHERE execution_id=%s", $operation));
+        if (!empty($row['execution_id'])) {
+            return artexseo_bridge_error('template_absence_unsettled', 409);
+        }
+        $payload = wp_json_encode(array('operation_id' => $operation, 'site_id' => $site,
+            'remote_site_identity' => $remote, 'payload_sha256' => $payload_hash, 'deadline_ms' => (int) $deadline,
+            'checked_ms' => (int) floor(microtime(true) * 1000), 'state' => 'not_executed'));
+        if (!is_string($payload)) {
+            return artexseo_bridge_error('storage', 503);
+        }
+        $response = new WP_REST_Response(array('payload' => $payload, 'proof' => hash_hmac('sha256',
+            implode("\n", array_merge($tuple, array(hash('sha256', $payload)))), $secret)));
+        $response->header('Cache-Control', 'no-store, private');
+        return $response;
+    } catch (Throwable $error) {
+        return artexseo_bridge_error('storage', 503);
+    } finally {
+        if ($held) {
+            artexseo_bridge_row($db, $wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
+        }
+    }
+}
+
 function artexseo_template_deployment_execute(WP_REST_Request $request): WP_REST_Response|WP_Error {
     global $wpdb;
     $packet = $request->get_json_params();
@@ -187,10 +254,20 @@ function artexseo_template_deployment_execute(WP_REST_Request $request): WP_REST
     $adapter = '';
     $target = array();
     $target_lock = '';
+    $operation_lock = artexseo_template_operation_lock_name($table, $operation);
+    $operation_held = false;
     try {
         $wire = json_decode($packet['payload'], true, 32, JSON_THROW_ON_ERROR);
         if (!is_array($wire)) {
             throw new DomainException('template_deployment_scope');
+        }
+        $lock = artexseo_bridge_row($db, $wpdb->prepare('SELECT GET_LOCK(%s,0) AS held', $operation_lock));
+        $operation_held = (int) ($lock['held'] ?? 0) === 1;
+        if (!$operation_held) {
+            return artexseo_bridge_error('template_operation_busy', 503);
+        }
+        if ($expires <= (int) floor(microtime(true) * 1000)) {
+            return artexseo_bridge_error('template_deployment_permit', 403);
         }
         artexseo_bridge_query($db, 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
         if (!$db->begin_transaction()) {
@@ -223,6 +300,7 @@ function artexseo_template_deployment_execute(WP_REST_Request $request): WP_REST
             if (($parent['contract_version'] ?? '') !== ARTEXSEO_TEMPLATE_DEPLOY_CONTRACT || isset($parent['parent_operation_id']) ||
                 $parent['site_id'] !== $site || $parent['remote_site_identity'] !== $remote || $parent['adapter'] !== $adapter ||
                 $parent['task_id'] !== $wire['task_id'] || $parent['theme'] !== $wire['theme'] || $parent['theme_version'] !== $wire['theme_version'] ||
+                $parent['policy_revision'] !== $wire['policy_revision'] ||
                 $parent['after_version'] !== $wire['base_version'] || $parent['before_state_sha256'] !== $wire['target_version']) {
                 throw new DomainException('template_parent_changed');
             }
@@ -266,6 +344,9 @@ function artexseo_template_deployment_execute(WP_REST_Request $request): WP_REST
         if ($target_lock !== '') {
             artexseo_bridge_row($db, $wpdb->prepare('SELECT RELEASE_LOCK(%s)', $target_lock));
         }
+        if ($operation_held) {
+            artexseo_bridge_row($db, $wpdb->prepare('SELECT RELEASE_LOCK(%s)', $operation_lock));
+        }
     }
     if ($adapter === 'block_theme') {
         clean_post_cache((int) $target['post_id']);
@@ -278,4 +359,6 @@ add_action('rest_api_init', static function (): void {
         'callback' => 'artexseo_template_deployment_execute', 'permission_callback' => 'artexseo_release_auth'));
     register_rest_route('artexseo/v3', '/template-deployments/(?P<id>[0-9a-f-]{36})', array('methods' => 'GET',
         'callback' => 'artexseo_template_deployment_lookup', 'permission_callback' => 'artexseo_release_auth'));
+    register_rest_route('artexseo/v3', '/template-deployments/(?P<id>[0-9a-f-]{36})/absence', array('methods' => 'GET',
+        'callback' => 'artexseo_template_deployment_absence', 'permission_callback' => 'artexseo_release_auth'));
 });

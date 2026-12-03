@@ -4,10 +4,11 @@ const { chromium } = require("playwright");
 
 async function main() {
   const mode = process.argv[2];
+  const styledText = process.argv[4];
   const routes = JSON.parse(process.argv[3] || '["/"]');
   const address = process.env.ARTEX_WP_FIXTURE_ADDR;
   const origin = "https://wp.r4.test";
-  assert.ok(["preview", "active", "restore-preview", "restored"].includes(mode));
+  assert.ok(["preview", "active", "restore-preview", "restored", "styled"].includes(mode));
   assert.ok(routes.length > 0 && routes.every((path) => ["/", "/filtered-route/"].includes(path)));
   assert.match(address || "", /^127\.0\.0\.1:\d+$/);
   const browser = await chromium.launch({
@@ -32,8 +33,16 @@ async function main() {
             assert.match(response.headers()["x-artex-fixture-block-source"] || "", /^artex-block-preview\/\//,
               `native staged theme missing at ${path} ${width}px`);
           }
-          const heading = page.getByRole("heading", { name: "结构更新验收", exact: true });
-          assert.equal(await heading.count(), mode.startsWith("restore") ? 0 : 1, `${mode} changed heading at ${path} ${width}px`);
+          if (mode === "styled") {
+            const styles = await page.getByText(styledText, {exact: true}).evaluate((element) => {
+              const css = getComputedStyle(element);
+              return [css.color, css.paddingTop, css.fontSize];
+            });
+            assert.deepEqual(styles, ["rgb(18, 52, 86)", "12px", "22px"]);
+          } else {
+            const heading = page.getByRole("heading", { name: "结构更新验收", exact: true });
+            assert.equal(await heading.count(), mode.startsWith("restore") ? 0 : 1, `${mode} changed heading at ${path} ${width}px`);
+          }
           const navLink = page.getByRole("link", { name: "首页", exact: true });
           const openMenu = page.locator(".wp-block-navigation__responsive-container-open");
           const collapsed = !(await navLink.isVisible()) && await openMenu.isVisible();

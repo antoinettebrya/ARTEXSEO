@@ -2,11 +2,16 @@ package wordpress
 
 import (
 	"context"
+	"crypto/hmac"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,6 +23,27 @@ const (
 	TemplateBlockAdapter     = "block_theme"
 	TemplateElementorAdapter = "elementor_document"
 )
+
+type TemplateDeploymentSendState string
+
+const (
+	TemplateDeploymentNotSent      TemplateDeploymentSendState = "not_sent"
+	TemplateDeploymentRejected     TemplateDeploymentSendState = "rejected"
+	TemplateDeploymentResponseLost TemplateDeploymentSendState = "response_lost"
+	TemplateDeploymentUnknown      TemplateDeploymentSendState = "delivery_unknown"
+)
+
+type TemplateDeploymentSendFailure struct {
+	State TemplateDeploymentSendState
+	Code  string
+	Cause error
+}
+
+func (e *TemplateDeploymentSendFailure) Error() string {
+	return string(e.State) + ": " + e.Code
+}
+
+func (e *TemplateDeploymentSendFailure) Unwrap() error { return e.Cause }
 
 type TemplateDeployment struct {
 	Contract       string                     `json:"contract_version"`
@@ -115,17 +141,18 @@ func (r TemplateDeploymentReceipt) Matches(command TemplateDeployment) bool {
 }
 
 func (c Connector) SendTemplateDeployment(ctx context.Context, command TemplateDeployment, claim string, issued, expires time.Time) error {
+	notSent := &TemplateDeploymentSendFailure{State: TemplateDeploymentNotSent, Code: "invalid_dispatch", Cause: ErrInvalid}
 	if command.Contract != TemplateDeploymentContract || !validTemplateDeploymentAdapter(command.Adapter) || command.Site != c.site ||
 		!ValidID(command.OperationID) || !ValidID(command.Remote) || !ValidID(command.Task) || command.PolicyRevision < 1 ||
 		!ValidHash(command.Capability) || !ValidHash(command.BaseVersion) || !ValidHash(command.TargetVersion) ||
 		command.PatchHash != Hash([]byte(command.Patch)) || !json.Valid([]byte(command.Patch)) || !command.Evidence.valid() ||
 		(command.Parent != "" && (!ValidID(command.Parent) || command.Parent == command.OperationID)) ||
 		command.Theme == "" || command.ThemeVersion == "" || claim == "" || !expires.After(issued) || expires.After(command.Deadline) {
-		return ErrInvalid
+		return notSent
 	}
 	raw, err := json.Marshal(command)
 	if err != nil {
-		return ErrInvalid
+		return notSent
 	}
 	start, end := issued.UnixMilli(), expires.UnixMilli()
 	payloadHash, fence := Hash(raw), Hash([]byte(claim))
@@ -141,14 +168,37 @@ func (c Connector) SendTemplateDeployment(ctx context.Context, command TemplateD
 		MAC     string `json:"signature"`
 	}{command.OperationID, fence, start, end, payloadHash, string(raw), mac})
 	if err != nil {
-		return ErrInvalid
+		return notSent
 	}
+	var sent atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+		if info.Err == nil {
+			sent.Store(true)
+		}
+	}})
 	var receipt TemplateDeploymentReceipt
-	_, err = c.request(ctx, http.MethodPost, "/artexseo/v3/template-deployments", nil, packet, &receipt)
+	var rejection string
+	status, err := c.requestWithRejection(ctx, http.MethodPost, "/artexseo/v3/template-deployments", nil, packet, &receipt, &rejection)
 	if err == nil && !receipt.Matches(command) {
-		return ErrIdentity
+		return &TemplateDeploymentSendFailure{State: TemplateDeploymentUnknown, Code: "receipt_mismatched", Cause: ErrIdentity}
 	}
-	return err
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrInvalid) && !sent.Load() {
+		return notSent
+	}
+	// A Bridge validation failure rolls back its transaction. A key conflict
+	// is reconciled with the original operation because a receipt may exist.
+	if rejection == "artexseo_template_deployment_permit" || (status == http.StatusUnauthorized || status == http.StatusForbidden) && rejection == "rest_forbidden" ||
+		status == http.StatusConflict && (strings.HasPrefix(rejection, "artexseo_template_") ||
+			strings.HasPrefix(rejection, "artexseo_block_template_") || strings.HasPrefix(rejection, "artexseo_elementor_")) {
+		return &TemplateDeploymentSendFailure{State: TemplateDeploymentRejected, Code: rejection, Cause: err}
+	}
+	if (status == 0 && sent.Load()) || status >= 200 && status < 300 {
+		return &TemplateDeploymentSendFailure{State: TemplateDeploymentResponseLost, Code: "receipt_unavailable", Cause: err}
+	}
+	return &TemplateDeploymentSendFailure{State: TemplateDeploymentUnknown, Code: "dispatch_unconfirmed", Cause: err}
 }
 
 func (c Connector) LookupTemplateDeployment(ctx context.Context, operation string) (TemplateDeploymentReceipt, error) {
@@ -162,4 +212,45 @@ func (c Connector) LookupTemplateDeployment(ctx context.Context, operation strin
 		return TemplateDeploymentReceipt{}, ErrIdentity
 	}
 	return result, err
+}
+
+// ConfirmTemplateDeploymentNotExecuted takes an operation past its original
+// deadline. The Bridge answers only after checking its journal under the same
+// operation lock used by dispatch. A missing receipt alone is inconclusive.
+func (c Connector) ConfirmTemplateDeploymentNotExecuted(ctx context.Context, op TemplateDeployment) error {
+	now := time.Now().UTC()
+	if op.Contract != TemplateDeploymentContract || op.Site != c.site || !ValidID(op.Remote) || !ValidID(op.OperationID) ||
+		now.Before(op.Deadline.Add(2*time.Second)) || op.Deadline.IsZero() {
+		return ErrInvalid
+	}
+	payloadHash := Digest(op)
+	nonce, expires := uuid.NewString(), strconv.FormatInt(now.Add(7*time.Second).UnixMilli(), 10)
+	deadline := strconv.FormatInt(op.Deadline.UnixMilli(), 10)
+	fields := []string{TemplateDeploymentContract, "absence", op.OperationID, op.Site, op.Remote, nonce, expires, deadline, payloadHash}
+	query := url.Values{"challenge": {nonce}, "expires_ms": {expires}, "deadline_ms": {deadline},
+		"payload_sha256": {payloadHash}, "proof": {signature(c.key, fields...)}}
+	var reply struct {
+		Payload string `json:"payload"`
+		Proof   string `json:"proof"`
+	}
+	if _, err := c.request(ctx, http.MethodGet, "/artexseo/v3/template-deployments/"+op.OperationID+"/absence", query, nil, &reply); err != nil {
+		return err
+	}
+	var proof struct {
+		Operation string `json:"operation_id"`
+		Site      string `json:"site_id"`
+		Remote    string `json:"remote_site_identity"`
+		Hash      string `json:"payload_sha256"`
+		Deadline  int64  `json:"deadline_ms"`
+		Checked   int64  `json:"checked_ms"`
+		State     string `json:"state"`
+	}
+	expected := signature(c.key, append(fields, Hash([]byte(reply.Payload)))...)
+	if !hmac.Equal([]byte(expected), []byte(reply.Proof)) || json.Unmarshal([]byte(reply.Payload), &proof) != nil ||
+		proof.Operation != op.OperationID || proof.Site != c.site || proof.Remote != op.Remote || proof.Hash != payloadHash ||
+		proof.Deadline != op.Deadline.UnixMilli() || proof.Checked < proof.Deadline+2000 ||
+		proof.Checked < now.Add(-2*time.Second).UnixMilli() || proof.Checked > time.Now().Add(2*time.Second).UnixMilli() || proof.State != "not_executed" {
+		return ErrIdentity
+	}
+	return nil
 }

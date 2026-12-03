@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -106,115 +107,260 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 		if !active || !pilot.matches(connection) || connection.Revision != prepared.Run.ConnectionRevision {
 			return state("template_pilot_authority_unavailable", false, nil)
 		}
-		client, identity, err := s.releaseClient(ctx, connection)
-		if err != nil || identity.Revision != pilot.Capability || identity.TemplateDiscovery != wordpress.TemplateDiscoveryContract {
-			return state("template_capability_unavailable", false, nil)
-		}
-		for _, route := range policy.Routes {
-			current, err := client.DiscoverActiveTemplate(ctx, identity, route)
-			var digest string
-			queryErr := ledger.QueryRowContext(ctx, `SELECT digest FROM seo.template_source_versions
-WHERE (site_id,id,route,connection_id)=($1,$2,$3,$4)`, stage.SiteID, prepared.Run.Evidence[route], route, connection.ID).Scan(&digest)
-			if err != nil || queryErr != nil || current.Status != "resolved" || current.Digest != digest {
-				return state("template_source_changed", false, map[string]string{"route": route})
-			}
-		}
 		op, err = s.seoThemeFileArtifact(ctx, stage, prepared, proof, policy, key)
 		if err != nil {
 			return state("template_artifact_unverified", false, nil)
 		}
-		err = ledger.AuthorizeSEOTemplateFileRelease(ctx, stage.SharedTaskID, stage.Intent, token, proof.Candidate, *op)
+		op.OriginalPublic = make(map[string]string, len(policy.Routes))
+		op.OriginalStyles = make(map[string][]wordpress.TemplateStylesheetProof)
+		for _, route := range policy.Routes {
+			before, err := wordpress.ProbeTemplateRender(ctx, connection.Origin, route, s.seoWordPressTransport)
+			if err != nil || before.Page.Status != http.StatusOK || !sameSEOAssetPath(before.Page.URL, connection.Origin, route) || !wordpress.ValidHash(before.Digest) {
+				return state("template_source_recheck_pending", true, map[string]string{"route": route})
+			}
+			op.OriginalPublic[route] = before.Digest
+			for _, change := range op.Artifact.Changes {
+				if strings.HasSuffix(change.Path, ".css") {
+					stylesheet := wordpress.TemplateStylesheetProof{Path: change.Path, Hash: change.Before}
+					if before.HasStylesheets(ctx, policy.Theme, []wordpress.TemplateStylesheetProof{stylesheet}) {
+						op.OriginalStyles[route] = append(op.OriginalStyles[route], stylesheet)
+					}
+				}
+			}
+		}
+		if err := ledger.AuthorizeSEOTemplateFileRelease(ctx, stage.SharedTaskID, stage.Intent, token, proof.Candidate, *op); err != nil {
+			if errors.Is(err, db.ErrSEOReleaseAuthority) {
+				return state("template_scope_changed", false, nil)
+			}
+			return db.SEOWorkflowOutput{}, err
+		}
+	}
+	operation := op.Artifact.ID
+	detail := map[string]string{"operation_id": operation}
+	dispatch, err := ledger.SEOTemplateDispatch(ctx, stage.SharedTaskID, stage.Intent, token, operation, "apply")
+	if err != nil {
+		return db.SEOWorkflowOutput{}, err
+	}
+	switch dispatch.State {
+	case "verified", "restored":
+		return state("template_release_"+dispatch.State, false, detail)
+	case "rejected", "not_executed", "conflict", "authority_changed":
+		return state(dispatch.Reason, false, detail)
+	}
+	observe := func(action, outcome, reason string) error {
+		return ledger.RecordSEOTemplateDispatch(ctx, stage.SharedTaskID, stage.Intent, token, operation, action, outcome, reason)
+	}
+	finish := func(action, outcome, reason string, report any) (db.SEOWorkflowOutput, error) {
+		if err := observe(action, outcome, reason); err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		return state(reason, false, report)
+	}
+	receipt, err := worker.Status(ctx, operation, op.Payload)
+	if errors.Is(err, themeartifact.ErrConflict) || receipt.State == "conflict" {
+		if err := record("conflict", receipt); err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		return finish("apply", "conflict", "template_release_conflict", receipt)
+	}
+	if err != nil && !errors.Is(err, themeartifact.ErrAbsent) {
+		if err := record("delivery_unknown", detail); err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		return state("template_delivery_unknown", true, detail)
+	}
+	if connection.ID != op.Connection || connection.Revision != op.ConnectionRevision {
+		return finish("apply", "authority_changed", "template_readback_authority_changed", receipt)
+	}
+	if errors.Is(err, themeartifact.ErrAbsent) || receipt.State == "prepared" {
+		if !time.Now().Before(op.Artifact.Expires) {
+			return finish("apply", "not_executed", "template_apply_permit_expired", detail)
+		}
+		if !active || !pilot.matches(connection) {
+			return finish("apply", "authority_changed", "template_pilot_authority_unavailable", detail)
+		}
+		match, checkErr := s.checkSEOThemeReleaseSources(ctx, connection, stage.SiteID, stage.TaskID, op.Artifact)
+		if checkErr != nil {
+			return state("template_source_recheck_pending", true, detail)
+		}
+		if !match {
+			return finish("apply", "conflict", "template_source_changed", detail)
+		}
+		started, err := ledger.BeginSEOTemplateDispatch(ctx, stage.SharedTaskID, stage.Intent, token, operation, "apply", true)
 		if errors.Is(err, db.ErrSEOReleaseAuthority) {
-			return state("template_scope_changed", false, nil)
+			return finish("apply", "authority_changed", "template_scope_changed", detail)
 		}
 		if err != nil {
 			return db.SEOWorkflowOutput{}, err
 		}
-		if _, err := worker.Apply(ctx, op.Artifact, op.Signed); err != nil {
-			if recordErr := record("delivery_unknown", map[string]string{"operation_id": op.Artifact.ID}); recordErr != nil {
-				return db.SEOWorkflowOutput{}, recordErr
+		if !started {
+			return state("template_delivery_unknown", true, detail)
+		}
+		receipt, err = worker.Apply(ctx, op.Artifact, op.Signed)
+		if errors.Is(err, themeartifact.ErrIdentity) || errors.Is(err, themeartifact.ErrScope) {
+			return finish("apply", "rejected", "template_release_rejected", detail)
+		}
+		if errors.Is(err, themeartifact.ErrConflict) {
+			return finish("apply", "conflict", "template_release_conflict", detail)
+		}
+		if err != nil {
+			if err := observe("apply", "delivery_unknown", "worker_response_unavailable"); err != nil {
+				return db.SEOWorkflowOutput{}, err
 			}
+			if err := record("delivery_unknown", detail); err != nil {
+				return db.SEOWorkflowOutput{}, err
+			}
+			return state("template_delivery_unknown", true, detail)
 		}
 	}
-	receipt, err := worker.Status(ctx, op.Artifact.ID, op.Payload)
-	if errors.Is(err, themeartifact.ErrConflict) || receipt.State == "conflict" {
-		if err := record("conflict", map[string]string{"operation_id": op.Artifact.ID}); err != nil {
-			return db.SEOWorkflowOutput{}, err
-		}
-		return state("template_release_conflict", false, receipt)
-	}
-	if err != nil || receipt.State == "prepared" {
-		return state("template_delivery_unknown", true, map[string]string{"operation_id": op.Artifact.ID})
-	}
-	if connection.ID != op.Connection || connection.Revision != op.ConnectionRevision {
-		return state("template_readback_authority_changed", false, receipt)
+	if receipt.Source != op.Artifact.Source || receipt.Target != op.Artifact.Target {
+		return finish("apply", "conflict", "template_release_conflict", detail)
 	}
 	verifyRestored := func(receipt themeartifact.Receipt) (db.SEOWorkflowOutput, error) {
-		if !s.verifySEORestoredTheme(ctx, connection, stage.SiteID, stage.TaskID, op.Artifact) {
+		if !s.verifySEORestoredTheme(ctx, connection, stage.SiteID, stage.TaskID, *op) {
+			if err := observe("restore", "readback_pending", "template_restore_readback_pending"); err != nil {
+				return db.SEOWorkflowOutput{}, err
+			}
 			return state("template_restore_readback_pending", true, receipt)
 		}
 		if err := record("restored", receipt); err != nil {
 			return db.SEOWorkflowOutput{}, err
 		}
-		return state("template_release_restored", false, receipt)
+		if err := observe("apply", "restored", "template_release_restored"); err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		return finish("restore", "restored", "template_release_restored", receipt)
 	}
 	if receipt.State == "restored" {
 		return verifyRestored(receipt)
 	}
+	doRestore := func(receipt themeartifact.Receipt) (db.SEOWorkflowOutput, error) {
+		stop := func(outcome, reason string) (db.SEOWorkflowOutput, error) {
+			if err := observe("apply", "conflict", reason); err != nil {
+				return db.SEOWorkflowOutput{}, err
+			}
+			return finish("restore", outcome, reason, receipt)
+		}
+		if !active || !pilot.matches(connection) {
+			return stop("authority_changed", "template_restore_authority_changed")
+		}
+		if err := ledger.RestoreSEOTemplateFileRelease(ctx, stage.SharedTaskID, stage.Intent, token, operation, receipt); err != nil {
+			if errors.Is(err, db.ErrSEOReleaseAuthority) {
+				return stop("authority_changed", "template_restore_authority_changed")
+			}
+			return db.SEOWorkflowOutput{}, err
+		}
+		started, err := ledger.BeginSEOTemplateDispatch(ctx, stage.SharedTaskID, stage.Intent, token, operation, "restore", true)
+		if errors.Is(err, db.ErrSEOReleaseAuthority) {
+			return stop("authority_changed", "template_restore_authority_changed")
+		}
+		if err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		if !started {
+			return state("template_restore_pending", true, receipt)
+		}
+		restored, err := worker.Restore(ctx, operation, op.Payload)
+		switch {
+		case errors.Is(err, themeartifact.ErrConflict):
+			return stop("conflict", "template_release_conflict")
+		case errors.Is(err, themeartifact.ErrScope) || errors.Is(err, themeartifact.ErrIdentity):
+			return stop("rejected", "template_restore_rejected")
+		case err != nil || restored.State != "restored":
+			if err := observe("restore", "delivery_unknown", "worker_response_unavailable"); err != nil {
+				return db.SEOWorkflowOutput{}, err
+			}
+			return state("template_restore_pending", true, receipt)
+		default:
+			return verifyRestored(restored)
+		}
+	}
+	restore, err := ledger.SEOTemplateDispatch(ctx, stage.SharedTaskID, stage.Intent, token, operation, "restore")
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return db.SEOWorkflowOutput{}, err
+	}
+	switch restore.State {
+	case "rejected", "conflict", "authority_changed", "not_executed":
+		return finish("apply", "conflict", restore.Reason, receipt)
+	}
+	if restore.State != "" || receipt.State == "restoring" {
+		return doRestore(receipt)
+	}
+	if receipt.State != "applied" {
+		return state("template_delivery_unknown", true, detail)
+	}
 	var public []wordpress.PublicPage
 	var guard *wordpress.ReleaseIdentity
 	var connector wordpress.Connector
+	readbackPending := func() (db.SEOWorkflowOutput, error) {
+		if err := observe("apply", "readback_pending", "template_readback_pending"); err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		if err := record("readback_pending", map[string]any{"receipt": receipt, "public_pages": public}); err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		return state("template_readback_pending", true, receipt)
+	}
 	for _, route := range op.Artifact.Evidence.Checks {
 		page, fetchErr := wordpress.ProbePublicPage(ctx, connection.Origin, route.Route, s.seoWordPressTransport)
 		public = append(public, page)
-		if page.Status == http.StatusInternalServerError && sameSEOAssetPath(page.URL, connection.Origin, route.Route) && active && pilot.matches(connection) {
-			// Keep recovery independent of a successfully booted theme. It
-			// may restore only while the worker still owns this target.
-			if err := ledger.RestoreSEOTemplateFileRelease(ctx, stage.SharedTaskID, stage.Intent, token, op.Artifact.ID, receipt); err != nil {
-				if errors.Is(err, db.ErrSEOReleaseAuthority) {
-					return state("template_restore_authority_changed", false, receipt)
-				}
-				return db.SEOWorkflowOutput{}, err
-			}
-			restored, err := worker.Restore(ctx, op.Artifact.ID, op.Payload)
-			if errors.Is(err, themeartifact.ErrConflict) {
-				return state("template_release_conflict", false, receipt)
-			}
-			if err != nil || restored.State != "restored" {
-				return state("template_restore_pending", true, receipt)
-			}
-			return verifyRestored(restored)
+		exact := sameSEOAssetPath(page.URL, connection.Origin, route.Route)
+		if page.Status == http.StatusInternalServerError && exact {
+			return doRestore(receipt)
 		}
-		var expected string
-		for _, frame := range proof.Frames {
-			if frame.Route == route.Route && frame.Width == 1440 {
-				expected = frame.PublicBodyHash
-			}
+		if fetchErr != nil || !exact || page.Status != http.StatusOK {
+			return readbackPending()
 		}
-		if fetchErr != nil || page.Status != http.StatusOK || !sameSEOAssetPath(page.URL, connection.Origin, route.Route) ||
-			!wordpress.ValidHash(expected) || page.BodyHash != expected {
-			if err := record("readback_pending", map[string]any{"receipt": receipt, "public_pages": public}); err != nil {
-				return db.SEOWorkflowOutput{}, err
+		if !s.verifySEOTemplateRender(ctx, connection.Origin, op.Artifact.Theme, route.Route, proof, stage.SiteID) {
+			if stage.Revision >= 4 {
+				return doRestore(receipt)
 			}
-			return state("template_readback_pending", true, receipt)
+			return readbackPending()
 		}
 		if guard == nil {
 			client, identity, err := s.releaseClient(ctx, connection)
 			if err != nil {
-				return state("template_readback_pending", true, receipt)
+				return readbackPending()
 			}
 			connector, guard = client, &identity
 		}
 		native, err := connector.DiscoverActiveTemplate(ctx, *guard, route.Route)
 		if err != nil || native.Status != "resolved" || native.Source.Hash != route.Source || native.Theme != op.Artifact.Theme {
-			return state("template_readback_pending", true, receipt)
+			return readbackPending()
 		}
 	}
-	detail := map[string]any{"receipt": receipt, "public_pages": public}
-	if err := record("verified", detail); err != nil {
+	report := map[string]any{"receipt": receipt, "public_pages": public}
+	if err := record("verified", report); err != nil {
 		return db.SEOWorkflowOutput{}, err
 	}
-	return state("template_release_verified", false, detail)
+	return finish("apply", "verified", "template_release_verified", report)
+}
+
+func (s *Server) checkSEOThemeReleaseSources(ctx context.Context, connection db.SEOBridgeConnection, site, task string, artifact themeartifact.Artifact) (bool, error) {
+	client, identity, err := s.releaseClient(ctx, connection)
+	if err != nil {
+		return false, err
+	}
+	if identity.Revision != currentWPReleasePilot().Capability || identity.TemplateDiscovery != wordpress.TemplateDiscoveryContract {
+		return false, nil
+	}
+	for _, route := range artifact.Evidence.Checks {
+		var expected string
+		err := s.m.pg.QueryRowContext(ctx, `SELECT v.digest FROM seo.template_implementation_runs run JOIN seo.template_source_versions v
+ON v.site_id=run.site_id AND v.id::text=run.record->'evidence_versions'->>$3
+WHERE (run.site_id,run.task_id)=($1,$2) AND v.route=$3`, site, task, route.Route).Scan(&expected)
+		if err != nil {
+			return false, err
+		}
+		current, err := client.DiscoverActiveTemplate(ctx, identity, route.Route)
+		if err != nil {
+			return false, err
+		}
+		if current.Status != "resolved" || current.Digest != expected || current.Theme != artifact.Theme {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (s *Server) seoThemeFileArtifact(ctx context.Context, stage db.SEOClaimedWorkflowStage,
@@ -253,14 +399,22 @@ func (s *Server) seoThemeFileArtifact(ctx context.Context, stage db.SEOClaimedWo
 		Connection: prepared.Run.Connection, ConnectionRevision: prepared.Run.ConnectionRevision}, nil
 }
 
-func (s *Server) verifySEORestoredTheme(ctx context.Context, connection db.SEOBridgeConnection, site, task string, artifact themeartifact.Artifact) bool {
+func (s *Server) verifySEORestoredTheme(ctx context.Context, connection db.SEOBridgeConnection, site, task string, op db.SEOTemplateFileRelease) bool {
 	client, identity, err := s.releaseClient(ctx, connection)
 	if err != nil {
 		return false
 	}
+	artifact := op.Artifact
 	for _, route := range artifact.Evidence.Checks {
-		page, err := wordpress.ProbePublicPage(ctx, connection.Origin, route.Route, s.seoWordPressTransport)
+		render, err := wordpress.ProbeTemplateRender(ctx, connection.Origin, route.Route, s.seoWordPressTransport)
+		page := render.Page
 		if err != nil || page.Status != http.StatusOK || !sameSEOAssetPath(page.URL, connection.Origin, route.Route) || !page.MainFound {
+			return false
+		}
+		if expected := op.OriginalPublic[route.Route]; expected != "" && expected != render.Digest {
+			return false
+		}
+		if !render.HasStylesheets(ctx, artifact.Theme, op.OriginalStyles[route.Route]) {
 			return false
 		}
 		native, err := client.DiscoverActiveTemplate(ctx, identity, route.Route)

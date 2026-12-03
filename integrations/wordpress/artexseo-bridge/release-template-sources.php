@@ -63,7 +63,7 @@ function artexseo_template_path_under(string $path, string $base): string {
 
 function artexseo_template_source(string $id, string $kind, string $role, string $origin, string $hash, array $attributes = array()): array {
     $adapter = match ($kind) {
-        'classic_php' => $origin === 'theme_file' ? 'classic_theme' : 'observe_only',
+        'classic_php', 'classic_css' => $origin === 'theme_file' ? 'classic_theme' : 'observe_only',
         'wp_template', 'wp_template_part' => $origin !== 'runtime' ? 'block_theme' : 'observe_only',
         'wp_navigation', 'classic_menu', 'inline_navigation' => 'observe_only',
         default => 'observe_only',
@@ -78,7 +78,7 @@ function artexseo_template_file_source(string $filename, string $kind, string $r
         return array();
     }
     $size = filesize($path);
-    if ($size === false || $size > 1024 * 1024 || !in_array(pathinfo($path, PATHINFO_EXTENSION), array('php','html'), true)) {
+    if ($size === false || $size > 1024 * 1024 || !in_array(pathinfo($path, PATHINFO_EXTENSION), $kind === 'classic_css' ? array('css') : array('php','html'), true)) {
         return array();
     }
     $locations = array(

@@ -206,11 +206,12 @@ type SEOWorkflowStage struct {
 }
 
 type SEOWorkflowView struct {
-	Revision int                `json:"revision"`
-	Stages   []SEOWorkflowStage `json:"stages"`
-	Usage    SEOWorkflowUsage   `json:"usage"`
-	Report   json.RawMessage    `json:"report,omitempty"`
-	Recovery string             `json:"recovery,omitempty"`
+	Revision         int                       `json:"revision"`
+	Stages           []SEOWorkflowStage        `json:"stages"`
+	Usage            SEOWorkflowUsage          `json:"usage"`
+	Report           json.RawMessage           `json:"report,omitempty"`
+	Recovery         string                    `json:"recovery,omitempty"`
+	TemplateDispatch []SEOTemplateDispatchView `json:"template_dispatch,omitempty"`
 }
 
 type SEOClaimedWorkflowStage struct {

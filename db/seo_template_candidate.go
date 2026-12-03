@@ -236,7 +236,7 @@ AND v.observed_at>=statement_timestamp()-make_interval(hours=>$7)`,
 		resolved = append(resolved, SEOTemplateResolvedRoute{Route: path, Context: observation.Evidence.Context, Evidence: id,
 			Source: observation.Evidence.Source.RelativePath, TemplateHash: observation.Evidence.Source.Hash})
 		for _, source := range append([]wordpress.TemplateSource{observation.Evidence.Source}, observation.Evidence.Parts...) {
-			if slices.Contains(p.Settings.Implementation.Files, source.RelativePath) && source.Theme == p.Settings.Implementation.Theme {
+			if source.Adapter == "classic_theme" && slices.Contains(p.Settings.Implementation.Files, source.RelativePath) && source.Theme == p.Settings.Implementation.Theme {
 				available[source.RelativePath+"\n"+source.Hash] = true
 				impacts = append(impacts, source.ID)
 			}

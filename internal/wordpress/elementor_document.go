@@ -75,6 +75,37 @@ type ElementorDeploymentPatch struct {
 	ApprovedAttachmentIDs []int64        `json:"approved_attachment_ids"`
 }
 
+// ElementorRestorePatch selects the original object. The Bridge derives the
+// inverse edits from the authenticated parent receipt kept on that installation.
+type ElementorRestorePatch struct {
+	ElementorDeploymentTarget
+}
+
+func BuildElementorRestoreCommand(apply TemplateDeployment, receipt TemplateDeploymentReceipt,
+	target ElementorDeploymentTarget, id string, deadline time.Time) (TemplateDeployment, error) {
+	var original ElementorDeploymentPatch
+	var observed ElementorDeploymentTarget
+	if apply.Adapter != TemplateElementorAdapter || apply.Parent != "" || !receipt.Matches(apply) ||
+		receipt.BeforeState != apply.BaseVersion || receipt.AfterVersion != apply.TargetVersion ||
+		!ValidID(id) || id == apply.OperationID || deadline.IsZero() ||
+		target.ObjectID < 1 || (target.ObjectType != "post" && target.ObjectType != "page") ||
+		target.DocumentType != "wp-"+target.ObjectType || !elementorPath.MatchString(target.Path) ||
+		len(apply.Evidence.AffectedRoutes) != 1 || apply.Evidence.AffectedRoutes[0] != target.Path ||
+		json.Unmarshal([]byte(apply.Patch), &original) != nil || original.ElementorDeploymentTarget != target ||
+		json.Unmarshal(receipt.Target, &observed) != nil || observed != target {
+		return TemplateDeployment{}, ErrIdentity
+	}
+	patch, err := json.Marshal(ElementorRestorePatch{ElementorDeploymentTarget: target})
+	if err != nil {
+		return TemplateDeployment{}, err
+	}
+	restore := apply
+	restore.OperationID, restore.Parent, restore.Deadline = id, apply.OperationID, deadline
+	restore.BaseVersion, restore.TargetVersion = receipt.AfterVersion, receipt.BeforeState
+	restore.Patch, restore.PatchHash = string(patch), Hash(patch)
+	return restore, nil
+}
+
 type ElementorDeploymentPlan struct {
 	ElementorDeploymentTarget
 	Contract   string `json:"contract_version"`

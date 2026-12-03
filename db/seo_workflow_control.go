@@ -21,6 +21,7 @@ WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.
 	view := &SEOWorkflowView{Stages: []SEOWorkflowStage{}}
 	var hasUnknown, hasReleaseUnknown, hasFailure, needsReplan bool
 	var hostStatus string
+	var templatePublish bool
 	for rows.Next() {
 		var retry SEOWorkflowStage
 		stage, input, err := scanSEOWorkflowStage(rows, &view.Revision, &retry.NextAttemptAt, &retry.LastRetryReason, &retry.retryCategory)
@@ -28,6 +29,7 @@ WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.
 			return nil, err
 		}
 		stage.NextAttemptAt, stage.LastRetryReason, stage.retryCategory = retry.NextAttemptAt, retry.LastRetryReason, retry.retryCategory
+		templatePublish = templatePublish || stage.Type == SEOTemplatePublishStage
 		if input != nil {
 			stage.Tools = input.Tools
 			for i := range stage.Tools {
@@ -79,7 +81,13 @@ WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.
 	case needsReplan:
 		view.Recovery = "replan_requested"
 	}
-	return view, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if templatePublish {
+		view.TemplateDispatch, err = d.templateDispatchView(ctx, task.SiteID, task.ID)
+	}
+	return view, err
 }
 
 func seoHostWorkflowStatus(stage SEOWorkflowStage) string {

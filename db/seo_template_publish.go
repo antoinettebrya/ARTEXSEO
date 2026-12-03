@@ -13,11 +13,13 @@ import (
 const SEOTemplatePublishStage = "template_publish"
 
 type SEOTemplateFileRelease struct {
-	Artifact           themeartifact.Artifact `json:"artifact"`
-	Payload            string                 `json:"payload_sha256"`
-	Signed             string                 `json:"signature"`
-	Connection         string                 `json:"connection_id"`
-	ConnectionRevision int                    `json:"connection_revision"`
+	Artifact           themeartifact.Artifact                         `json:"artifact"`
+	Payload            string                                         `json:"payload_sha256"`
+	Signed             string                                         `json:"signature"`
+	Connection         string                                         `json:"connection_id"`
+	ConnectionRevision int                                            `json:"connection_revision"`
+	OriginalPublic     map[string]string                              `json:"original_public_projection,omitempty"`
+	OriginalStyles     map[string][]wordpress.TemplateStylesheetProof `json:"original_styles,omitempty"`
 }
 
 func (d *DB) SEOTemplateVisualEvidence(ctx context.Context, site, task, candidate string) (SEOProfileRef, SEOTemplateVisualResult, error) {
@@ -109,8 +111,9 @@ AND c.revision=(SELECT max(x.revision) FROM seo.template_candidates x WHERE (x.s
 	if err != nil {
 		return err
 	}
-	// This commit is the send fence. A later claim reads this same operation
-	// before it may run remote reconciliation, and never prepares a new send.
+	if err := reserveSEOTemplateDispatch(tx, task, a.ID, "file", "apply"); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -153,11 +156,18 @@ func (d *DB) RestoreSEOTemplateFileRelease(ctx context.Context, shared, intent i
 	if err != nil {
 		return err
 	}
-	_, err = tx.q.ExecContext(ctx, `INSERT INTO seo.template_file_release_events(site_id,task_id,event,record)
+	res, err := tx.q.ExecContext(ctx, `INSERT INTO seo.template_file_release_events(site_id,task_id,event,record)
 SELECT site_id,task_id,'restore',$4 FROM seo.template_file_releases WHERE (site_id,task_id,operation_id)=($1,$2,$3)
 ON CONFLICT DO NOTHING`, task.site, task.task, operation, raw)
 	if err != nil {
 		return err
+	}
+	if count, err := res.RowsAffected(); err != nil {
+		return err
+	} else if count == 1 {
+		if err := reserveSEOTemplateDispatch(tx, task, operation, "file", "restore"); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

@@ -55,7 +55,8 @@ interface Observation {
 interface View {
   policy?: { revision: number; settings: Settings };
   can_manage: boolean;
-  routes: { observation: Observation; observed_impact_count: number; observed_at: string; next_at: string }[];
+  routes: { observation: Observation; observed_impact_count: number; observed_at: string; next_at: string;
+    edit_verified: boolean; publish_verified: boolean; restore_verified: boolean }[];
   after?: string;
 }
 
@@ -89,8 +90,10 @@ export function SEOTemplateSources({ site, settings = false }: { site: string; s
     <CardHeader><CardTitle>实际模板来源</CardTitle></CardHeader>
     <CardContent className="space-y-3">
       {data.routes.length === 0 && <p className="text-sm text-muted-foreground">{data.policy?.settings.enabled ? "等待采集实际展示来源。" : "模板来源发现未启用。"}</p>}
-      {data.routes.map(({ observation, observed_impact_count, observed_at, next_at }) => {
+      {data.routes.map(({ observation, observed_impact_count, observed_at, next_at, edit_verified, publish_verified, restore_verified }) => {
         const evidence = observation.evidence;
+        const configured = data.policy?.settings.implementation;
+        const editable = observation.status === "resolved" && configured?.routes.includes(observation.route);
         return <details className="rounded-md border p-3 text-sm" key={observation.route}>
           <summary className="cursor-pointer break-words"><code>{observation.route}</code> · {label(observation.status)}
             {evidence && <> · {label(evidence.context)} · {evidence.theme}</>}
@@ -98,6 +101,11 @@ export function SEOTemplateSources({ site, settings = false }: { site: string; s
           <div className="mt-3 space-y-2">
             {observation.reason && <p>{label(observation.reason)}</p>}
             {evidence && <>
+              <div className="flex flex-wrap gap-2">
+                <Badge variant="outline">{edit_verified ? "候选编辑已验证" : editable ? "已授权生成编辑候选" : "来源观察"}</Badge>
+                {editable && configured?.auto_publish && <Badge variant="outline">{publish_verified ? "自动发布已验证" : "自动发布待验证"}</Badge>}
+                {restore_verified && <Badge variant="outline">已完成恢复验收</Badge>}
+              </div>
               <p>主题 {evidence.theme} {evidence.theme_version}{evidence.parent_theme && evidence.parent_theme !== evidence.theme &&
                 <> · 父主题 {evidence.parent_theme} {evidence.parent_version}</>}</p>
               {evidence.source?.id && <SourceLine source={evidence.source} />}

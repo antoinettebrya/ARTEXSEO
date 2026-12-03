@@ -24,3 +24,24 @@ add_filter('the_content', static function (string $content): string {
     $library_html = \Elementor\Plugin::$instance->frontend->get_builder_content_for_display($library);
     return $post->post_name === 'native-shared-discard' ? $content : $content . $library_html;
 }, 50);
+add_filter('rest_request_after_callbacks', static function ($result, array $handler, WP_REST_Request $request) {
+    if ($request->get_method() === 'POST' && preg_match('#/template-deployments/elementor/[0-9]+/preflight$#', $request->get_route())) {
+        update_option('artexseo_fixture_elementor_preflight_saved_count', (int) get_option('artexseo_fixture_elementor_native_saves', 0), false);
+    }
+    return $result;
+}, 10, 3);
+
+add_action('template_redirect', static function (): void {
+    $fault = get_option('artexseo_fixture_elementor_runtime_fault');
+    if (wp_get_environment_type() !== 'local' || !is_array($fault) || !is_page($fault['object'])) {
+        return;
+    }
+    $current = artexseo_elementor_snapshot($fault['object'])['snapshot']['source_hash'];
+    if (!hash_equals($fault['original'], $current)) {
+        update_option('artexseo_fixture_elementor_runtime_public_fault', 1, false);
+        status_header(500);
+        nocache_headers();
+        echo 'Isolated public template render failure';
+        exit;
+    }
+});

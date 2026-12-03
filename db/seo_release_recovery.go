@@ -40,7 +40,8 @@ func retrySEOHostStage(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, old
 		old.Type, old.Generation, old.Revision+1, old.Definition, SEOModelSnapshot{}); err != nil {
 		return err
 	}
-	delay := [...]int{5, 20, 60, 180}
+	delays := [...]int{5, 20, 60, 180, 300}
+	delay := delays[min(old.Revision-1, len(delays)-1)]
 	var details struct{ Reason string }
 	_ = json.Unmarshal(out.Result, &details)
 	if details.Reason == "" {
@@ -48,7 +49,13 @@ func retrySEOHostStage(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, old
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO seo.host_stage_retries(stage_id,ready_at,category,reason)
 SELECT id,clock_timestamp()+$3*INTERVAL '1 second',$4,$5 FROM seo.task_stages
-WHERE shared_task_id=$1 AND stage_key=$2 AND current_attempt`, w.shared, old.Key, delay[old.Revision-1], out.Error, details.Reason)
+WHERE shared_task_id=$1 AND stage_key=$2 AND current_attempt`, w.shared, old.Key, delay, out.Error, details.Reason)
+	if err != nil || old.Type != SEOTemplatePublishStage {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE seo.template_dispatches SET
+next_at=clock_timestamp()+$3*INTERVAL '1 second' WHERE (site_id,task_id)=($1,$2)
+AND state IN `+templateDispatchPending, w.site, w.task, delay)
 	return err
 }
 

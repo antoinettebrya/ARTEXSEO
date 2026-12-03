@@ -351,7 +351,7 @@ foreach ($wpdb->get_col("SELECT result FROM $table WHERE result<>\"\"") as $raw)
     }
 }
 if ($wpdb->last_error || min(array_diff_key($counts, array("v3_elementor_deployments" => 0, "v3_shared_block_template_deployments" => 0))) < 1 ||
-    $counts["v3_block_template_deployments"] !== 8 || $counts["v3_shared_block_template_deployments"] !== '"$shared_block_runtime_expected"') {
+    $counts["v3_block_template_deployments"] !== 11 || $counts["v3_shared_block_template_deployments"] !== '"$shared_block_runtime_expected"') {
     WP_CLI::error("Missing isolated write evidence");
 }
 WP_CLI::log("Isolated WordPress writes: " . wp_json_encode($counts));

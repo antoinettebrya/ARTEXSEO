@@ -129,6 +129,9 @@ AND c.revision=(SELECT max(x.revision) FROM seo.template_candidates x WHERE (x.s
 	if err != nil {
 		return err
 	}
+	if err := reserveSEOTemplateDispatch(tx, task, op.OperationID, "native", action); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

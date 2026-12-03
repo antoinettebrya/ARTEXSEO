@@ -30,6 +30,20 @@ bash integrations/wordpress/test/elementor-isolated.sh
 
 共享 Runtime 隔离验收使用两个独立 WordPress 安装。预览站真实保存候选并重开原生编辑器，录得 1440px 和 412px 画面。独立视觉模型夹具收到对应的两张归档 WebP。共享任务向目标站发送一次签名预检和一次签名部署。预检原生保存为零，部署后原生保存为一次。实际公开正文摘要匹配隔离预览，且两个尺寸渲染和已发布文档的原生编辑器再次通过。原归档字节与摘要保持冻结，读取 PostgreSQL JSONB 后比较链接、正文和附件 ID 的原生类型和值。普通 Elementor 文档的适配器验收继续在常规 WordPress CI 运行，双站共享任务验收另行进行。
 
+## R6-04B.1 自动恢复
+
+恢复补丁只包含原 WordPress 对象 ID、对象类型、文档类型和精确路径。恢复命令验证原部署回执和两个版本，绑定新操作与原操作。Bridge 在原生对象锁内从原回执读取逆向槽位数据，按已部署版本执行 CAS。公开回读核对实际改动的槽位和独立读取的原生版本。
+
+派发记录区分本地未发送、Bridge 明确拒绝、已发送后的响应丢失和无法确认发送情况。无回执时继续按原操作查询。超过原命令有效期后，只有通过同一操作锁读取日志并签名的 Bridge 才能证明操作未执行。超时、通用 404 和旧 Bridge 缺少证明时继续记录未知结果。
+
+常规 WordPress CI 保留独立适配器测试，覆盖拒绝过期版本、签名未执行证明、资源补齐与原生恢复。使用项目 Go、Docker、Node、Playwright 与 Chromium，单独运行可重现的共享 Runtime 双站验收。
+
+```bash
+bash integrations/wordpress/test/elementor-runtime.sh
+```
+
+入口创建独立目标站与预览站，使用当前环境的测试 PostgreSQL 或启动固定版本的测试容器。Scheduler 自动准入，实际隔离预览由独立视觉夹具核对。目标站在签名部署后返回公开 HTTP 500，触发生产恢复入口。恢复成功响应和首次回执查询被故意丢弃，随后按原恢复操作对账并确认原生摘要、公开内容和编辑器。隔离目标站预检原生保存为 0，部署和恢复分别保存一次。真实外部供应方调用和外部 WordPress 写入均为 0。
+
 ## 共享库来源
 
 Elementor Core 4.4.2 的库插入流程将元素复制到目标文档。已授权站点的 PHP 集成也可以直接调用 Elementor 提供的公开渲染接口，在多个页面实时嵌入同一个库文档。原匿名签名探测只在 Elementor 渲染该库对象并将其原生文档标记输出到当前公开响应时，记录 `elementor_library` 的对象 ID、版本摘要和 `observe_only` 能力。 [Core 库读取与复制](https://plugins.svn.wordpress.org/elementor/tags/4.4.2/includes/template-library/sources/local.php) · [Core 原生渲染接口](https://plugins.svn.wordpress.org/elementor/tags/4.4.2/includes/frontend.php)

@@ -94,7 +94,7 @@ if len(sys.argv) > 4 and sys.argv[4] == "v3-managed":
         "SignedKeysetInventory", "post", "page", "IncrementalInventory",
     ))
     required.update(f"TestWordPressR604ManagedWorkflow/{case}" for case in (
-        "NestedPageTwoUpdatesAndUnchanged", "OrdinaryPage", "StaticHomepage",
+        "NestedPageTwoUpdatesAndUnchanged", "OrdinaryPage", "StaticHomepage", "UnresolvedNoOpDoesNotReadmit",
     ))
 
 if len(sys.argv) > 4 and sys.argv[4] == "template-sources":
@@ -107,7 +107,7 @@ if len(sys.argv) > 4 and sys.argv[4] == "template-sources":
     file_override = "TestWordPressR604TemplateSources/BlockDatabasePrecedenceAndNavigation/FileBackedOverrideLifecycle"
     required.update({file_override, file_override + "/wp_template", file_override + "/wp_template_part"})
     sources = "TestWordPressR604TemplateSources/BlockDatabasePrecedenceAndNavigation/"
-    required.update({sources + "SignedFileSourceRead", sources + "SignedDatabaseSourceRead"})
+    required.update({sources + "SignedFileSourceRead", sources + "SignedDatabaseSourceRead", sources + "StyledAttributesLifecycle"})
 
 if len(sys.argv) > 4 and sys.argv[4] == "theme-artifact":
     required = {"TestWordPressThemeArtifactLifecycle", "TestWordPressThemeArtifactLifecycle/SharedRuntimePreviewVisualAndPublish"}

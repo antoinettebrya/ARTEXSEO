@@ -1,13 +1,14 @@
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
+const fs = require("node:fs");
 const { chromium } = require("playwright");
 
 async function main() {
-  const [mode, label] = process.argv.slice(2);
+  const [mode, label, expectBackground, ...expectedSheets] = process.argv.slice(2);
   const address = process.env.ARTEX_WP_FIXTURE_ADDR;
   const origin = "https://wp.r4.test";
   assert.match(address || "", /^127\.0\.0\.1:\d+$/);
-  assert.ok(["preview", "preview-frames", "active"].includes(mode));
+  assert.ok(["preview", "preview-frames", "active", "active-styles"].includes(mode));
   const captureFrames = mode === "preview-frames";
   const browser = await chromium.launch({
     executablePath: process.env.ARTEX_WP_CHROMIUM || undefined,
@@ -15,6 +16,37 @@ async function main() {
       "--host-resolver-rules=MAP wp.r4.test " + address],
   });
   try {
+    if (mode === "active-styles") {
+      const request = JSON.parse(fs.readFileSync(0, "utf8"));
+      assert.equal(request.contract_version, "WordPressThemePublicStyle@1");
+      assert.equal(request.site_id, "wp-fixture");
+      assert.equal(request.origin, origin);
+      assert.ok(["/", "/artex-theme-article/"].includes(request.route));
+      assert.equal(request.frames.length, 2);
+      for (const frame of request.frames) {
+        assert.ok([1440, 412].includes(frame.width));
+        const context = await browser.newContext({
+          viewport: { width: frame.width, height: 920 }, deviceScaleFactor: 1, ignoreHTTPSErrors: true,
+        });
+        try {
+          await context.route("**/*", (request) => new URL(request.request().url()).origin === origin ?
+            request.continue() : request.abort("blockedbyclient"));
+          const page = await context.newPage();
+          const response = await page.goto(origin + request.route, { waitUntil: "load" });
+          assert.equal(response?.status(), 200);
+          assert.equal(page.url(), origin + request.route);
+          for (const style of frame.computed_styles) {
+            const node = page.locator(style.selector);
+            assert.equal(await node.count(), 1);
+            style.value = await node.evaluate((element, property) => getComputedStyle(element).getPropertyValue(property).trim(), style.property);
+          }
+        } finally {
+          await context.close();
+        }
+      }
+      process.stdout.write(JSON.stringify(request));
+      return;
+    }
     const evidence = [];
     for (const route of ["/", "/artex-theme-article/"]) {
       const result = { route };
@@ -42,6 +74,10 @@ async function main() {
           const image = page.getByAltText("站点本地示意图");
           assert.ok(await image.evaluate((el) => el.complete && el.naturalWidth > 0));
           assert.equal(await page.locator("main").evaluate((el) => getComputedStyle(el).flexDirection), width > 600 ? "row" : "column");
+          if (expectBackground) {
+            assert.equal(await page.locator("body").evaluate((el) => getComputedStyle(el).backgroundColor), expectBackground,
+              `public computed stylesheet background at ${route} / ${width}px`);
+          }
           assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
           const screenshot = await page.screenshot({ fullPage: true, animations: "disabled" });
           if (captureFrames) {
@@ -53,8 +89,26 @@ async function main() {
             });
             assert.ok(publicBody);
             assert.equal(await page.locator('meta[name="robots"][content*="noindex"]').count(), 0);
+            const stylesheets = [];
+            for (const path of expectedSheets) {
+              const link = await page.locator('link[rel="stylesheet"]').evaluateAll((nodes, path) =>
+                nodes.map((n) => n.href).find((href) => new URL(href).pathname.endsWith("/" + path)), path);
+              assert.ok(link, `candidate stylesheet ${path} is present in the browser document`);
+              const bytes = await page.evaluate(async (url) => {
+                const response = await fetch(url, { cache: "no-store", credentials: "omit" });
+                if (!response.ok) throw new Error(`stylesheet HTTP ${response.status}`);
+                return Array.from(new Uint8Array(await response.arrayBuffer()));
+              }, link);
+              stylesheets.push({ path, sha256: createHash("sha256").update(Buffer.from(bytes)).digest("hex") });
+            }
+            const publicHTML = (await response.body()).toString("utf8").replaceAll(
+              "/wp-content/themes/artex-preview/", "/wp-content/themes/artex-managed/");
             evidence.push({ route, width, template_sha256: source, screenshot: screenshot.toString("base64"),
-              public_body_sha256: createHash("sha256").update(publicBody).digest("hex") });
+              public_body_sha256: createHash("sha256").update(publicBody).digest("hex"),
+              public_html: publicHTML, stylesheets, ...(expectBackground ? {computed_styles: [{
+                selector: "body", property: "background-color",
+                value: await page.locator("body").evaluate((el) => getComputedStyle(el).backgroundColor),
+              }]} : {}) });
           }
           result[width === 1440 ? "desktop_render_sha256" : "mobile_render_sha256"] =
             createHash("sha256").update(screenshot).digest("hex");

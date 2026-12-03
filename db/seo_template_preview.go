@@ -6,19 +6,24 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/internal/wordpress"
+	"github.com/Autumn-27/artex/internal/wordpress/themeartifact"
 )
 
 const SEOTemplatePreviewStage = "template_preview"
 
 type SEOTemplateRenderCapture struct {
-	Route          string `json:"route"`
-	Width          int    `json:"width"`
-	TemplateHash   string `json:"template_sha256"`
-	Screenshot     []byte `json:"screenshot"`
-	PublicBodyHash string `json:"public_body_sha256,omitempty"`
+	Route          string                              `json:"route"`
+	Width          int                                 `json:"width"`
+	TemplateHash   string                              `json:"template_sha256"`
+	Screenshot     []byte                              `json:"screenshot"`
+	PublicBodyHash string                              `json:"public_body_sha256,omitempty"`
+	PublicHTML     string                              `json:"public_html,omitempty"`
+	Stylesheets    []wordpress.TemplateStylesheetProof `json:"stylesheets,omitempty"`
+	ComputedStyles []wordpress.TemplateComputedStyle   `json:"computed_styles,omitempty"`
 }
 
 type SEOTemplateRenderedPreview struct {
@@ -50,11 +55,14 @@ type SEOTemplatePreviewProof struct {
 }
 
 type SEOTemplateFrameDigest struct {
-	Route          string `json:"route"`
-	Width          int    `json:"width"`
-	TemplateHash   string `json:"template_sha256"`
-	SHA            string `json:"sha256"`
-	PublicBodyHash string `json:"public_body_sha256,omitempty"`
+	Route            string                              `json:"route"`
+	Width            int                                 `json:"width"`
+	TemplateHash     string                              `json:"template_sha256"`
+	SHA              string                              `json:"sha256"`
+	PublicBodyHash   string                              `json:"public_body_sha256,omitempty"`
+	PublicRenderHash string                              `json:"public_render_sha256,omitempty"`
+	Stylesheets      []wordpress.TemplateStylesheetProof `json:"stylesheets,omitempty"`
+	ComputedStyles   []wordpress.TemplateComputedStyle   `json:"computed_styles,omitempty"`
 }
 
 func (d *DB) RecordSEOTemplatePreview(ctx context.Context, shared, intent int64, token string,
@@ -74,10 +82,11 @@ func (d *DB) RecordSEOTemplatePreview(ctx context.Context, shared, intent int64,
 	}
 	var revision int
 	var approved, target string
-	err = tx.q.QueryRowContext(ctx, `SELECT c.revision,c.candidate_sha256,c.record->>'target_manifest_sha256'
+	var changeRaw []byte
+	err = tx.q.QueryRowContext(ctx, `SELECT c.revision,c.candidate_sha256,c.record->>'target_manifest_sha256',c.record->'changes'
 FROM seo.template_candidates c JOIN seo.template_code_reviews review USING(site_id,task_id,revision)
 WHERE (c.site_id,c.task_id)=($1,$2) AND review.verdict='passed'
-ORDER BY c.revision DESC LIMIT 1`, task.site, task.task).Scan(&revision, &approved, &target)
+ORDER BY c.revision DESC LIMIT 1`, task.site, task.task).Scan(&revision, &approved, &target, &changeRaw)
 	if err != nil {
 		return proof, err
 	}
@@ -101,6 +110,17 @@ ORDER BY c.revision DESC LIMIT 1`, task.site, task.task).Scan(&revision, &approv
 			return proof, ErrSEOTaskInput
 		}
 	}
+	var changes []themeartifact.Change
+	if err := json.Unmarshal(changeRaw, &changes); err != nil {
+		return proof, err
+	}
+	requiredStyles := make(map[string]string)
+	for _, change := range changes {
+		if strings.HasSuffix(change.Path, ".css") {
+			requiredStyles[change.Path] = change.After
+		}
+	}
+	matchedStyles := make(map[string]bool)
 	type slot struct {
 		route string
 		width int
@@ -109,11 +129,52 @@ ORDER BY c.revision DESC LIMIT 1`, task.site, task.task).Scan(&revision, &approv
 	for _, frame := range packet.Captures {
 		key := slot{frame.Route, frame.Width}
 		if !slices.Contains(run.Policy.Routes, frame.Route) || seen[key] || frame.Width != 1440 && frame.Width != 412 ||
-			!wordpress.ValidHash(frame.TemplateHash) || run.Policy.AutoPublish && !wordpress.ValidHash(frame.PublicBodyHash) || len(frame.Screenshot) == 0 || len(frame.Screenshot) > 1<<20 {
+			!wordpress.ValidHash(frame.TemplateHash) || len(frame.Screenshot) == 0 || len(frame.Screenshot) > 1<<20 {
 			return proof, ErrSEOTaskInput
 		}
+		renderHash, bodyHash := wordpress.TemplateRenderDigests(frame.PublicHTML, tx.Site.Origin, frame.Route)
+		if run.Policy.AutoPublish && !wordpress.ValidHash(renderHash) || len(frame.Stylesheets) > 16 ||
+			len(frame.ComputedStyles) > 16 || len(frame.Stylesheets) != 0 && len(frame.ComputedStyles) == 0 ||
+			bodyHash != "" && frame.PublicBodyHash != "" && frame.PublicBodyHash != bodyHash {
+			return proof, ErrSEOTaskInput
+		}
+		if bodyHash == "" {
+			bodyHash = frame.PublicBodyHash
+		}
+		properties := make(map[[2]string]bool, len(frame.ComputedStyles))
+		for _, style := range frame.ComputedStyles {
+			property := [2]string{style.Selector, style.Property}
+			if !style.Valid() || properties[property] {
+				return proof, ErrSEOTaskInput
+			}
+			properties[property] = true
+		}
+		assets := make(map[string]bool, len(frame.Stylesheets))
+		for _, stylesheet := range frame.Stylesheets {
+			if !stylesheet.Valid() || assets[stylesheet.Path] || requiredStyles[stylesheet.Path] != stylesheet.Hash {
+				return proof, ErrSEOTaskInput
+			}
+			assets[stylesheet.Path] = true
+			matchedStyles[stylesheet.Path] = true
+		}
 		seen[key] = true
-		proof.Frames = append(proof.Frames, SEOTemplateFrameDigest{Route: frame.Route, Width: frame.Width, TemplateHash: frame.TemplateHash, PublicBodyHash: frame.PublicBodyHash, SHA: wordpress.Hash(frame.Screenshot)})
+		proof.Frames = append(proof.Frames, SEOTemplateFrameDigest{Route: frame.Route, Width: frame.Width,
+			TemplateHash: frame.TemplateHash, PublicBodyHash: bodyHash, PublicRenderHash: renderHash,
+			Stylesheets: frame.Stylesheets, ComputedStyles: frame.ComputedStyles, SHA: wordpress.Hash(frame.Screenshot)})
+	}
+	if len(requiredStyles) != len(matchedStyles) {
+		return proof, ErrSEOTaskInput
+	}
+	for _, wide := range proof.Frames {
+		if wide.Width != 1440 {
+			continue
+		}
+		for _, narrow := range proof.Frames {
+			if narrow.Route == wide.Route && narrow.Width == 412 &&
+				!slices.Equal(wide.Stylesheets, narrow.Stylesheets) {
+				return proof, ErrSEOTaskInput
+			}
+		}
 	}
 	raw, err := json.Marshal(proof)
 	if err != nil {

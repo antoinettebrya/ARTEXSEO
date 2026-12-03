@@ -285,6 +285,9 @@ type SEOTemplateCatalogRoute struct {
 	NextAt           time.Time              `json:"next_at"`
 	Observed         time.Time              `json:"observed_at"`
 	ImpactCount      int                    `json:"observed_impact_count"`
+	EditVerified     bool                   `json:"edit_verified"`
+	PublishVerified  bool                   `json:"publish_verified"`
+	RestoreVerified  bool                   `json:"restore_verified"`
 }
 
 func (x *SEOBridgeTx) SEOTemplateCatalog(after string, management bool) (SEOTemplateCatalogView, error) {
@@ -301,10 +304,22 @@ func (x *SEOBridgeTx) SEOTemplateCatalog(after string, management bool) (SEOTemp
  v.observed_at,v.record,(SELECT count(*) FROM seo.template_source_impacts i
   JOIN seo.template_route_states active ON (active.site_id,active.latest_version)=(i.site_id,i.version_id)
   WHERE i.site_id=v.site_id AND (active.connection_id,active.connection_revision,active.policy_revision)=(c.id,c.revision,$2)
-  AND i.source_id=v.record#>>'{evidence,source,id}')
+  AND i.source_id=v.record#>>'{evidence,source,id}'),
+  COALESCE(proof.edited,false),COALESCE(proof.published,false),COALESCE(proof.restored,false)
 FROM seo.template_route_states r
 JOIN seo.cms_connections c ON (c.site_id,c.id,c.revision)=(r.site_id,r.connection_id,r.connection_revision) AND c.is_current
 JOIN seo.template_source_versions v ON (v.site_id,v.id)=(r.site_id,r.latest_version)
+LEFT JOIN LATERAL (
+ SELECT bool_or(review.verdict='passed') AS edited,
+ bool_or(dispatch.state IN ('verified','restored')) AS published,
+ bool_or(dispatch.state='restored') AS restored
+ FROM seo.template_implementation_runs run
+ LEFT JOIN seo.template_code_reviews review ON (review.site_id,review.task_id)=(run.site_id,run.task_id)
+ LEFT JOIN seo.template_dispatches dispatch ON (dispatch.site_id,dispatch.task_id)=(run.site_id,run.task_id)
+ WHERE (run.site_id,run.policy_revision)=(r.site_id,r.policy_revision)
+ AND run.record->'evidence_versions' ? r.route
+ AND run.record->>'connection_id'=c.id::text AND run.record->>'connection_revision'=c.revision::text
+) proof ON true
 WHERE (r.site_id,r.policy_revision)=($1,$2) AND r.route>$3 ORDER BY r.route LIMIT 31`, x.Site.ID, p.Revision, after)
 	if err != nil {
 		return out, err
@@ -313,7 +328,8 @@ WHERE (r.site_id,r.policy_revision)=($1,$2) AND r.route>$3 ORDER BY r.route LIMI
 	for rows.Next() {
 		var route SEOTemplateCatalogRoute
 		var raw []byte
-		if err := rows.Scan(&route.Version, &route.ConfirmedVersion, &route.NextAt, &route.Observed, &raw, &route.ImpactCount); err != nil {
+		if err := rows.Scan(&route.Version, &route.ConfirmedVersion, &route.NextAt, &route.Observed, &raw, &route.ImpactCount,
+			&route.EditVerified, &route.PublishVerified, &route.RestoreVerified); err != nil {
 			return out, err
 		}
 		if err := json.Unmarshal(raw, &route.Observation); err != nil {

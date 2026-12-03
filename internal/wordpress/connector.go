@@ -123,6 +123,10 @@ func connectorHTTPClient(transport http.RoundTripper) *http.Client {
 }
 
 func (c Connector) request(ctx context.Context, method, route string, query url.Values, payload []byte, dst any) (int, error) {
+	return c.requestWithRejection(ctx, method, route, query, payload, dst, nil)
+}
+
+func (c Connector) requestWithRejection(ctx context.Context, method, route string, query url.Values, payload []byte, dst any, rejection *string) (int, error) {
 	if len(payload) > maxBody {
 		return 0, ErrInvalid
 	}
@@ -149,6 +153,21 @@ func (c Connector) request(ctx context.Context, method, route string, query url.
 	}
 	defer res.Body.Close()
 	status := res.StatusCode
+	if rejection != nil && (status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusConflict) {
+		var remote struct {
+			Code string `json:"code"`
+			Data struct {
+				Status int `json:"status"`
+			} `json:"data"`
+		}
+		body, readErr := io.ReadAll(io.LimitReader(res.Body, 4097))
+		content, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
+		if readErr == nil && len(body) <= 4096 && content == "application/json" && json.Unmarshal(body, &remote) == nil &&
+			remote.Data.Status == status && (strings.HasPrefix(remote.Code, "artexseo_") || remote.Code == "rest_forbidden") && len(remote.Code) < 96 &&
+			!strings.ContainsFunc(remote.Code, func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' }) {
+			*rejection = remote.Code
+		}
+	}
 	switch {
 	case status >= 300 && status < 400:
 		return status, ErrRedirect

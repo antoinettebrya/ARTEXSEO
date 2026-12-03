@@ -51,7 +51,12 @@ func lockSEOWorkflow(ctx context.Context, tx *sql.Tx, shared int64) (lockedSEOWo
 	w := lockedSEOWorkflow{shared: shared}
 	var content []byte
 	err := tx.QueryRowContext(ctx, `SELECT seo.site_id,seo.id,seo.workflow_revision,task.exploration_id,
-task.status,task.paused,task.queued,COALESCE(task.deadline_at <= clock_timestamp(),false),content.record
+task.status,task.paused,task.queued,
+COALESCE(task.deadline_at <= clock_timestamp(),false) AND NOT EXISTS(
+ SELECT 1 FROM seo.template_dispatches recover WHERE (recover.site_id,recover.task_id)=(seo.site_id,seo.id)
+ AND recover.recover_until>clock_timestamp() AND EXISTS (SELECT 1 FROM seo.task_stages stage
+ WHERE stage.shared_task_id=task.id AND stage.stage_type='template_publish' AND stage.current_attempt
+ AND stage.state IN ('running','waiting'))),content.record
 FROM public.tasks task JOIN seo.tasks seo ON seo.shared_task_id=task.id
 LEFT JOIN seo.autonomous_content_runs content ON (content.site_id,content.task_id)=(seo.site_id,seo.id)
 WHERE task.id=$1 AND task.task_domain='seo' AND seo.kind='workflow' AND task.archived_at IS NULL AND task.deleted_at IS NULL
@@ -459,7 +464,17 @@ output_hash=encode(sha256(convert_to(($3::jsonb)::text,'UTF8')),'hex'),completed
 			}
 			return nil, tx.Commit()
 		}
-		if out.Retry && out.Error != "" && stage.Revision < SEOHostMaxAttempts {
+		retryLimit := SEOHostMaxAttempts
+		if stage.Type == SEOTemplatePublishStage && out.Retry {
+			pending, err := templateRecoveryPending(ctx, tx, w)
+			if err != nil {
+				return nil, err
+			}
+			if pending {
+				retryLimit = 48
+			}
+		}
+		if out.Retry && out.Error != "" && stage.Revision < retryLimit {
 			if err := retrySEOHostStage(ctx, tx, w, stage, out); err != nil {
 				return nil, err
 			}
@@ -606,6 +621,9 @@ completed_at=clock_timestamp(),content_version=content_version+1
 WHERE exploration_id=$3 AND kind='intent' AND state IN ('open','running') AND id IN (SELECT shared_intent_id FROM archived)`,
 		shared, reason, exploration)
 	if err != nil {
+		return err
+	}
+	if err := stopSEOTemplateDispatches(ctx, tx, shared, reason); err != nil {
 		return err
 	}
 	return settleSEOReleaseRecovery(ctx, tx, shared, reason)
