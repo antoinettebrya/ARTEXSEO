@@ -15,6 +15,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/wordpress"
+	"github.com/Autumn-27/artex/internal/wordpress/templateproof"
 	"github.com/Autumn-27/artex/internal/wordpress/themeartifact"
 	"github.com/google/uuid"
 )
@@ -564,7 +565,11 @@ func (s *Server) seoThemeFileArtifact(ctx context.Context, stage db.SEOClaimedWo
 		return nil, err
 	}
 	now := time.Now().UTC()
-	expiration := now.Add(2 * time.Minute)
+	permitLifetime := 2 * time.Minute
+	if coverage != nil && coverage.Contract == templateproof.LargeContract {
+		permitLifetime = 10 * time.Minute
+	}
+	expiration := now.Add(permitLifetime)
 	if coverage != nil {
 		expiration = minTime(expiration, time.UnixMilli(coverage.ValidUntilMS))
 	}

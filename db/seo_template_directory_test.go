@@ -28,7 +28,7 @@ type seoTemplateDirectoryFixture struct {
 	owner          SEOBridgeMember
 }
 
-func newSEOTemplateDirectoryFixture(t *testing.T, database string) seoTemplateDirectoryFixture {
+func newSEOTemplateDirectoryFixture(t *testing.T, database string, configure ...func(*SEOTemplateDiscoverySettings)) seoTemplateDirectoryFixture {
 	f := newWorkflowLedgerFixture(t, database)
 	ctx := t.Context()
 	const origin = "https://workflow.example"
@@ -64,6 +64,9 @@ func newSEOTemplateDirectoryFixture(t *testing.T, database string) seoTemplateDi
 			ReviewHours: 24, MaxPerHour: 4, FailureBackoffMinutes: 15, MaxRepairs: 1}}
 	for i := 1; i <= 13; i++ {
 		policy.Paths = append(policy.Paths, fmt.Sprintf("/affected-%02d/", i))
+	}
+	if len(configure) > 0 {
+		configure[0](&policy)
 	}
 	tx, err := f.d.BeginSEOBridge(ctx, f.site, owner.ID)
 	if err != nil {

@@ -117,9 +117,9 @@ AND 3=(SELECT count(*) FROM public.llm_profiles p WHERE p.seo_revoked_at IS NULL
  NULLIF(c.record#>>'{writer_profile,profile_id}','')::bigint,
  NULLIF(review.record#>>'{reviewer_profile,profile_id}','')::bigint,
  NULLIF(visual.profile->>'profile_id','')::bigint)) AND c.record->>'target_manifest_sha256'=$4
-AND preview.record->>'static_validation_sha256'=$5 AND preview.created_at>clock_timestamp()-interval '20 minutes'
+AND preview.record->>'static_validation_sha256'=$5 AND ($7 OR preview.created_at>clock_timestamp()-interval '20 minutes')
 AND c.revision=(SELECT max(x.revision) FROM seo.template_candidates x WHERE (x.site_id,x.task_id)=(c.site_id,c.task_id))`,
-		task.site, task.task, candidate, a.Target, a.Evidence.StaticCheck, impact).Scan(&revision, &previewRaw)
+		task.site, task.task, candidate, a.Target, a.Evidence.StaticCheck, impact, run.UsesBatchedEvidence()).Scan(&revision, &previewRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSEOReleaseAuthority
 	}

@@ -72,20 +72,25 @@ func nextSEOTemplateVisualBatch(tx *SEOBridgeTx, run *SEOTemplateImplementationR
 	if err != nil {
 		return next, nil, err
 	}
-	batches, err := verifiedSEOTemplatePreviewBatches(tx.ctx, tx.q, run, task.task, candidate, now)
-	if err != nil {
-		return next, nil, err
-	}
 	reviews, err := readSEOTemplateBatchReviews(tx.ctx, tx.q, task.site, task.task, candidate)
 	if err != nil {
 		return next, nil, err
 	}
-	if len(reviews) >= len(batches) {
+	total := len(run.RouteBatches())
+	if len(reviews) > total {
 		return next, nil, ErrSEOReleaseAuthority
+	}
+	var legacy []seoTemplatePreviewBatch
+	if run.BatchContract != templateproof.LargeContract {
+		legacy, err = verifiedSEOTemplatePreviewBatches(tx.ctx, tx.q, run, task.task, candidate, now)
+		if err != nil {
+			return next, nil, err
+		}
 	}
 	for i, review := range reviews {
 		var frozen SEOProfileRef
-		if review.Number != i+1 || review.Hash != batches[i].digest() || json.Unmarshal(review.Profile, &frozen) != nil {
+		if review.Number != i+1 || (legacy != nil && review.Hash != legacy[i].digest()) ||
+			!wordpress.ValidHash(review.Hash) || json.Unmarshal(review.Profile, &frozen) != nil {
 			return next, nil, ErrSEOReleaseAuthority
 		}
 		if frozen.ProfileID != profile.ProfileID || frozen.ProfileRevision != profile.ProfileRevision {
@@ -95,11 +100,52 @@ func nextSEOTemplateVisualBatch(tx *SEOBridgeTx, run *SEOTemplateImplementationR
 			return next, &SEOTemplateVisualResult{Status: "unknown", Candidate: candidate,
 				Reason: "template_visual_delivery_unknown", ImpactManifest: run.ImpactDigest()}, nil
 		}
+		if review.Result.Batch != review.Number || review.Result.BatchHash != review.Hash ||
+			review.Result.Candidate != candidate || review.Result.ImpactManifest != run.ImpactDigest() {
+			return next, nil, ErrSEOReleaseAuthority
+		}
 		if review.Result.Status != "passed" {
 			return next, review.Result, nil
 		}
 	}
-	return batches[len(reviews)], nil, nil
+	if len(reviews) >= total {
+		return next, nil, ErrSEOReleaseAuthority
+	}
+	if legacy != nil {
+		return legacy[len(reviews)], nil, nil
+	}
+	// Prior attempts and previews are immutable. Read only the next
+	// batch's metadata and reject an expired or incomplete ledger before
+	// calling the provider. The full proof is rechecked at authorization.
+	nextNumber := len(reviews) + 1
+	var record []byte
+	var count int
+	var earliest int64
+	var target string
+	err = tx.q.QueryRowContext(tx.ctx, `WITH batches AS (
+SELECT b.batch_number,b.record,c.record->>'target_manifest_sha256' AS target
+FROM seo.template_preview_batches b JOIN seo.template_candidates c USING(site_id,task_id,revision)
+WHERE (b.site_id,b.task_id,c.candidate_sha256,b.graph_revision)=($1,$2,$3,$4)
+) SELECT count(*),COALESCE(min((record->>'valid_until_ms')::bigint),0),
+(SELECT record FROM batches WHERE batch_number=$5),COALESCE(max(target),'') FROM batches`,
+		task.site, task.task, candidate, task.generation, nextNumber).Scan(&count, &earliest, &record, &target)
+	if err != nil {
+		return next, nil, err
+	}
+	if count != total || len(record) == 0 {
+		return next, nil, ErrSEOReleaseAuthority
+	}
+	if earliest <= now.UnixMilli() {
+		return next, nil, ErrSEOTemplateBatchExpired
+	}
+	next, err = decodeSEOTemplatePreviewBatch(record)
+	if err != nil {
+		return next, nil, err
+	}
+	if !next.matches(run, nextNumber, candidate, target, now) {
+		return next, nil, ErrSEOReleaseAuthority
+	}
+	return next, nil, nil
 }
 
 func collectSEOTemplateBatchEvidence(ctx context.Context, q seoTemplateDirectoryQuery, run *SEOTemplateImplementationRun,
@@ -118,8 +164,11 @@ func collectSEOTemplateBatchEvidence(ctx context.Context, q seoTemplateDirectory
 	if len(reviews) != len(batches) {
 		return nil, nil, ErrSEOReleaseAuthority
 	}
-	out := &templateproof.Coverage{Contract: templateproof.Contract, Candidate: candidate,
+	out := &templateproof.Coverage{Contract: run.BatchContract, Candidate: candidate,
 		ImpactManifest: run.ImpactDigest(), ValidUntilMS: batches[0].ValidUntilMS}
+	if run.BatchContract == templateproof.LargeContract {
+		out.RouteLimit = run.Policy.MaxImpactRoutes
+	}
 	for i, batch := range batches {
 		review, hash := reviews[i], batch.digest()
 		result := review.Result

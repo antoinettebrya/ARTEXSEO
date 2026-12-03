@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -24,13 +25,28 @@ type SEOTemplateModelImpact struct {
 }
 
 func (r *SEOTemplateImplementationRequest) EnableBatchedEvidence() {
-	if r.Impact != nil && len(r.Impact.Routes) > templateproof.BatchSize {
-		r.BatchContract = seoTemplateBatchContract
+	r.BatchContract = r.expectedBatchContract()
+}
+
+func (r SEOTemplateImplementationRequest) expectedBatchContract() string {
+	if r.Impact == nil || len(r.Impact.Routes) <= templateproof.BatchSize {
+		return ""
 	}
+	if len(r.Impact.Routes) > templateproof.MaxRoutes {
+		return templateproof.LargeContract
+	}
+	return seoTemplateBatchContract
 }
 
 func (run SEOTemplateImplementationRun) UsesBatchedEvidence() bool {
-	return run.BatchContract == seoTemplateBatchContract
+	return run.BatchContract == seoTemplateBatchContract || run.BatchContract == templateproof.LargeContract
+}
+
+func (run SEOTemplateImplementationRun) batchEvidenceWindow() time.Duration {
+	if run.Policy.BatchWindowMinutes > 0 {
+		return time.Duration(run.Policy.BatchWindowMinutes) * time.Minute
+	}
+	return seoTemplateBatchLifetime
 }
 
 func (run SEOTemplateImplementationRun) workflowPaths() []string {
@@ -66,6 +82,20 @@ func (b seoTemplatePreviewBatch) matches(run *SEOTemplateImplementationRun, numb
 		b.Policy == run.PolicyRevision && b.Connection == run.Connection && b.ConnectionRevision == run.ConnectionRevision &&
 		b.Source == run.SourceHash && b.Installation == run.Impact.Installation && b.Proof.ImpactManifest == run.ImpactDigest() &&
 		b.Proof.Candidate == candidate && b.Proof.Target == target && b.ValidUntilMS > now.UnixMilli()
+}
+
+func seoTemplateWorkflowRouteCount(ctx context.Context, q seoReadRow, task lockedSEOWorkflow) (int, error) {
+	var count int
+	err := q.QueryRowContext(ctx, `SELECT COALESCE((SELECT jsonb_array_length(record#>'{impact,routes}')
+FROM seo.template_implementation_runs WHERE (site_id,task_id)=($1,$2) AND record->>'batch_contract'=$3),0)`,
+		task.site, task.task, templateproof.LargeContract).Scan(&count)
+	return count, err
+}
+
+// SEOTemplateLargeScope identifies opted-in work through the frozen run.
+func (d *DB) SEOTemplateLargeScope(ctx context.Context, site, task string) (bool, error) {
+	count, err := seoTemplateWorkflowRouteCount(ctx, d, lockedSEOWorkflow{site: site, task: task})
+	return count > templateproof.MaxRoutes, err
 }
 
 func decodeSEOTemplatePreviewBatch(raw []byte) (seoTemplatePreviewBatch, error) {

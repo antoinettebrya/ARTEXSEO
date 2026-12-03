@@ -313,6 +313,12 @@ WHERE (site_id,task_id)=($1,$2) ORDER BY revision DESC LIMIT 1`, site, task).Sca
 	return proof, true, json.Unmarshal(raw, &proof)
 }
 
+func (d *DB) SEOTemplatePreviewIdentity(ctx context.Context, site, task string) (candidate, impact string, err error) {
+	err = d.QueryRowContext(ctx, `SELECT record->>'candidate_sha256',COALESCE(record->>'impact_manifest_sha256','')
+FROM seo.template_preview_results WHERE (site_id,task_id)=($1,$2) ORDER BY revision DESC LIMIT 1`, site, task).Scan(&candidate, &impact)
+	return candidate, impact, err
+}
+
 func (x *SEOBridgeTx) SEOTemplatePreviewImage(task, route string, width int) ([]byte, error) {
 	if !wordpress.ValidID(task) || !wordpress.ValidTemplateProbePath(route) || width != 1440 && width != 412 {
 		return nil, ErrSEOTaskInput
@@ -324,6 +330,14 @@ FROM seo.template_preview_frames frame
 WHERE (frame.site_id,frame.task_id,frame.route,frame.width)=($1,$2,$3,$4)
 AND frame.revision=(SELECT max(revision) FROM seo.template_preview_results r
  WHERE (r.site_id,r.task_id)=(frame.site_id,frame.task_id))`, x.Site.ID, task, route, width).Scan(&image, &digest)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = x.q.QueryRowContext(x.ctx, `SELECT frame.image,frame.sha256
+FROM seo.template_preview_batch_frames frame
+JOIN seo.template_preview_results result USING(site_id,task_id,revision)
+WHERE (frame.site_id,frame.task_id,frame.route,frame.width)=($1,$2,$3,$4)
+AND frame.revision=(SELECT max(revision) FROM seo.template_preview_results r
+ WHERE (r.site_id,r.task_id)=(frame.site_id,frame.task_id))`, x.Site.ID, task, route, width).Scan(&image, &digest)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrSEOTaskNotFound
 	}

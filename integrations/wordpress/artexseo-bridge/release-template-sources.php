@@ -30,6 +30,9 @@ function artexseo_template_proof(array $identity): array {
             implode(',', $identity['template_deployment_adapters']));
         if (isset($identity['template_batch_evidence_contract'])) {
             $proof[] = $identity['template_batch_evidence_contract'];
+            if ($identity['template_batch_evidence_contract'] === ARTEXSEO_TEMPLATE_LARGE_BATCH_EVIDENCE_CONTRACT) {
+                $proof[] = (string) $identity['template_batch_route_limit'];
+            }
         }
     }
     return $proof;

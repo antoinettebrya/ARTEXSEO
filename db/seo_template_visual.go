@@ -7,6 +7,8 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/Autumn-27/artex/internal/wordpress"
+	"github.com/Autumn-27/artex/internal/wordpress/templateproof"
 	"github.com/google/uuid"
 )
 
@@ -105,21 +107,31 @@ WHERE profile.id=$1 AND profile.seo_revoked_at IS NULL AND EXISTS(
 		}
 		routes = batch.Routes
 	}
-	rows, err := tx.q.QueryContext(ctx, `SELECT f.route,f.width,f.image
+	frameQuery := `SELECT f.route,f.width,f.image,f.sha256
 FROM seo.template_preview_frames f JOIN seo.template_preview_results v USING(site_id,task_id,revision)
 WHERE (v.site_id,v.task_id)=($1,$2) AND v.record->>'candidate_sha256'=$3
-AND COALESCE(v.record->>'impact_manifest_sha256','')=$4 AND f.route=ANY($5::text[]) ORDER BY f.route,f.width DESC`,
-		task.site, task.task, candidate, impact, routes)
+AND COALESCE(v.record->>'impact_manifest_sha256','')=$4 AND f.route=ANY($5::text[]) ORDER BY f.route,f.width DESC`
+	args := []any{task.site, task.task, candidate, impact, routes}
+	if run.BatchContract == templateproof.LargeContract {
+		frameQuery = `SELECT f.route,f.width,f.image,f.sha256
+FROM seo.template_preview_batch_frames f JOIN seo.template_preview_batches b USING(site_id,task_id,revision,batch_number)
+WHERE (b.site_id,b.task_id,b.batch_number,b.graph_revision)=($1,$2,$6,$7)
+AND b.record#>>'{proof,candidate_sha256}'=$3 AND b.record#>>'{proof,impact_manifest_sha256}'=$4
+AND f.route=ANY($5::text[]) ORDER BY f.route,f.width DESC`
+		args = append(args, work.Batch, task.generation)
+	}
+	rows, err := tx.q.QueryContext(ctx, frameQuery, args...)
 	if err != nil {
 		return work, err
 	}
 	for rows.Next() {
 		var frame SEOTemplateRenderCapture
-		if err := rows.Scan(&frame.Route, &frame.Width, &frame.Screenshot); err != nil {
+		var hash string
+		if err := rows.Scan(&frame.Route, &frame.Width, &frame.Screenshot, &hash); err != nil {
 			rows.Close()
 			return work, err
 		}
-		if !slices.Contains(routes, frame.Route) {
+		if !slices.Contains(routes, frame.Route) || len(work.Frames) >= templateproof.BatchSize*2 || wordpress.Hash(frame.Screenshot) != hash {
 			rows.Close()
 			return work, ErrSEOTaskInput
 		}

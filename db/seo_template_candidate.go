@@ -30,6 +30,8 @@ type SEOTemplateImplementationSettings struct {
 	Files                []string `json:"files"`
 	MaxRepairs           int      `json:"max_repairs"`
 	AutoPublish          bool     `json:"auto_publish,omitempty"`
+	MaxImpactRoutes      int      `json:"max_impact_routes,omitempty"`
+	BatchWindowMinutes   int      `json:"batch_window_minutes,omitempty"`
 	BlockID              string   `json:"block_id,omitempty"`
 	ElementorID          int64    `json:"elementor_object_id,omitempty"`
 	ElementorAttachments []int64  `json:"elementor_attachment_ids,omitempty"`
@@ -110,7 +112,7 @@ func IsSEOTemplateCandidateStage(kind string) bool {
 }
 
 func (s SEOTemplateImplementationSettings) valid(discoveryRoutes []string) bool {
-	return s.validWithLimit(discoveryRoutes, seoMaxTaskPaths)
+	return s.MaxImpactRoutes == 0 && s.BatchWindowMinutes == 0 && s.validWithLimit(discoveryRoutes, seoMaxTaskPaths)
 }
 
 func (s SEOTemplateImplementationSettings) validWithLimit(discoveryRoutes []string, routeLimit int) bool {
@@ -154,7 +156,7 @@ func (d *DB) CreateSEOTemplateImplementation(ctx context.Context, request SEOTem
 		paths = append(paths, path)
 	}
 	slices.Sort(paths)
-	if request.BatchContract == seoTemplateBatchContract && len(paths) > seoMaxTaskPaths {
+	if request.BatchContract != "" && len(paths) > seoMaxTaskPaths {
 		// Generic workflow paths are the model projection. The immutable
 		// implementation run holds all routes for preview and authorization.
 		paths = paths[:seoMaxTaskPaths]
@@ -174,9 +176,7 @@ func prepareSEOTemplateImplementation(ctx context.Context, tx *sql.Tx, req SEOTe
 	if err := requireSEOTemplatePolicyOwner(ctx, tx, p); err != nil {
 		return nil, err
 	}
-	if req.BatchContract != "" && (req.BatchContract != seoTemplateBatchContract ||
-		req.Impact == nil || len(req.Impact.Routes) <= seoMaxTaskPaths) ||
-		req.Impact != nil && len(req.Impact.Routes) > seoMaxTaskPaths && req.BatchContract != seoTemplateBatchContract {
+	if req.BatchContract != req.expectedBatchContract() {
 		return nil, ErrSEOReleaseAuthority
 	}
 	if err := requireSEOTemplateWorkerScope(ctx, tx, req); err != nil {
@@ -216,23 +216,33 @@ func prepareSEOTemplateImplementation(ctx context.Context, tx *sql.Tx, req SEOTe
 	if req.Impact != nil {
 		nativeKind = req.Impact.Kind
 	}
+	evidenceIDs := make([]string, 0, len(implementation.Routes))
 	for _, path := range implementation.Routes {
 		id := req.Evidence[path]
 		if !wordpress.ValidID(id) {
 			return nil, ErrSEOTaskInput
 		}
-		var raw []byte
-		err := tx.QueryRowContext(ctx, `SELECT v.record FROM seo.template_source_versions v
+		evidenceIDs = append(evidenceIDs, id)
+	}
+	// Resolve the exact frozen route/evidence pairs in one bounded query.
+	// Directory revalidation runs at each leased batch.
+	rows, err := tx.QueryContext(ctx, `SELECT frozen.route,frozen.id,v.record
+FROM unnest($2::text[],$3::text[]) WITH ORDINALITY frozen(route,id,position)
+JOIN seo.template_source_versions v ON (v.site_id,v.id,v.route,v.connection_id,v.connection_revision,v.policy_revision)=
+ ($1,frozen.id::uuid,frozen.route,$4,$5,$6)
 JOIN seo.template_route_states r ON (r.site_id,r.latest_confirmed_version,r.latest_version)=(v.site_id,v.id,v.id)
 JOIN seo.cms_connections c ON (c.site_id,c.id,c.revision)=(v.site_id,v.connection_id,v.connection_revision)
-WHERE (v.site_id,v.id,v.route,v.connection_id,v.connection_revision,v.policy_revision)=($1,$2,$3,$4,$5,$6)
-AND c.is_current AND c.status='verified' AND c.bridge_v2
-AND v.observed_at>=statement_timestamp()-make_interval(hours=>$7)`,
-			req.Site, id, path, req.Connection, req.ConnectionRevision, req.PolicyRevision, p.Settings.IntervalHours).Scan(&raw)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrSEOReleaseAuthority
-		}
-		if err != nil {
+WHERE c.is_current AND c.status='verified' AND c.bridge_v2
+AND v.observed_at>=statement_timestamp()-make_interval(hours=>$7)
+ORDER BY frozen.position`, req.Site, implementation.Routes, evidenceIDs, req.Connection, req.ConnectionRevision, req.PolicyRevision, p.Settings.IntervalHours)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var path, id string
+		var raw []byte
+		if err := rows.Scan(&path, &id, &raw); err != nil {
 			return nil, err
 		}
 		var observation SEOTemplateObservation
@@ -280,6 +290,12 @@ AND v.observed_at>=statement_timestamp()-make_interval(hours=>$7)`,
 			}
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(resolved) != len(implementation.Routes) {
+		return nil, ErrSEOReleaseAuthority
+	}
 	if req.Impact == nil {
 		var outside bool
 		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seo.template_source_impacts i
@@ -319,9 +335,14 @@ func FindSEOTemplateBlock(evidence wordpress.TemplateEvidence, blockID string, k
 	return wordpress.TemplateSource{}, false
 }
 
-func freezeSEOTemplateModels(ctx context.Context, tx *sql.Tx, retry LLMRetryPolicy, visual bool) (map[string]SEOModelSnapshot, error) {
+func freezeSEOTemplateModels(ctx context.Context, tx *sql.Tx, retry LLMRetryPolicy, visual bool, batches int) (map[string]SEOModelSnapshot, error) {
 	models, used := map[string]SEOModelSnapshot{}, map[string]string{}
 	budget := SEOModelBudget{TaskTokens: 180000, StageTokens: 30000, MaxOutputTokens: 7000, TimeoutSeconds: 120}
+	// Reserve at most the existing per-call allowance per admitted browser
+	// batch, plus the historic writer/code-review allowance.
+	if visual && batches > 9 {
+		budget.TaskTokens = 60000 + int32(batches)*budget.StageTokens
+	}
 	roles := []string{SEOContentRole, SEOReviewerRole}
 	if visual {
 		roles = append(roles, SEOVisualQARole)

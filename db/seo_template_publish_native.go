@@ -123,7 +123,7 @@ AND 3=(SELECT count(*) FROM public.llm_profiles p WHERE p.seo_revoked_at IS NULL
  NULLIF(visual.profile->>'profile_id','')::bigint))
 AND ($4 OR preview.created_at>clock_timestamp()-interval '20 minutes')
 AND c.revision=(SELECT max(x.revision) FROM seo.template_candidates x WHERE (x.site_id,x.task_id)=(c.site_id,c.task_id))`,
-		task.site, task.task, candidate, op.Parent != "", impact).Scan(&revision, &expected, &previewNative, &previewRaw)
+		task.site, task.task, candidate, op.Parent != "" || run.UsesBatchedEvidence(), impact).Scan(&revision, &expected, &previewNative, &previewRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSEOReleaseAuthority
 	}

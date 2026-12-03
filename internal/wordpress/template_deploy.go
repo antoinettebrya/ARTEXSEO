@@ -117,7 +117,7 @@ func validTemplateDeploymentAdapter(adapter string) bool {
 
 func (e TemplateDeploymentEvidence) valid() bool {
 	if !ValidID(e.CodeQA) || !ValidID(e.VisualQA) || e.CodeQA == e.VisualQA || len(e.Checks) < 1 || len(e.Checks) > 16 ||
-		len(e.AffectedRoutes) < 1 || len(e.AffectedRoutes) > templateproof.MaxRoutes || len(e.Preview) != 2*len(e.AffectedRoutes) ||
+		len(e.AffectedRoutes) < 1 || len(e.AffectedRoutes) > templateproof.MaxCapacityRoutes || len(e.Preview) != 2*len(e.AffectedRoutes) ||
 		(e.ImpactManifest != "" && !ValidHash(e.ImpactManifest)) {
 		return false
 	}
@@ -129,18 +129,27 @@ func (e TemplateDeploymentEvidence) valid() bool {
 		slices.ContainsFunc(e.BatchEvidence.Batches, func(batch templateproof.Batch) bool { return e.CodeQA == batch.VisualQA }) {
 		return false
 	}
-	for i, path := range e.AffectedRoutes {
-		if !ValidTemplateProbePath(path) || slices.Contains(e.AffectedRoutes[:i], path) {
+	routes := make(map[string]uint8, len(e.AffectedRoutes))
+	for _, path := range e.AffectedRoutes {
+		if _, exists := routes[path]; exists || !ValidTemplateProbePath(path) {
 			return false
 		}
+		routes[path] = 0
 	}
-	for i, preview := range e.Preview {
-		if !slices.Contains(e.AffectedRoutes, preview.Path) || (preview.Width != 1440 && preview.Width != 412) || !ValidHash(preview.Hash) ||
-			slices.ContainsFunc(e.Preview[:i], func(previous TemplatePreviewProof) bool {
-				return previous.Path == preview.Path && previous.Width == preview.Width
-			}) {
+	for _, preview := range e.Preview {
+		seen, exists := routes[preview.Path]
+		bit := uint8(1)
+		switch preview.Width {
+		case 412:
+		case 1440:
+			bit = 2
+		default:
 			return false
 		}
+		if !exists || seen&bit != 0 || !ValidHash(preview.Hash) {
+			return false
+		}
+		routes[preview.Path] = seen | bit
 	}
 	return true
 }

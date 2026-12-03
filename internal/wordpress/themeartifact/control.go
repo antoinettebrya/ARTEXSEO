@@ -13,6 +13,7 @@ import (
 )
 
 const ControlContract = "WordPressThemeControl@1"
+const maxControlRequest = 3 << 20
 
 type ControlRequest struct {
 	Contract  string    `json:"contract_version"`
@@ -74,7 +75,7 @@ func (s Store) Handler() http.Handler {
 		}
 		defer r.Body.Close()
 		var request ControlRequest
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxControlRequest))
 		decoder.DisallowUnknownFields()
 		if decoder.Decode(&request) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
 			writeControlError(w, http.StatusBadRequest, "invalid_packet")

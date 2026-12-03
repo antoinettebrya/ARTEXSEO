@@ -173,7 +173,7 @@ verify_legacy_rest
 export ARTEX_WP_FIXTURE_COMMAND="$fixture/command.json"
 export ARTEX_WP_FIXTURE_REQUIRED=1
 export ARTEX_TEST_REQUIRE_POSTGRES=1
-if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(ThemeArtifactLifecycle|NativeBlockSharedRuntime|TemplateResponsivePublicProof|Template(Directory|Batch)Runtime|R504|R603(Media|ImageWorkflow)|R604(CreateRoutes|TopicWorkflow|Managed(Bridge|Workflow)|TemplateSources|ElementorDeployment))$' > "$fixture/go-tests.json"; then
+if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(ThemeArtifactLifecycle|NativeBlockSharedRuntime|TemplateResponsivePublicProof|Template(Directory|Batch|LargeBatch)Runtime|R504|R603(Media|ImageWorkflow)|R604(CreateRoutes|TopicWorkflow|Managed(Bridge|Workflow)|TemplateSources|ElementorDeployment))$' > "$fixture/go-tests.json"; then
   go_result=0
 else
   go_result=$?

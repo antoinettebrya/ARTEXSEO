@@ -305,8 +305,11 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 	description, summary := "SEO plan", "Prepare a read-only SEO plan"
 	if templateRun != nil {
 		workflowRevision, timeout = 1, 1800
+		if templateRun.UsesBatchedEvidence() {
+			timeout = max(timeout, int(templateRun.batchEvidenceWindow()/time.Second))
+		}
 		description, summary = "SEO 主题模板候选", "为已核验模板制定限定改动"
-		models, err = freezeSEOTemplateModels(ctx, tx, policy, templateRun.Preview)
+		models, err = freezeSEOTemplateModels(ctx, tx, policy, templateRun.Preview, len(templateRun.RouteBatches()))
 		if err != nil {
 			return "", nil, err
 		}

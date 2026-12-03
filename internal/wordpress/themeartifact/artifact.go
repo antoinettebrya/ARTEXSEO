@@ -172,19 +172,22 @@ func (a Artifact) Validate(p Policy, now time.Time) error {
 	var routeCountOK bool
 	switch a.Adapter {
 	case ClassicAdapter:
-		routeCountOK = routeCount == len(p.Routes)
+		routeCountOK = routeCount <= templateproof.MaxRoutes && routeCount == len(p.Routes)
 	case ClassicDirectoryAdapter, ClassicBatchedAdapter:
 		// The signed manifest digest scopes the exact affected routes. The
 		// worker still intersects every route and file with the operator ACL.
 		limit := templateproof.BatchSize
 		if a.Adapter == ClassicBatchedAdapter {
 			limit = templateproof.MaxRoutes
+			if e.BatchEvidence.Contract == templateproof.LargeContract {
+				limit = e.BatchEvidence.RouteLimit
+			}
 		}
 		routeCountOK = routeCount > 0 && routeCount <= limit && routeCount <= len(p.Routes)
 	default:
 		return ErrIdentity
 	}
-	if len(a.Changes) == 0 || len(a.Changes) > maxChanges || len(p.Routes) == 0 || len(p.Routes) > 100 || !routeCountOK {
+	if len(a.Changes) == 0 || len(a.Changes) > maxChanges || len(p.Routes) == 0 || len(p.Routes) > templateproof.MaxCapacityRoutes || !routeCountOK {
 		return ErrScope
 	}
 	previous, size := "", 0
@@ -203,9 +206,14 @@ func (a Artifact) Validate(p Policy, now time.Time) error {
 		!validDigest(e.CodeReview) || !validDigest(e.VisualReview) || !validDigest(e.StaticCheck) || e.NativeVersion == "" {
 		return ErrIdentity
 	}
+	allowedRoutes := make(map[string]struct{}, len(p.Routes))
+	for _, route := range p.Routes {
+		allowedRoutes[route] = struct{}{}
+	}
 	routes := make([]string, 0, routeCount)
 	for i, check := range e.Checks {
-		if !validRoute(check.Route) || !slices.Contains(p.Routes, check.Route) || i > 0 && check.Route <= e.Checks[i-1].Route ||
+		_, allowed := allowedRoutes[check.Route]
+		if !validRoute(check.Route) || !allowed || i > 0 && check.Route <= e.Checks[i-1].Route ||
 			!validDigest(check.Source) || !validDigest(check.At1440) || !validDigest(check.At412) {
 			return ErrIdentity
 		}

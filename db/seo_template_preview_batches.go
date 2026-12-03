@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/internal/wordpress"
+	"github.com/Autumn-27/artex/internal/wordpress/templateproof"
 )
 
 func (d *DB) NextSEOTemplatePreviewBatch(ctx context.Context, stage SEOClaimedWorkflowStage,
@@ -15,12 +16,12 @@ func (d *DB) NextSEOTemplatePreviewBatch(ctx context.Context, stage SEOClaimedWo
 	if !run.UsesBatchedEvidence() {
 		return 0, run.Policy.Routes, nil
 	}
-	var count int
+	var count, cursor int
 	var expired bool
-	err := d.QueryRowContext(ctx, `SELECT count(*),COALESCE(
+	err := d.QueryRowContext(ctx, `SELECT count(*),COALESCE(max(batch_number),0),COALESCE(
  min((record->>'valid_until_ms')::bigint)<=(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint,false)
 FROM seo.template_preview_batches
-WHERE (site_id,task_id,revision,graph_revision)=($1,$2,$3,$4)`, stage.SiteID, stage.TaskID, candidate.Revision, stage.Generation).Scan(&count, &expired)
+WHERE (site_id,task_id,revision,graph_revision)=($1,$2,$3,$4)`, stage.SiteID, stage.TaskID, candidate.Revision, stage.Generation).Scan(&count, &cursor, &expired)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -28,10 +29,10 @@ WHERE (site_id,task_id,revision,graph_revision)=($1,$2,$3,$4)`, stage.SiteID, st
 		return 0, nil, ErrSEOTemplateBatchExpired
 	}
 	batches := run.RouteBatches()
-	if count >= len(batches) {
+	if count != cursor || cursor >= len(batches) {
 		return 0, nil, ErrSEOTaskInput
 	}
-	return count + 1, batches[count], nil
+	return cursor + 1, batches[cursor], nil
 }
 
 func readSEOTemplatePreviewBatches(ctx context.Context, q seoTemplateDirectoryQuery, site, task, candidate string,
@@ -67,7 +68,7 @@ func recordSEOTemplatePreviewBatch(tx *SEOBridgeTx, task lockedSEOWorkflow, inte
 	if err != nil {
 		return pending, err
 	}
-	validUntil := packet.BatchStarted.Add(seoTemplateBatchLifetime).UnixMilli()
+	validUntil := packet.BatchStarted.Add(run.batchEvidenceWindow()).UnixMilli()
 	if packet.BatchStarted.IsZero() || packet.BatchStarted.After(now.Add(time.Second)) || validUntil <= now.UnixMilli() ||
 		len(proof.OriginalPublic) != len(routes) {
 		return pending, ErrSEOTaskInput
@@ -77,22 +78,39 @@ func recordSEOTemplatePreviewBatch(tx *SEOBridgeTx, task lockedSEOWorkflow, inte
 			return pending, ErrSEOTaskInput
 		}
 	}
-	past, err := readSEOTemplatePreviewBatches(tx.ctx, tx.q, task.site, task.task, proof.Candidate)
+	// Archived batches are immutable. Check the immediate predecessor for
+	// continuity and the earliest expiration without loading every prior
+	// frame's metadata on each observation.
+	var preceding, cursor int
+	var earliest int64
+	var previous []byte
+	err = tx.q.QueryRowContext(tx.ctx, `WITH batches AS (
+SELECT batch_number,record FROM seo.template_preview_batches
+WHERE (site_id,task_id,revision,graph_revision)=($1,$2,$3,$4)
+) SELECT count(*),COALESCE(max(batch_number),0),COALESCE(min((record->>'valid_until_ms')::bigint),0),
+(SELECT record FROM batches ORDER BY batch_number DESC LIMIT 1) FROM batches`, task.site, task.task, revision, task.generation).
+		Scan(&preceding, &cursor, &earliest, &previous)
 	if err != nil {
 		return pending, err
 	}
-	if packet.BatchNumber != len(past)+1 {
+	if preceding != cursor || packet.BatchNumber != cursor+1 {
 		return pending, ErrSEOTaskInput
 	}
-	for i, source := range past {
-		if source.ValidUntilMS <= now.UnixMilli() {
+	if cursor > 0 {
+		if earliest <= now.UnixMilli() {
 			return pending, ErrSEOTemplateBatchExpired
 		}
-		if !source.matches(run, i+1, proof.Candidate, proof.Target, now) || source.Proof.NativeTarget != proof.NativeTarget ||
+		source, err := decodeSEOTemplatePreviewBatch(previous)
+		if err != nil {
+			return pending, err
+		}
+		if !source.matches(run, cursor, proof.Candidate, proof.Target, now) || source.Proof.NativeTarget != proof.NativeTarget ||
 			source.Proof.WordPressVersion != proof.WordPressVersion || wordpress.Digest(source.Proof.StyleProbes) != wordpress.Digest(proof.StyleProbes) {
 			return pending, ErrSEOReleaseAuthority
 		}
-		validUntil = min(validUntil, source.ValidUntilMS)
+		if run.BatchContract != templateproof.LargeContract {
+			validUntil = min(validUntil, earliest)
+		}
 	}
 	record := seoTemplatePreviewBatch{Number: packet.BatchNumber, Routes: routes, Proof: proof, Policy: run.PolicyRevision,
 		Connection: run.Connection, ConnectionRevision: run.ConnectionRevision, Installation: run.Impact.Installation,
@@ -122,9 +140,19 @@ VALUES($1,$2,$3,$4,(SELECT id FROM seo.task_stages WHERE shared_intent_id=$5),$6
 	aggregate.Frames, aggregate.OriginalComputed = nil, nil
 	aggregate.OriginalPublic = make(map[string]SEONativeTemplatePublicProof)
 	aggregate.OriginalStyles = make(map[string][]wordpress.TemplateStylesheetProof)
-	checks := make([]string, 0, len(past)+1)
+	past, err := readSEOTemplatePreviewBatches(tx.ctx, tx.q, task.site, task.task, proof.Candidate)
+	if err != nil {
+		return pending, err
+	}
+	if len(past) != len(run.RouteBatches()) {
+		return pending, ErrSEOReleaseAuthority
+	}
+	checks := make([]string, 0, len(past))
 	matched := make(map[string]bool)
-	for _, batch := range append(past, record) {
+	for i, batch := range past {
+		if !batch.matches(run, i+1, proof.Candidate, proof.Target, now) {
+			return pending, ErrSEOReleaseAuthority
+		}
 		aggregate.Frames = append(aggregate.Frames, batch.Proof.Frames...)
 		aggregate.OriginalComputed = append(aggregate.OriginalComputed, batch.Proof.OriginalComputed...)
 		maps.Copy(aggregate.OriginalPublic, batch.Proof.OriginalPublic)
@@ -151,6 +179,11 @@ VALUES($1,$2,$3,$4,(SELECT id FROM seo.task_stages WHERE shared_intent_id=$5),$6
 (site_id,task_id,revision,stage_id,record) VALUES($1,$2,$3,(SELECT id FROM seo.task_stages WHERE shared_intent_id=$4),$5)`,
 		task.site, task.task, revision, intent, raw); err != nil {
 		return pending, err
+	}
+	// V2 reads image bytes only from the batch that produced them. Keep
+	// the v1 aggregate copy for historical consumers of the older layout.
+	if run.BatchContract == templateproof.LargeContract {
+		return aggregate, tx.Commit()
 	}
 	if _, err := tx.q.ExecContext(tx.ctx, `INSERT INTO seo.template_preview_frames(site_id,task_id,revision,route,width,sha256,image)
 SELECT site_id,task_id,revision,route,width,sha256,image FROM seo.template_preview_batch_frames

@@ -18,6 +18,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/seoimage"
 	"github.com/Autumn-27/artex/internal/wordpress"
+	"github.com/Autumn-27/artex/internal/wordpress/templateproof"
 	"github.com/Autumn-27/artex/internal/wordpress/themeartifact"
 )
 
@@ -42,7 +43,7 @@ type seoTemplatePreviewRequest struct {
 
 func executeSEOTemplatePreview(ctx context.Context, executable string, request seoTemplatePreviewRequest) (db.SEOTemplateRenderedPreview, error) {
 	var result db.SEOTemplateRenderedPreview
-	if !filepath.IsAbs(executable) {
+	if !filepath.IsAbs(executable) || len(request.Routes) == 0 || len(request.Routes) > templateproof.BatchSize {
 		return result, db.ErrSEOTaskInput
 	}
 	raw, err := json.Marshal(request)
@@ -76,7 +77,8 @@ func executeSEOTemplatePreview(ctx context.Context, executable string, request s
 		result.Candidate != request.Candidate || result.Target != request.Target || result.ImpactManifest != request.ImpactManifest {
 		return db.SEOTemplateRenderedPreview{}, db.ErrSEOTaskInput
 	}
-	if runErr != nil && len(result.Failures) == 0 || len(result.Failures) > 12 {
+	if len(result.Captures) > len(request.Routes)*2 || len(result.Failures) == 0 && len(result.Captures) != len(request.Routes)*2 ||
+		runErr != nil && len(result.Failures) == 0 || len(result.Failures) > templateproof.BatchSize {
 		return db.SEOTemplateRenderedPreview{}, db.ErrSEOTaskInput
 	}
 	for _, finding := range result.Failures {
@@ -194,6 +196,9 @@ func (s *Server) runSEOTemplatePreview(ctx context.Context, stage db.SEOClaimedW
 			hashes[packet.NativeTarget] = true
 		}
 		for i := range packet.Captures {
+			if err := ctx.Err(); err != nil {
+				return db.SEOWorkflowOutput{}, err
+			}
 			frame := &packet.Captures[i]
 			asset, err := seoimage.Sanitize(frame.Screenshot)
 			if err != nil || asset.Width != frame.Width || !hashes[frame.TemplateHash] || !wordpress.ValidHash(asset.SHA256) {

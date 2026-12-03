@@ -125,7 +125,7 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 			!wordpress.ValidHash(identity.TemplateDeployRevision) {
 			return out("template_capability_unavailable", false, nil)
 		}
-		if run.UsesBatchedEvidence() && identity.TemplateBatchEvidence != templateproof.Contract {
+		if run.UsesBatchedEvidence() && !identity.SupportsTemplateBatchEvidence(run.BatchContract, run.Policy.MaxImpactRoutes) {
 			return out("template_batch_bridge_upgrade_required", false, nil)
 		}
 		// The permit binds the complete Bridge capability revision, which already includes the template adapter revision.
@@ -237,7 +237,7 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 			return out("template_capability_unavailable", true, detail)
 		}
 		if identity.Revision != operation.Capability || !wordpress.ValidHash(identity.TemplateDeployRevision) ||
-			operation.Evidence.BatchEvidence != nil && identity.TemplateBatchEvidence != templateproof.Contract {
+			operation.Evidence.BatchEvidence != nil && !identity.SupportsTemplateBatchEvidence(operation.Evidence.BatchEvidence.Contract, operation.Evidence.BatchEvidence.RouteLimit) {
 			if err := state("authority_changed", "native_capability_changed"); err != nil {
 				return db.SEOWorkflowOutput{}, err
 			}
@@ -583,6 +583,11 @@ func (s *Server) seoBlockReleaseCommand(ctx context.Context, stage db.SEOClaimed
 		}
 	}
 	deadline := time.Now().UTC().Add(90 * time.Second)
+	if run := prepared.Run; run.BatchContract == templateproof.LargeContract {
+		// The command window bounds revalidation of all routes. The actual
+		// request still uses the existing short-lived execution permit.
+		deadline = time.Now().UTC().Add(10 * time.Minute)
+	}
 	if evidence.BatchEvidence != nil {
 		deadline = minTime(deadline, time.UnixMilli(evidence.BatchEvidence.ValidUntilMS))
 	}

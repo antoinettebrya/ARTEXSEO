@@ -32,7 +32,7 @@ const seoHostRecoverySelect = `SELECT CASE
  ELSE NULL END AS record
 FROM seo.task_stages stage LEFT JOIN seo.host_stage_retries retry ON retry.stage_id=stage.id`
 
-func retrySEOHostStage(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, old SEOWorkflowStage, out SEOWorkflowOutput) error {
+func retrySEOHostStage(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, old SEOWorkflowStage, out SEOWorkflowOutput, largeTemplate bool) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE seo.task_stages SET current_attempt=false WHERE id=$1`, old.ID); err != nil {
 		return err
 	}
@@ -45,6 +45,10 @@ func retrySEOHostStage(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, old
 	if out.Error == SEOTemplateBatchPending || old.Type == SEOTemplatePublishStage && out.Error == "template_restore_pending" {
 		// Resume completed batches promptly and preserve the fresh restore permit.
 		delay = delays[0]
+	}
+	if largeTemplate && out.Error == SEOTemplateBatchPending {
+		// A completed batch hands off to a new fenced intent without a failure backoff.
+		delay = 0
 	}
 	if old.Type == SEOTemplatePublishStage && out.Error == "template_restore_delivery_unknown" {
 		delay = min(delay, delays[1])

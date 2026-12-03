@@ -36,6 +36,8 @@ interface DirectorySettings {
   max_per_hour: number;
   failure_backoff_minutes: number;
   max_repairs: number;
+  max_impact_routes?: number;
+  batch_window_minutes?: number;
 }
 
 interface DirectoryOperation {
@@ -125,7 +127,7 @@ const names: Record<string, string> = {
   backoff: "等待再次检查", waiting_throughput: "等待下一调度名额",
   directory_first_review: "首次运营复查", directory_source_changed: "来源版本变化",
   directory_periodic_review: "定期复查",
-  template_impact_exceeds_validation_capacity: "影响范围超过一次部署可验证的 100 条路径",
+  template_impact_exceeds_validation_capacity: "影响范围超过当前站点允许的一次部署容量",
   template_affected_route_outside_scope: "已发现授权范围外的受影响路径",
   template_inventory_incomplete: "页面资产目录尚未完成本轮覆盖",
   template_route_evidence_stale: "等待更新签名来源证据",
@@ -396,6 +398,15 @@ function TemplatePolicyForm({ data, path, refresh }: { data: View; path: string;
               onChange={(e) => setDirectory({ ...directory, max_per_hour: Number(e.target.value) })} /></label>
             <label className="space-y-1">失败退避（分钟）<Input type="number" min={1} max={1440} value={directory.failure_backoff_minutes}
               onChange={(e) => setDirectory({ ...directory, failure_backoff_minutes: Number(e.target.value) })} /></label>
+            <label className="space-y-1">影响路由上限<Input type="number" min={1} max={512} value={directory.max_impact_routes || 100}
+              onChange={(e) => {
+                const limit = Number(e.target.value);
+                setDirectory({ ...directory, max_impact_routes: limit,
+                  batch_window_minutes: limit > 100 ? Math.max(60, directory.batch_window_minutes ?? 20) : directory.batch_window_minutes });
+              }} /></label>
+            <label className="space-y-1">批次执行窗口（分钟）<Input type="number" min={(directory.max_impact_routes ?? 100) > 100 ? 60 : 20} max={180}
+              value={directory.batch_window_minutes || 20}
+              onChange={(e) => setDirectory({ ...directory, batch_window_minutes: Number(e.target.value) })} /></label>
             <label className="space-y-1">候选修复上限<Input type="number" min={0} max={2} value={directory.max_repairs}
               onChange={(e) => setDirectory({ ...directory, max_repairs: Number(e.target.value) })} /></label>
           </>}

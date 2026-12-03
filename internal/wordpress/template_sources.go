@@ -81,14 +81,14 @@ type TemplateBuilderNode struct {
 
 func (i ReleaseIdentity) templateProof() ([]string, bool) {
 	if i.TemplateDiscovery == "" && i.TemplateRevision == "" {
-		return nil, len(i.TemplateAdapters) == 0 && i.TemplateDeployRevision == "" && i.TemplateBatchEvidence == ""
+		return nil, len(i.TemplateAdapters) == 0 && i.TemplateDeployRevision == "" && i.TemplateBatchEvidence == "" && i.TemplateBatchRouteLimit == 0
 	}
 	if i.TemplateDiscovery != TemplateDiscoveryContract || !ValidHash(i.TemplateRevision) {
 		return nil, false
 	}
 	proof := []string{i.TemplateDiscovery, i.TemplateRevision}
 	if len(i.TemplateAdapters) == 0 {
-		return proof, i.TemplateDeployRevision == "" && i.TemplateBatchEvidence == ""
+		return proof, i.TemplateDeployRevision == "" && i.TemplateBatchEvidence == "" && i.TemplateBatchRouteLimit == 0
 	}
 	if len(i.TemplateAdapters) > 2 || !ValidHash(i.TemplateDeployRevision) {
 		return nil, false
@@ -101,11 +101,27 @@ func (i ReleaseIdentity) templateProof() ([]string, bool) {
 	proof = append(proof, TemplateDeploymentContract, i.TemplateDeployRevision, strings.Join(i.TemplateAdapters, ","))
 	switch i.TemplateBatchEvidence {
 	case "":
-		return proof, true
+		return proof, i.TemplateBatchRouteLimit == 0
 	case templateproof.Contract:
-		return append(proof, templateproof.Contract), true
+		return append(proof, templateproof.Contract), i.TemplateBatchRouteLimit == 0
+	case templateproof.LargeContract:
+		if i.TemplateBatchRouteLimit <= templateproof.MaxRoutes || i.TemplateBatchRouteLimit > templateproof.MaxCapacityRoutes {
+			return nil, false
+		}
+		return append(proof, templateproof.LargeContract, strconv.Itoa(i.TemplateBatchRouteLimit)), true
 	default:
 		return nil, false
+	}
+}
+
+func (i ReleaseIdentity) SupportsTemplateBatchEvidence(contract string, routeLimit int) bool {
+	switch contract {
+	case templateproof.Contract:
+		return i.TemplateBatchEvidence == templateproof.Contract || i.TemplateBatchEvidence == templateproof.LargeContract
+	case templateproof.LargeContract:
+		return i.TemplateBatchEvidence == templateproof.LargeContract && routeLimit > templateproof.MaxRoutes && routeLimit <= i.TemplateBatchRouteLimit
+	default:
+		return false
 	}
 }
 

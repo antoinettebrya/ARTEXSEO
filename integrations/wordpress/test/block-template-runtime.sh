@@ -1,6 +1,7 @@
 # shellcheck shell=bash
 shared_block_runtime_expected=0
-if [ "${ARTEX_WP_FIXTURE_REQUIRE_BROWSER:-0}" != 1 ] && ! node -e 'require.resolve("playwright")' >/dev/null 2>&1; then
+if [ "${ARTEX_WP_FIXTURE_REQUIRE_BROWSER:-0}" != 1 ] && [ "${ARTEX_WP_LARGE_TEMPLATE_CASES:-0}" != 1 ] &&
+    ! node -e 'require.resolve("playwright")' >/dev/null 2>&1; then
   record SKIPPED shared-native-block-runtime
 else
   wp eval "$(cat <<'PHP'
@@ -81,4 +82,23 @@ define('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_DIRECTORY', array(
   fi
   python3 integrations/wordpress/test/go-results.py "$fixture/template-batch-tests.json" "$results" "$go_result" template-batch-runtime
   shared_block_runtime_expected=14
+  if [ "${ARTEX_WP_LARGE_TEMPLATE_CASES:-0}" = 1 ]; then
+    set_bridge_config "define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');
+define('ARTEXSEO_PILOT_USER_ID', $release_user);
+define('ARTEXSEO_BRIDGE_TEMPLATE_DISCOVERY_ENABLED', true);
+define('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_DEPLOY_ENABLED', true);
+define('ARTEXSEO_BRIDGE_TEMPLATE_MAX_IMPACT_ROUTES', 512);
+define('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_DIRECTORY', array(
+  'theme' => 'artex-runtime-block', 'kinds' => array('wp_template', 'wp_template_part'), 'create_override' => true
+));"
+    if ARTEX_WP_LARGE_TEMPLATE_CASES=1 ARTEX_WP_FIXTURE_NATIVE_BLOCK_RUNTIME_REQUIRED=1 \
+        go test -json -race -p 1 -count=1 -timeout=10h ./server \
+        -run '^TestWordPressTemplateLargeBatchRuntime$' > "$fixture/template-large-batch-tests.json"; then
+      go_result=0
+    else
+      go_result=$?
+    fi
+    python3 integrations/wordpress/test/go-results.py "$fixture/template-large-batch-tests.json" "$results" "$go_result" template-large-batch-runtime
+    shared_block_runtime_expected=17
+  fi
 fi

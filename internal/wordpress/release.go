@@ -36,25 +36,26 @@ func ValidReleasePath(path string) bool {
 }
 
 type ReleaseIdentity struct {
-	Site                   string              `json:"site_id"`
-	Origin                 string              `json:"origin"`
-	Remote                 string              `json:"remote_site_identity"`
-	User                   int64               `json:"user_id"`
-	Revision               string              `json:"capability_version"`
-	Actions                []string            `json:"actions"`
-	Body                   string              `json:"body_contract,omitempty"`
-	Media                  string              `json:"media_contract,omitempty"`
-	Permalink              string              `json:"create_permalink,omitempty"`
-	CreateRules            []CreateRule        `json:"create_rules,omitempty"`
-	Inventory              string              `json:"inventory_contract,omitempty"`
-	ManagedUpdate          string              `json:"managed_update_contract,omitempty"`
-	ManagedBodyRepair      string              `json:"managed_body_repair_contract,omitempty"`
-	ManagedRules           []ManagedUpdateRule `json:"managed_update_rules,omitempty"`
-	TemplateDiscovery      string              `json:"template_discovery_contract,omitempty"`
-	TemplateRevision       string              `json:"template_capability_version,omitempty"`
-	TemplateAdapters       []string            `json:"template_deployment_adapters,omitempty"`
-	TemplateDeployRevision string              `json:"template_deployment_capability_version,omitempty"`
-	TemplateBatchEvidence  string              `json:"template_batch_evidence_contract,omitempty"`
+	Site                    string              `json:"site_id"`
+	Origin                  string              `json:"origin"`
+	Remote                  string              `json:"remote_site_identity"`
+	User                    int64               `json:"user_id"`
+	Revision                string              `json:"capability_version"`
+	Actions                 []string            `json:"actions"`
+	Body                    string              `json:"body_contract,omitempty"`
+	Media                   string              `json:"media_contract,omitempty"`
+	Permalink               string              `json:"create_permalink,omitempty"`
+	CreateRules             []CreateRule        `json:"create_rules,omitempty"`
+	Inventory               string              `json:"inventory_contract,omitempty"`
+	ManagedUpdate           string              `json:"managed_update_contract,omitempty"`
+	ManagedBodyRepair       string              `json:"managed_body_repair_contract,omitempty"`
+	ManagedRules            []ManagedUpdateRule `json:"managed_update_rules,omitempty"`
+	TemplateDiscovery       string              `json:"template_discovery_contract,omitempty"`
+	TemplateRevision        string              `json:"template_capability_version,omitempty"`
+	TemplateAdapters        []string            `json:"template_deployment_adapters,omitempty"`
+	TemplateDeployRevision  string              `json:"template_deployment_capability_version,omitempty"`
+	TemplateBatchEvidence   string              `json:"template_batch_evidence_contract,omitempty"`
+	TemplateBatchRouteLimit int                 `json:"template_batch_route_limit,omitempty"`
 }
 
 func (c Connector) GetReleaseIdentity(ctx context.Context, enrolled Identity) (ReleaseIdentity, error) {
@@ -64,7 +65,7 @@ func (c Connector) GetReleaseIdentity(ctx context.Context, enrolled Identity) (R
 		Proof string `json:"proof"`
 	}
 	_, err := c.request(ctx, http.MethodGet, "/artexseo/v3/identity",
-		url.Values{"challenge": {challenge}, "template_batch_evidence": {"1"}}, nil, &proof)
+		url.Values{"challenge": {challenge}, "template_batch_evidence": {"1"}, "template_batch_capacity": {"2"}}, nil, &proof)
 	if err != nil {
 		return ReleaseIdentity{}, err
 	}

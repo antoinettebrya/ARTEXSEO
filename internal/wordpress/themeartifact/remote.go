@@ -23,7 +23,7 @@ import (
 
 const RemoteControlContract = "WordPressThemeRemoteControl@1"
 const remoteControlPath = "/theme-control"
-const maxRemoteRequest = 2 << 20
+const maxRemoteRequest = maxControlRequest
 const maxRemoteResponse = 8 << 20
 const maxRemoteReplayEntries = 4096
 

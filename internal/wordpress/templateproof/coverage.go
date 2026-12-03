@@ -10,10 +10,12 @@ import (
 )
 
 const (
-	Contract  = "WordPressTemplateBatchEvidence@1"
-	BatchSize = 12
-	// MaxRoutes bounds one deployment independently of browser and model batch size.
-	MaxRoutes = 100
+	Contract          = "WordPressTemplateBatchEvidence@1"
+	LargeContract     = "WordPressTemplateBatchEvidence@2"
+	BatchSize         = 12
+	MaxRoutes         = 100
+	MaxCapacityRoutes = 512
+	MaxBatches        = (MaxCapacityRoutes + BatchSize - 1) / BatchSize
 )
 
 type Batch struct {
@@ -28,6 +30,7 @@ type Coverage struct {
 	Candidate      string  `json:"candidate_sha256"`
 	ImpactManifest string  `json:"impact_manifest_sha256"`
 	ValidUntilMS   int64   `json:"valid_until_ms"`
+	RouteLimit     int     `json:"route_limit,omitempty"`
 	Batches        []Batch `json:"batches"`
 }
 
@@ -37,9 +40,22 @@ var digest = regexp.MustCompile(`^[a-f0-9]{64}$`)
 // batch and each batch has its own independently reviewed evidence.
 // The caller checks route syntax and the actual evidence it commits to.
 func (c *Coverage) Valid(routes []string, impact string) bool {
-	if c == nil || c.Contract != Contract || !digest.MatchString(c.Candidate) ||
-		!digest.MatchString(impact) || c.ImpactManifest != impact || c.ValidUntilMS <= 0 ||
-		len(routes) == 0 || len(routes) > MaxRoutes || len(c.Batches) != (len(routes)+BatchSize-1)/BatchSize {
+	if c == nil || !digest.MatchString(c.Candidate) || !digest.MatchString(impact) ||
+		c.ImpactManifest != impact || c.ValidUntilMS <= 0 || len(routes) == 0 ||
+		len(c.Batches) != (len(routes)+BatchSize-1)/BatchSize {
+		return false
+	}
+	switch c.Contract {
+	case Contract:
+		if c.RouteLimit != 0 || len(routes) > MaxRoutes {
+			return false
+		}
+	case LargeContract:
+		if c.RouteLimit <= MaxRoutes || c.RouteLimit > MaxCapacityRoutes ||
+			len(routes) <= MaxRoutes || len(routes) > c.RouteLimit {
+			return false
+		}
+	default:
 		return false
 	}
 	for index := 1; index < len(routes); index++ {

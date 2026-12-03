@@ -122,6 +122,12 @@ if len(sys.argv) > 4 and sys.argv[4] == "template-batch-runtime":
         "whole_scope", "last_preview_blocked", "later_public_mismatch",
     ))}
 
+if len(sys.argv) > 4 and sys.argv[4] == "template-large-batch-runtime":
+    runtime = "TestWordPressTemplateLargeBatchRuntime"
+    required = {runtime, *(f"{runtime}/{scenario}" for scenario in (
+        "257_whole_scope", "257_last_preview_blocked", "512_later_public_mismatch",
+    ))}
+
 if len(sys.argv) > 4 and sys.argv[4] in ("shared-native-block-runtime", "elementor-runtime"):
     if sys.argv[4] == "shared-native-block-runtime":
         runtime = "TestWordPressNativeBlockSharedRuntime"

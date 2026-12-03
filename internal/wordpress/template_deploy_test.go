@@ -71,18 +71,30 @@ func TestTemplateDeploymentTransportSeparatesRejectionAndUncertainSend(t *testin
 }
 
 func TestTemplateDeploymentChecksCompleteBatchEvidenceBeforeSend(t *testing.T) {
+	for _, size := range []int{25, 257, 512} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			verifyTemplateDeploymentBatchEvidence(t, size)
+		})
+	}
+}
+
+func verifyTemplateDeploymentBatchEvidence(t *testing.T, size int) {
+	t.Helper()
 	issued := time.Now().UTC()
 	expires := issued.Add(time.Second)
 	hash := Hash([]byte("{}"))
 	evidence := TemplateDeploymentEvidence{CodeQA: uuid.NewString(), VisualQA: uuid.NewString(), Checks: []string{"block_schema"},
 		ImpactManifest: Hash([]byte("impact"))}
-	for index := 1; index <= 25; index++ {
-		path := fmt.Sprintf("/route-%02d/", index)
+	for index := 1; index <= size; index++ {
+		path := fmt.Sprintf("/route-%03d/", index)
 		evidence.AffectedRoutes = append(evidence.AffectedRoutes, path)
 		evidence.Preview = append(evidence.Preview, TemplatePreviewProof{path, 1440, hash}, TemplatePreviewProof{path, 412, hash})
 	}
 	coverage := templateproof.Coverage{Contract: templateproof.Contract, Candidate: hash, ImpactManifest: evidence.ImpactManifest,
 		ValidUntilMS: issued.Add(time.Minute).UnixMilli()}
+	if size > templateproof.MaxRoutes {
+		coverage.Contract, coverage.RouteLimit = templateproof.LargeContract, size
+	}
 	for start := 0; start < len(evidence.AffectedRoutes); start += templateproof.BatchSize {
 		last := min(start+templateproof.BatchSize, len(evidence.AffectedRoutes))
 		coverage.Batches = append(coverage.Batches, templateproof.Batch{Number: len(coverage.Batches) + 1,
@@ -112,9 +124,42 @@ func TestTemplateDeploymentChecksCompleteBatchEvidenceBeforeSend(t *testing.T) {
 	command.Evidence.Preview = evidence.Preview[:len(evidence.Preview)-1]
 	check(0)
 	command.Evidence.Preview = evidence.Preview
+	if size > templateproof.MaxRoutes {
+		coverage.Contract, coverage.RouteLimit = templateproof.Contract, 0
+		check(0)
+		coverage.Contract, coverage.RouteLimit = templateproof.LargeContract, size-1
+		check(0)
+		coverage.RouteLimit = templateproof.MaxCapacityRoutes + 1
+		check(0)
+		coverage.RouteLimit = size
+	}
 	check(1)
 	coverage.ValidUntilMS = issued.UnixMilli()
 	check(1)
 	command.Parent = uuid.NewString()
 	check(2) // The Bridge verifies the original receipt before using historical evidence to restore.
+}
+
+func TestTemplateDeploymentCapacityHasSignedIndependentCeiling(t *testing.T) {
+	hash := Hash([]byte("fixture"))
+	identity := ReleaseIdentity{
+		TemplateDiscovery: TemplateDiscoveryContract, TemplateRevision: hash,
+		TemplateAdapters: []string{TemplateBlockAdapter}, TemplateDeployRevision: hash,
+		TemplateBatchEvidence: templateproof.Contract,
+	}
+	if parts, ok := identity.templateProof(); !ok || len(parts) != 6 ||
+		identity.SupportsTemplateBatchEvidence(templateproof.LargeContract, 257) {
+		t.Fatalf("legacy identity incorrectly supports new capacity: %v", parts)
+	}
+	identity.TemplateBatchEvidence, identity.TemplateBatchRouteLimit = templateproof.LargeContract, 257
+	if parts, ok := identity.templateProof(); !ok || len(parts) != 7 || parts[6] != "257" ||
+		!identity.SupportsTemplateBatchEvidence(templateproof.Contract, 100) ||
+		!identity.SupportsTemplateBatchEvidence(templateproof.LargeContract, 257) ||
+		identity.SupportsTemplateBatchEvidence(templateproof.LargeContract, 258) {
+		t.Fatalf("frozen remote capacity not present in signed proof: %v", parts)
+	}
+	identity.TemplateBatchRouteLimit = templateproof.MaxCapacityRoutes + 1
+	if _, ok := identity.templateProof(); ok {
+		t.Fatal("identity accepted out-of-range signed capacity")
+	}
 }

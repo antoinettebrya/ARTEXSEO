@@ -23,7 +23,11 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-const batchFixturePart = "artex-runtime-block//batch-header"
+const (
+	batchFixturePart      = "artex-runtime-block//batch-header"
+	largeBatchFixturePart = "artex-runtime-block//large-batch-header"
+	largeBatchWindow      = 180 * time.Minute
+)
 
 func TestWordPressTemplateBatchRuntime(t *testing.T) {
 	if os.Getenv("ARTEX_WP_FIXTURE_NATIVE_BLOCK_RUNTIME_REQUIRED") != "1" {
@@ -39,6 +43,71 @@ func TestWordPressTemplateBatchRuntime(t *testing.T) {
 			runTemplateBatchFixture(t, routes, scenario)
 		})
 	}
+}
+
+func TestWordPressTemplateLargeBatchRuntime(t *testing.T) {
+	if os.Getenv("ARTEX_WP_LARGE_TEMPLATE_CASES") != "1" {
+		t.Skip("opt-in large template acceptance")
+	}
+	if os.Getenv("ARTEX_WP_FIXTURE_NATIVE_BLOCK_RUNTIME_REQUIRED") != "1" {
+		t.Fatal("requires isolated WordPress, PostgreSQL and Chromium")
+	}
+	for _, test := range []struct {
+		name     string
+		count    int
+		scenario string
+	}{
+		{"257_whole_scope", 257, "whole_scope"},
+		{"257_last_preview_blocked", 257, "last_preview_blocked"},
+		{"512_later_public_mismatch", 512, "later_public_mismatch"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			routes := make([]string, test.count)
+			for index := range routes {
+				routes[index] = fmt.Sprintf("/shared-large-%03d/", index+1)
+			}
+			seedLargeTemplateBatchRoutes(t, test.count)
+			runTemplateBatchFixture(t, routes, test.scenario)
+		})
+	}
+}
+
+func seedLargeTemplateBatchRoutes(t *testing.T, count int) {
+	t.Helper()
+	wpFixtureCLI(t, "eval", fmt.Sprintf(`
+$root = get_theme_root() . '/artex-runtime-block';
+file_put_contents($root . '/templates/page.html', <<<'BLOCK'
+<!-- wp:group {"tagName":"main"} -->
+<main class="wp-block-group"><!-- wp:template-part {"slug":"large-batch-header","tagName":"header"} /-->
+<!-- wp:post-title {"level":1} /--></main>
+<!-- /wp:group -->
+BLOCK);
+file_put_contents($root . '/parts/large-batch-header.html', <<<'BLOCK'
+<!-- wp:paragraph -->
+<p>跨批发布共用说明</p>
+<!-- /wp:paragraph -->
+<!-- wp:paragraph -->
+<p>发布前用于核对的正文</p>
+<!-- /wp:paragraph -->
+BLOCK);
+for ($number = 1; $number <= %d; $number++) {
+    $slug = sprintf('shared-large-%%03d', $number);
+    if (!get_page_by_path($slug)) {
+        $page = wp_insert_post(array('post_type'=>'page', 'post_status'=>'publish',
+            'post_title'=>sprintf('真实页面 %%03d', $number), 'post_name'=>$slug), true);
+        if (is_wp_error($page) || !$page) { WP_CLI::error('Could not seed a large-scope route'); }
+    }
+}
+wp_clean_themes_cache();
+`, count))
+}
+
+func fixtureTemplateBatchSizes(routeCount int) string {
+	var sizes []string
+	for first := 0; first < routeCount; first += templateproof.BatchSize {
+		sizes = append(sizes, fmt.Sprint(min(templateproof.BatchSize, routeCount-first)))
+	}
+	return strings.Join(sizes, ",")
 }
 
 func seedTemplateBatchRoutes(t *testing.T) {
@@ -82,13 +151,20 @@ wp_clean_themes_cache();
 
 func runTemplateBatchFixture(t *testing.T, routes []string, scenario string) {
 	t.Helper()
+	blockID := batchFixturePart
+	impactLimit := len(routes)
+	large := impactLimit > templateproof.MaxRoutes
+	if large {
+		blockID = largeBatchFixturePart
+	}
+	batchCount := (impactLimit + templateproof.BatchSize - 1) / templateproof.BatchSize
 	wpFixtureCLI(t, "eval", fmt.Sprintf(`
 $part = get_block_template('%s', 'wp_template_part');
 if ($part && $part->wp_id) { wp_delete_post($part->wp_id, true); }
-`, batchFixturePart))
+`, blockID))
 	ctx := t.Context()
 	site := db.SEOSite{ID: wpFixtureSite, Name: "跨批共享模板", Origin: wpFixtureOrigin,
-		Pages: append([]string{"/"}, routes...), Language: "zh-cn"}
+		Pages: append([]string{"/"}, routes[:min(impactLimit, templateproof.MaxCapacityRoutes-1)]...), Language: "zh-cn"}
 	f := newSEOImageWorkflowTestForSite(t, seoImageWorkflowCase{}, site, routes[0])
 	wp := newWPFixture(t)
 	scope := &templateBatchFixtureTransport{base: wp.transport.base, lateRoute: routes[len(routes)-1], mismatch: scenario == "later_public_mismatch"}
@@ -98,6 +174,18 @@ if ($part && $part->wp_id) { wp_delete_post($part->wp_id, true); }
 	armSEOReleaseFixture(t, f.s, site, f.owner, seoReleaseWorkflowFixture{
 		transport: &wpReleaseFixtureTransport{base: wp.transport.base}, credential: credential,
 	})
+	if large {
+		// Allow the isolated release credential to cover the entire test window.
+		pilot := currentWPReleasePilot()
+		pilot.Expires = time.Now().Add(largeBatchWindow + 30*time.Minute)
+		raw, err := json.Marshal(pilot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(os.Getenv("ARTEX_SEO_WORDPRESS_RELEASE_PILOT_FILE"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	staging := t.TempDir()
 	path := filepath.Join(staging, "batch-preview-config.json")
 	mount, err := json.Marshal([]seoMountedTheme{{Site: site.ID, Preview: writeNativeRuntimeRunnerScript(t, staging, "template-directory-preview.cjs")}})
@@ -119,16 +207,19 @@ if ($part && $part->wp_id) { wp_delete_post($part->wp_id, true); }
 				}
 			}
 			template := input.Template
-			if template == nil || template.Run.Block == nil || template.Run.Block.BlockID != batchFixturePart ||
+			if template == nil || template.Run.Block == nil || template.Run.Block.BlockID != blockID ||
 				template.Run.Impact != nil || template.ImpactSummary == nil || template.ImpactSummary.RouteCount != len(routes) ||
 				!wordpress.ValidHash(template.ImpactSummary.Digest) || !slices.Equal(template.Run.Policy.Routes, routes[:templateproof.BatchSize]) ||
 				len(template.Run.Evidence) != templateproof.BatchSize || len(template.Run.Files) != 1 || len(req.Tools) != 0 {
 				return llm.Message{}, "", llm.Usage{}, fmt.Errorf("missing bounded model projection of the full impact manifest")
 			}
 			source := template.Run.Files[0].Text
-			updated := strings.ReplaceAll(source, "artex-batch-original", "artex-batch-candidate")
-			if index := strings.Index(updated, `<!-- wp:group {"className":"artex-batch-remove"} -->`); index >= 0 {
-				updated = strings.TrimRight(updated[:index], "\n")
+			updated := source
+			if !large {
+				updated = strings.ReplaceAll(source, "artex-batch-original", "artex-batch-candidate")
+				if index := strings.Index(updated, `<!-- wp:group {"className":"artex-batch-remove"} -->`); index >= 0 {
+					updated = strings.TrimRight(updated[:index], "\n")
+				}
 			}
 			text := "已批准的跨批正文"
 			if scenario == "last_preview_blocked" {
@@ -171,11 +262,18 @@ if ($part && $part->wp_id) { wp_delete_post($part->wp_id, true); }
 	f.bind(db.SEOVisualQARole, db.LLMProfile{Name: "跨批独立视觉审核", Format: "openai", Model: "isolated-template-vision",
 		BaseURL: visual.URL + "/v1", APIKey: "isolated-batch-fixture", VisionInput: true, MaxTokens: 1800,
 		PriceInputPerM: .01, PriceOutputPerM: .01})
+	directoryPolicy := map[string]any{
+		"adapters": []string{"block_theme"}, "object_types": []string{"wp_template_part"},
+		"themes": []string{"artex-runtime-block"}, "capabilities": []string{"block_markup"}, "auto_implement": true,
+		"auto_publish": true, "review_hours": 24, "max_per_hour": 1, "failure_backoff_minutes": 30, "max_repairs": 0,
+	}
+	if large {
+		directoryPolicy["max_impact_routes"] = impactLimit
+		directoryPolicy["batch_window_minutes"] = int(largeBatchWindow / time.Minute)
+	}
 	f.call(http.MethodPut, "/api/seo/v1/sites/"+site.ID+"/template-sources/policy", map[string]any{
 		"expected_revision": 0, "settings": map[string]any{"enabled": true, "include_assets": false, "routes": routes, "batch_size": 12, "interval_hours": 24,
-			"directory_operations": map[string]any{"adapters": []string{"block_theme"}, "object_types": []string{"wp_template_part"},
-				"themes": []string{"artex-runtime-block"}, "capabilities": []string{"block_markup"}, "auto_implement": true,
-				"auto_publish": true, "review_hours": 24, "max_per_hour": 1, "failure_backoff_minutes": 30, "max_repairs": 0},
+			"directory_operations": directoryPolicy,
 		},
 	}, "", http.StatusOK)
 
@@ -203,7 +301,11 @@ WHERE shared.status IN ('failed','timeout') AND ($1='' OR task.id=$1)`, taskID).
 			t.Fatalf("shared template workflow terminated early: %s %v", reason, err)
 		}
 	}
-	waitSEOAcceptanceFor(t, 3*time.Minute, "the first persistent template preview batch", func() bool {
+	firstBatchTimeout := 3 * time.Minute
+	if large {
+		firstBatchTimeout = 15 * time.Minute
+	}
+	waitSEOAcceptanceFor(t, firstBatchTimeout, "the first persistent template preview batch", func() bool {
 		if f.pg.QueryRowContext(ctx, `SELECT task_id FROM seo.template_preview_batches WHERE batch_number=1`).Scan(&taskID) == nil {
 			return true
 		}
@@ -211,17 +313,29 @@ WHERE shared.status IN ('failed','timeout') AND ($1='' OR task.id=$1)`, taskID).
 		return false
 	})
 	if scenario == "whole_scope" {
-		waitSEOAcceptanceFor(t, 5*time.Second, "the second preview intent to wait durably", func() bool {
-			var waiting bool
-			err := f.pg.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seo.task_stages stage
+		if !large {
+			waitSEOAcceptanceFor(t, 5*time.Second, "the second preview intent to wait durably", func() bool {
+				var waiting bool
+				err := f.pg.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seo.task_stages stage
 JOIN seo.host_stage_retries retry ON retry.stage_id=stage.id WHERE stage.seo_task_id=$1
 AND stage.stage_type='template_preview' AND stage.current_attempt AND stage.state='waiting')`, taskID).Scan(&waiting)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return waiting
+			})
+		}
+		stop()
+		if large {
+			// A completed @2 batch hands off immediately. Drain the original
+			// Engine before reloading, even if it has claimed the next batch.
+			wait, cancelWait := context.WithTimeout(ctx, 10*time.Second)
+			err := f.s.engine.Wait(wait)
+			cancelWait()
 			if err != nil {
 				t.Fatal(err)
 			}
-			return waiting
-		})
-		stop()
+		}
 		if scope.posts.Load() != 0 {
 			t.Fatal("shared object deployed before runtime restart and full coverage")
 		}
@@ -232,9 +346,10 @@ AND stage.stage_type='template_preview' AND stage.current_attempt AND stage.stat
 			t.Fatalf("task API omitted the persistent batch view: %v", err)
 		}
 		progress := task.Workflow.TemplateBatches
-		if progress.RouteCount != 25 || progress.Total != 3 || progress.Coverage != "complete" || progress.Unresolved != 0 ||
+		if progress.RouteCount != impactLimit || progress.Total != batchCount || progress.Coverage != "complete" || progress.Unresolved != 0 ||
 			!wordpress.ValidHash(progress.DirectoryVersion) || !slices.ContainsFunc(progress.Phases, func(phase db.SEOTemplateBatchPhaseView) bool {
-			return phase.Phase == "preview" && phase.Completed == 1 && phase.State == "waiting" && phase.NextAt != nil
+			waiting := phase.State == "waiting" && phase.NextAt != nil
+			return phase.Phase == "preview" && phase.Completed == 1 && (waiting || large && phase.State == "running")
 		}) {
 			t.Fatalf("task API progress does not reflect the archived batch and next attempt: %+v", progress)
 		}
@@ -256,6 +371,9 @@ AND stage.stage_type='template_preview' AND stage.current_attempt AND stage.stat
 		// Allow the scheduled 60s and 180s rechecks plus all three
 		// restore readbacks on the slower GitHub Chromium runner.
 		timeout = 10 * time.Minute
+	}
+	if large {
+		timeout = largeBatchWindow
 	}
 	waitSEOAcceptanceFor(t, timeout, scenario+" final state", func() bool {
 		var complete bool
@@ -289,8 +407,8 @@ AND output_snapshot->>'error'='template_preview_failed')`
 		}
 		return
 	}
-	if len(visualBatches) != 3 || visuals.Load() != 3 {
-		t.Fatalf("expected three independent visual requests, got %d", visuals.Load())
+	if len(visualBatches) != batchCount || int(visuals.Load()) != batchCount {
+		t.Fatalf("expected %d independent visual requests, got %d", batchCount, visuals.Load())
 	}
 	for index, labels := range visualBatches {
 		first := index * templateproof.BatchSize
@@ -324,6 +442,16 @@ func assertTemplateBatchFixture(t *testing.T, f *seoImageWorkflowTest,
 	scope *templateBatchFixtureTransport, taskID, scenario string, routes []string) {
 	t.Helper()
 	ctx := t.Context()
+	routeCount := len(routes)
+	large := routeCount > templateproof.MaxRoutes
+	blockID := batchFixturePart
+	if large {
+		blockID = largeBatchFixturePart
+	}
+	fullSizes := fixtureTemplateBatchSizes(routeCount)
+	beforeLast := ((routeCount - 1) / templateproof.BatchSize) * templateproof.BatchSize
+	beforeLastSizes := fixtureTemplateBatchSizes(beforeLast)
+	lastBatch := beforeLast/templateproof.BatchSize + 1
 	var impactRaw []byte
 	if err := f.pg.QueryRowContext(ctx, `SELECT record->'impact' FROM seo.template_implementation_runs WHERE task_id=$1`, taskID).Scan(&impactRaw); err != nil {
 		t.Fatal(err)
@@ -331,7 +459,7 @@ func assertTemplateBatchFixture(t *testing.T, f *seoImageWorkflowTest,
 	var manifest db.SEOTemplateImpactManifest
 	if err := json.Unmarshal(impactRaw, &manifest); err != nil || !manifest.Valid() ||
 		!slices.EqualFunc(manifest.Routes, routes, func(relation db.SEOTemplateImpactRoute, path string) bool { return relation.Path == path }) {
-		t.Fatalf("full frozen impact differs from the 25 published fixture routes: %v, %s", err, impactRaw)
+		t.Fatalf("full frozen impact differs from the %d published fixture routes: %v", routeCount, err)
 	}
 	var previewSizes string
 	if err := f.pg.QueryRowContext(ctx, `SELECT string_agg(jsonb_array_length(record->'routes')::text,',' ORDER BY batch_number)
@@ -341,47 +469,63 @@ FROM seo.template_preview_batches WHERE task_id=$1`, taskID).Scan(&previewSizes)
 	if scenario == "last_preview_blocked" {
 		var count int
 		err := f.pg.QueryRowContext(ctx, `SELECT count(*) FROM seo.template_dispatches WHERE task_id=$1`, taskID).Scan(&count)
-		if err != nil || count != 0 || scope.posts.Load() != 0 || previewSizes != "12,12" {
+		if err != nil || count != 0 || scope.posts.Load() != 0 || previewSizes != beforeLastSizes {
 			t.Fatalf("last failed preview applied or rewrote an earlier batch: dispatches=%d posts=%d previews=%s err=%v",
 				count, scope.posts.Load(), previewSizes, err)
 		}
-		t.Log("real Chromium rendered the final route and rejected the proposal after two archived preview batches, with zero WordPress writes")
+		t.Logf("Chromium rendered the final route and rejected the proposal after %d archived preview batches, with zero WordPress writes", lastBatch-1)
 		return
 	}
-	if previewSizes != "12,12,1" {
-		t.Fatalf("preview coverage %s instead of 12,12,1", previewSizes)
+	if previewSizes != fullSizes {
+		t.Fatalf("preview coverage %s instead of %s", previewSizes, fullSizes)
 	}
 	preview, exists, err := f.pg.SEOTemplatePreview(ctx, f.site.ID, taskID)
-	if err != nil || !exists || len(preview.Frames) != 50 || len(preview.OriginalComputed) != 50 || len(preview.OriginalPublic) != 25 {
+	originalComputedCount := 2 * routeCount
+	if large {
+		originalComputedCount = 0
+	}
+	if err != nil || !exists || len(preview.Frames) != 2*routeCount ||
+		len(preview.OriginalComputed) != originalComputedCount || len(preview.OriginalPublic) != routeCount {
 		t.Fatalf("missing aggregate browser evidence: %v frames=%d originals=%d paths=%d", err,
 			len(preview.Frames), len(preview.OriginalComputed), len(preview.OriginalPublic))
 	}
-	var notApplicable, absent bool
-	var originalPadding, updatedPadding int
-	for _, frame := range preview.Frames {
-		for _, alignment := range frame.StyleRequirements {
-			notApplicable = notApplicable || (frame.Route == "/shared-batch-13/" && alignment.Status == "not_applicable")
-			absent = absent || (frame.Route == "/shared-batch-25/" && alignment.Status == "required_absent" &&
-				strings.HasSuffix(alignment.Selector, ".artex-batch-remove"))
+	if !large {
+		var notApplicable, absent bool
+		var originalPadding, updatedPadding int
+		for _, frame := range preview.Frames {
+			for _, alignment := range frame.StyleRequirements {
+				notApplicable = notApplicable || (frame.Route == "/shared-batch-13/" && alignment.Status == "not_applicable")
+				absent = absent || (frame.Route == "/shared-batch-25/" && alignment.Status == "required_absent" &&
+					strings.HasSuffix(alignment.Selector, ".artex-batch-remove"))
+			}
+			if frame.Route == "/shared-batch-25/" && slices.ContainsFunc(frame.ComputedStyles, func(style wordpress.TemplateComputedStyle) bool {
+				return style.Selector == "div.artex-batch-candidate" && style.Property == "padding" && style.Value == "23px"
+			}) {
+				updatedPadding++
+			}
 		}
-		if frame.Route == "/shared-batch-25/" && slices.ContainsFunc(frame.ComputedStyles, func(style wordpress.TemplateComputedStyle) bool {
-			return style.Selector == "div.artex-batch-candidate" && style.Property == "padding" && style.Value == "23px"
-		}) {
-			updatedPadding++
+		for _, frame := range preview.OriginalComputed {
+			if frame.Route == "/shared-batch-25/" && slices.Contains(frame.ComputedStyles, wordpress.TemplateComputedStyle{
+				Selector: "div.artex-batch-original", Property: "padding", Value: "11px",
+			}) && slices.Contains(frame.ComputedStyles, wordpress.TemplateComputedStyle{
+				Selector: "div.artex-batch-candidate", Property: "padding", Missing: true,
+			}) {
+				originalPadding++
+			}
 		}
-	}
-	for _, frame := range preview.OriginalComputed {
-		if frame.Route == "/shared-batch-25/" && slices.Contains(frame.ComputedStyles, wordpress.TemplateComputedStyle{
-			Selector: "div.artex-batch-original", Property: "padding", Value: "11px",
-		}) && slices.Contains(frame.ComputedStyles, wordpress.TemplateComputedStyle{
-			Selector: "div.artex-batch-candidate", Property: "padding", Missing: true,
-		}) {
-			originalPadding++
+		if !notApplicable || !absent || originalPadding != 2 || updatedPadding != 2 {
+			t.Fatalf("unexpected per-route applicability or computed evidence: n/a=%v removed=%v original=%d updated=%d",
+				notApplicable, absent, originalPadding, updatedPadding)
 		}
-	}
-	if !notApplicable || !absent || originalPadding != 2 || updatedPadding != 2 {
-		t.Fatalf("unexpected per-route applicability or computed evidence: n/a=%v removed=%v original=%d updated=%d",
-			notApplicable, absent, originalPadding, updatedPadding)
+	} else {
+		var frames, distinctHashes, aggregateFrames int
+		err := f.pg.QueryRowContext(ctx, `SELECT count(*),count(DISTINCT sha256),
+(SELECT count(*) FROM seo.template_preview_frames WHERE task_id=$1)
+FROM seo.template_preview_batch_frames WHERE task_id=$1`, taskID).Scan(&frames, &distinctHashes, &aggregateFrames)
+		if err != nil || frames != 2*routeCount || distinctHashes != frames || aggregateFrames != 0 {
+			t.Fatalf("expected distinct screenshots archived only by batch: frames=%d distinct=%d aggregate=%d err=%v",
+				frames, distinctHashes, aggregateFrames, err)
+		}
 	}
 	var applies int
 	var evidenceRaw []byte
@@ -394,6 +538,9 @@ FROM seo.template_native_releases WHERE task_id=$1 AND action='apply'`, taskID).
 		!evidence.BatchEvidence.Valid(routes, manifest.Digest) || evidence.BatchEvidence.Candidate != preview.Candidate ||
 		len(evidence.Preview) != 2*len(routes) {
 		t.Fatalf("signed operation missing frozen complete range: operations=%d err=%v", applies, err)
+	}
+	if large && (evidence.BatchEvidence.Contract != templateproof.LargeContract || evidence.BatchEvidence.RouteLimit != routeCount) {
+		t.Fatalf("signed operation missing the frozen large-scope contract: %+v", evidence.BatchEvidence)
 	}
 	checkReadback := func(action, expectedSizes string) {
 		t.Helper()
@@ -408,25 +555,28 @@ FROM seo.template_readback_batches WHERE task_id=$1 AND action=$2 AND result='ve
 	actual := wpFixtureCLI(t, "eval", fmt.Sprintf(`
 $part = get_block_template('%s', 'wp_template_part');
 echo $part->wp_id ? get_post_field('post_content', $part->wp_id, 'raw') : $part->content;
-`, batchFixturePart))
+`, blockID))
 	if scenario == "whole_scope" {
-		checkReadback("apply", "12,12,1")
-		if scope.posts.Load() != 1 || !strings.Contains(actual, "artex-batch-candidate") || strings.Contains(actual, "artex-batch-remove") {
+		checkReadback("apply", fullSizes)
+		styled := large || (strings.Contains(actual, "artex-batch-candidate") && !strings.Contains(actual, "artex-batch-remove"))
+		if scope.posts.Load() != 1 || !strings.Contains(actual, "已批准的跨批正文") || !styled {
 			t.Fatalf("expected one real deploy of the shared part: sends=%d", scope.posts.Load())
 		}
-		t.Log("one apply and 12+12+1 verified routes after reloading the shared runtime")
+		t.Logf("one apply and %d routes verified across %d batches after reloading the shared runtime", routeCount, lastBatch)
 		return
 	}
-	checkReadback("apply", "12,12")
-	checkReadback("restore", "12,12,1")
+	checkReadback("apply", beforeLastSizes)
+	checkReadback("restore", fullSizes)
 	var mismatches int
 	if err := f.pg.QueryRowContext(ctx, `SELECT count(*) FROM seo.template_readback_batches
-WHERE task_id=$1 AND action='apply' AND result='mismatch' AND batch_number=3 AND failed_route=$2`, taskID, routes[24]).Scan(&mismatches); err != nil {
+WHERE task_id=$1 AND action='apply' AND result='mismatch' AND batch_number=$2 AND failed_route=$3`,
+		taskID, lastBatch, routes[routeCount-1]).Scan(&mismatches); err != nil {
 		t.Fatal(err)
 	}
+	styled := large || (strings.Contains(actual, "artex-batch-original") && strings.Contains(actual, "artex-batch-remove") &&
+		!strings.Contains(actual, "artex-batch-candidate"))
 	if scope.posts.Load() != 2 || scope.dropped.Load() != 2 || scope.lookups.Load() < 2 || scope.stale.Load() < 3 || mismatches < 3 ||
-		!strings.Contains(actual, "artex-batch-original") || !strings.Contains(actual, "artex-batch-remove") ||
-		strings.Contains(actual, "artex-batch-candidate") {
+		!strings.Contains(actual, "发布前用于核对的正文") || strings.Contains(actual, "已批准的跨批正文") || !styled {
 		t.Fatalf("conditioned restore not reconciled: sends=%d dropped=%d receipt lookups=%d cached=%d mismatches=%d",
 			scope.posts.Load(), scope.dropped.Load(), scope.lookups.Load(), scope.stale.Load(), mismatches)
 	}

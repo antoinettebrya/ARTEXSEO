@@ -15,10 +15,7 @@ import (
 	"github.com/Autumn-27/artex/internal/wordpress/themeartifact"
 )
 
-const (
-	seoTemplateClassicAdapter      = "classic_theme"
-	seoTemplateDirectoryRouteLimit = templateproof.MaxRoutes
-)
+const seoTemplateClassicAdapter = "classic_theme"
 
 type SEOTemplateDirectorySettings struct {
 	Adapters              []string `json:"adapters"`
@@ -31,6 +28,8 @@ type SEOTemplateDirectorySettings struct {
 	MaxPerHour            int      `json:"max_per_hour"`
 	FailureBackoffMinutes int      `json:"failure_backoff_minutes"`
 	MaxRepairs            int      `json:"max_repairs"`
+	MaxImpactRoutes       int      `json:"max_impact_routes,omitempty"`
+	BatchWindowMinutes    int      `json:"batch_window_minutes,omitempty"`
 }
 
 var seoTemplateDirectoryKinds = map[string][2]string{
@@ -40,6 +39,13 @@ var seoTemplateDirectoryKinds = map[string][2]string{
 	"wp_template_part": {wordpress.TemplateBlockAdapter, "block_markup"},
 	"elementor_post":   {wordpress.TemplateElementorAdapter, "elementor_slots"},
 	"elementor_page":   {wordpress.TemplateElementorAdapter, "elementor_slots"},
+}
+
+func (s SEOTemplateDirectorySettings) impactRouteLimit() int {
+	if s.MaxImpactRoutes == 0 {
+		return templateproof.MaxRoutes
+	}
+	return s.MaxImpactRoutes
 }
 
 func (s SEOTemplateDirectorySettings) valid() bool {
@@ -59,6 +65,9 @@ func (s SEOTemplateDirectorySettings) valid() bool {
 		s.MaxPerHour >= 1 && s.MaxPerHour <= 12 &&
 		s.FailureBackoffMinutes >= 1 && s.FailureBackoffMinutes <= 1440 &&
 		s.MaxRepairs >= 0 && s.MaxRepairs <= 2 &&
+		s.MaxImpactRoutes >= 0 && s.MaxImpactRoutes <= templateproof.MaxCapacityRoutes &&
+		(s.BatchWindowMinutes == 0 || s.BatchWindowMinutes >= 20 && s.BatchWindowMinutes <= 180) &&
+		(s.impactRouteLimit() <= templateproof.MaxRoutes || s.BatchWindowMinutes >= 60) &&
 		validList(s.Themes, seoClassicThemeSlug.MatchString, 8) &&
 		validList(s.Adapters, func(v string) bool {
 			return v == seoTemplateClassicAdapter || v == wordpress.TemplateBlockAdapter || v == wordpress.TemplateElementorAdapter
@@ -334,7 +343,7 @@ func currentSEOTemplateDirectory(ctx context.Context, q seoTemplateDirectoryQuer
 		op.Impact.Coverage = "complete"
 		if len(op.Impact.Unresolved) > 0 {
 			op.State, op.Reason, op.Impact.Coverage = "waiting_evidence", op.Impact.Unresolved[0].Reason, "partial"
-		} else if len(op.Impact.Routes) > seoTemplateDirectoryRouteLimit {
+		} else if len(op.Impact.Routes) > settings.impactRouteLimit() {
 			op.State, op.Reason = "waiting_impact_limit", "template_impact_exceeds_validation_capacity"
 		} else if slices.ContainsFunc(op.Impact.Routes, func(route SEOTemplateImpactRoute) bool {
 			return !validSEOPaths([]string{route.Path})
@@ -401,7 +410,8 @@ AND NOT(object_key=ANY($5::text[])) AND state<>'out_of_scope'`, c.Site, c.ID, c.
 }
 
 func (op SEOTemplateDirectoryOperation) implementation(s *SEOTemplateDirectorySettings) (SEOTemplateImplementationSettings, error) {
-	out := SEOTemplateImplementationSettings{Theme: op.Theme, MaxRepairs: s.MaxRepairs, AutoPublish: s.AutoPublish}
+	out := SEOTemplateImplementationSettings{Theme: op.Theme, MaxRepairs: s.MaxRepairs, AutoPublish: s.AutoPublish,
+		MaxImpactRoutes: s.MaxImpactRoutes, BatchWindowMinutes: s.BatchWindowMinutes}
 	for _, route := range op.Impact.Routes {
 		out.Routes = append(out.Routes, route.Path)
 	}
@@ -417,7 +427,7 @@ func (op SEOTemplateDirectoryOperation) implementation(s *SEOTemplateDirectorySe
 	default:
 		return out, ErrSEOReleaseAuthority
 	}
-	if !out.validWithLimit(out.Routes, seoTemplateDirectoryRouteLimit) || !op.Impact.Valid() || op.Impact.Coverage != "complete" || len(op.Impact.Unresolved) != 0 {
+	if !out.validWithLimit(out.Routes, s.impactRouteLimit()) || !op.Impact.Valid() || op.Impact.Coverage != "complete" || len(op.Impact.Unresolved) != 0 {
 		return out, ErrSEOReleaseAuthority
 	}
 	return out, nil

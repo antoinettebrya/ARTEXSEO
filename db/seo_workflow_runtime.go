@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/wordpress/templateproof"
 )
 
 const workflowStageColumns = `stage.id::text, stage.stage_key, stage.shared_intent_id, stage.role_key, stage.stage_type, stage.state,
@@ -464,7 +466,7 @@ output_hash=encode(sha256(convert_to(($3::jsonb)::text,'UTF8')),'hex'),completed
 			}
 			return nil, tx.Commit()
 		}
-		retryLimit := SEOHostMaxAttempts
+		retryLimit, capacity := SEOHostMaxAttempts, 0
 		if (stage.Type == SEOTemplatePreviewStage || stage.Type == SEOTemplateVisualStage) && out.Error == SEOTemplateBatchPending {
 			retryLimit = 12
 		}
@@ -477,8 +479,22 @@ output_hash=encode(sha256(convert_to(($3::jsonb)::text,'UTF8')),'hex'),completed
 				retryLimit = 48
 			}
 		}
+		if out.Retry && (stage.Type == SEOTemplatePreviewStage || stage.Type == SEOTemplateVisualStage || stage.Type == SEOTemplatePublishStage) {
+			capacity, err = seoTemplateWorkflowRouteCount(ctx, tx, w)
+			if err != nil {
+				return nil, err
+			}
+			if capacity > 0 {
+				batches := (capacity + templateproof.BatchSize - 1) / templateproof.BatchSize
+				if stage.Type == SEOTemplatePublishStage {
+					retryLimit = max(retryLimit, 2*batches+24)
+				} else {
+					retryLimit = max(retryLimit, batches+9)
+				}
+			}
+		}
 		if out.Retry && out.Error != "" && stage.Revision < retryLimit {
-			if err := retrySEOHostStage(ctx, tx, w, stage, out); err != nil {
+			if err := retrySEOHostStage(ctx, tx, w, stage, out, capacity > 0); err != nil {
 				return nil, err
 			}
 			return nil, tx.Commit()

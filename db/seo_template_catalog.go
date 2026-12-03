@@ -41,7 +41,11 @@ func (s SEOTemplateDiscoverySettings) valid() bool {
 	if !s.Enabled {
 		return s.Implementation == nil && s.Directory == nil
 	}
-	if len(s.Paths) > 100 || len(s.Prefixes) > 32 || !s.IncludeAssets && len(s.Paths) == 0 ||
+	seedLimit := 100
+	if s.Directory != nil {
+		seedLimit = max(seedLimit, s.Directory.impactRouteLimit())
+	}
+	if len(s.Paths) > seedLimit || len(s.Prefixes) > 32 || !s.IncludeAssets && len(s.Paths) == 0 ||
 		s.IncludeAssets && len(s.Prefixes) == 0 || s.IntervalHours < 1 || s.IntervalHours > 720 ||
 		s.Batch < 1 || s.Batch > seoMaxTaskPaths {
 		return false

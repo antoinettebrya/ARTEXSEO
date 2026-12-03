@@ -130,6 +130,11 @@ function artexseo_release_identity(WP_REST_Request $request): WP_REST_Response|W
     // fingerprint or the identity proof expected by an older ARTEX client.
     if ($request->get_param('template_batch_evidence') === '1' && !empty($identity['template_deployment_adapters'])) {
         $identity['template_batch_evidence_contract'] = ARTEXSEO_TEMPLATE_BATCH_EVIDENCE_CONTRACT;
+        $capacity = artexseo_template_batch_route_limit();
+        if ($request->get_param('template_batch_capacity') === '2' && $capacity > ARTEXSEO_TEMPLATE_MAX_BATCHED_ROUTES) {
+            $identity['template_batch_evidence_contract'] = ARTEXSEO_TEMPLATE_LARGE_BATCH_EVIDENCE_CONTRACT;
+            $identity['template_batch_route_limit'] = $capacity;
+        }
     }
     $challenge = $request->get_param('challenge');
     $secret = artexseo_bridge_secret();

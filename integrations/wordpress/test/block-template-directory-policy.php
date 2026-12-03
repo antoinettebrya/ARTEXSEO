@@ -16,6 +16,9 @@ $scope = match ($case) {
     default => WP_CLI::error('Unknown isolated directory-policy case'),
 };
 define('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_DEPLOY_ENABLED', $case !== 'disabled');
+if ($case === 'directory') {
+    define('ARTEXSEO_BRIDGE_TEMPLATE_MAX_IMPACT_ROUTES', 512);
+}
 if ($scope !== null) {
     define('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_DIRECTORY', $scope);
 }
@@ -96,6 +99,36 @@ if ($case === 'directory') {
     array_pop($proof['preview']);
     if (artexseo_template_deployment_evidence($proof, 'block_schema', $expiry, false)) {
         WP_CLI::error('Missing final viewport passed Bridge deployment evidence validation');
+    }
+}
+
+if ($case === 'directory' || $case === 'reordered') {
+    foreach (array(257, 512) as $count) {
+        $routes = array_map(static fn ($number) => sprintf('/shared-%03d/', $number), range(1, $count));
+        $expiry = (int) floor(microtime(true) * 1000) + 60000;
+        $manifest = hash('sha256', 'large fixture manifest');
+        $coverage = array('contract_version' => ARTEXSEO_TEMPLATE_LARGE_BATCH_EVIDENCE_CONTRACT,
+            'candidate_sha256' => hash('sha256', 'large fixture candidate'), 'impact_manifest_sha256' => $manifest,
+            'valid_until_ms' => $expiry, 'route_limit' => $count, 'batches' => array());
+        foreach (array_chunk($routes, 12) as $index => $batch) {
+            $coverage['batches'][] = array('number' => $index + 1, 'routes' => $batch,
+                'evidence_sha256' => hash('sha256', implode("\n", $batch)), 'visual_qa_id' => wp_generate_uuid4());
+        }
+        $code = wp_generate_uuid4();
+        if (artexseo_template_batch_evidence($coverage, $routes, $manifest, $code, $expiry, false) !== ($case === 'directory')) {
+            WP_CLI::error('Bridge accepted large coverage without opt-in or rejected approved capacity');
+        }
+        if ($case === 'directory') {
+            $coverage['route_limit'] = $count - 1;
+            if (artexseo_template_batch_evidence($coverage, $routes, $manifest, $code, $expiry, false)) {
+                WP_CLI::error('Bridge accepted routes beyond the signed site ceiling');
+            }
+            $coverage['route_limit'] = $count;
+            array_pop($coverage['batches']);
+            if (artexseo_template_batch_evidence($coverage, $routes, $manifest, $code, $expiry, false)) {
+                WP_CLI::error('Bridge accepted a missing final capacity batch');
+            }
+        }
     }
 }
 

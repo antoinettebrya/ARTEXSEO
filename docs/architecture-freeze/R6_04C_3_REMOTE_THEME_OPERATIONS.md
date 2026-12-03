@@ -17,3 +17,13 @@
 Worker 的 JSON 配置继续使用 `root`、`key_file` 和 `policy`。远程模式在 `remote` 内配置 `listen`、`installation_id`、`worker_id` 和服务端 `tls`。用 `artexseo-theme-worker -config <配置文件> -initialize-from <受信任主题目录>` 初始化代际存储，再以同一配置启动服务。站点策略修订变更时同步应用 Worker 的对应策略修订。轮换时可在 `remote` 中指定 `previous_key_file` 和具备截止时间的 `previous_key_valid_until`。
 
 隔离 HTTPS 验收使用独立 Worker 进程及真实双向 TLS，覆盖请求重放、密钥轮换、连接身份、文件范围、CAS、进程重启和丢失响应后按原操作查询。真实 VPS 上的网络与部署配置需在独立试点验收。
+
+## 大规模影响范围
+
+站点目录策略可设置 `max_impact_routes`，默认 100，最高 512。Bridge 安装侧的 `ARTEXSEO_BRIDGE_TEMPLATE_MAX_IMPACT_ROUTES` 也必须允许对应规模。单批上限为 12，257 条路由分成 22 批，512 条分成 43 批。目录尚未覆盖完整时继续取证，影响范围超过站点策略时等待调整。
+
+新版批次证据将有序完整清单、来源和授权版本、候选、视口及有效期写入原工作流的账本。每批截图单独归档。视觉审核按批读取截图。发布许可检查完整的预览和审核证据，发布后和恢复后按完整清单分批读回。每个共享对象沿用一个 apply 操作，条件恢复继续使用该操作身份。
+
+`batch_window_minutes` 默认为 20 分钟，最高 180 分钟。超过 100 条路由时至少配置 60 分钟。最终准入受最早批次截止时间约束。进程恢复使用已持久化的有效进度，证据过期时按原退避策略重新取证。新版发布仍在原任务期限内执行。取证或源版本复核超时会保留安全等待或进入明确终态。
+
+`0062_seo_template_batch_capacity.sql` 扩展批次持久化的编号范围。旧固定目标、原单批发布和旧签名证据继续使用原合同。使用 `ARTEX_WP_LARGE_TEMPLATE_CASES=1 ARTEX_WP_FIXTURE_REQUIRE_BROWSER=1 bash integrations/wordpress/test/isolated.sh` 触发 257/512 路由的真实隔离 WordPress 和 Chromium 扩展验收，模型调用使用隔离夹具。

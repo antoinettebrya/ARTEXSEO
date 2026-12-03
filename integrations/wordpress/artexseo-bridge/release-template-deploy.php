@@ -4,8 +4,16 @@ defined('ABSPATH') || exit;
 
 const ARTEXSEO_TEMPLATE_DEPLOY_CONTRACT = 'WordPressTemplateDeployment@1';
 const ARTEXSEO_TEMPLATE_BATCH_EVIDENCE_CONTRACT = 'WordPressTemplateBatchEvidence@1';
+const ARTEXSEO_TEMPLATE_LARGE_BATCH_EVIDENCE_CONTRACT = 'WordPressTemplateBatchEvidence@2';
 const ARTEXSEO_TEMPLATE_BATCH_SIZE = 12;
 const ARTEXSEO_TEMPLATE_MAX_BATCHED_ROUTES = 100;
+const ARTEXSEO_TEMPLATE_MAX_CAPACITY_ROUTES = 512;
+
+function artexseo_template_batch_route_limit(): int {
+    $limit = defined('ARTEXSEO_BRIDGE_TEMPLATE_MAX_IMPACT_ROUTES') ? ARTEXSEO_BRIDGE_TEMPLATE_MAX_IMPACT_ROUTES : null;
+    return is_int($limit) && $limit > ARTEXSEO_TEMPLATE_MAX_BATCHED_ROUTES && $limit <= ARTEXSEO_TEMPLATE_MAX_CAPACITY_ROUTES
+        ? $limit : ARTEXSEO_TEMPLATE_MAX_BATCHED_ROUTES;
+}
 
 function artexseo_template_deployment_adapters(): array {
     if (artexseo_template_discovery_capability() === '' || !current_user_can('artexseo_discover_templates') || !artexseo_release_storage()) {
@@ -23,12 +31,25 @@ function artexseo_template_deployment_adapters(): array {
 
 function artexseo_template_batch_evidence(mixed $coverage, array $routes, string $impact, string $code_qa, int $expires, bool $restore): bool {
     if (!is_array($coverage) || !artexseo_bridge_keys($coverage,
-        array('contract_version','candidate_sha256','impact_manifest_sha256','valid_until_ms','batches')) ||
-        $coverage['contract_version'] !== ARTEXSEO_TEMPLATE_BATCH_EVIDENCE_CONTRACT ||
+        array('contract_version','candidate_sha256','impact_manifest_sha256','valid_until_ms','batches'), array('route_limit')) ||
         !artexseo_bridge_hash($coverage['candidate_sha256']) || !artexseo_bridge_hash($impact) ||
         $coverage['impact_manifest_sha256'] !== $impact || !is_int($coverage['valid_until_ms']) ||
         $coverage['valid_until_ms'] <= 0 || (!$restore && $coverage['valid_until_ms'] < $expires) ||
         !is_array($coverage['batches']) || !array_is_list($coverage['batches'])) {
+        return false;
+    }
+    $count = count($routes);
+    if ($coverage['contract_version'] === ARTEXSEO_TEMPLATE_BATCH_EVIDENCE_CONTRACT) {
+        if (array_key_exists('route_limit', $coverage) || $count > ARTEXSEO_TEMPLATE_MAX_BATCHED_ROUTES) {
+            return false;
+        }
+    } elseif ($coverage['contract_version'] === ARTEXSEO_TEMPLATE_LARGE_BATCH_EVIDENCE_CONTRACT) {
+        $limit = $coverage['route_limit'] ?? null;
+        if (!is_int($limit) || $count <= ARTEXSEO_TEMPLATE_MAX_BATCHED_ROUTES ||
+            $count > $limit || $limit > artexseo_template_batch_route_limit()) {
+            return false;
+        }
+    } else {
         return false;
     }
     $groups = array_chunk($routes, ARTEXSEO_TEMPLATE_BATCH_SIZE);
@@ -62,7 +83,7 @@ function artexseo_template_deployment_evidence(mixed $proof, string $check, int 
         !artexseo_bridge_uuid($proof['code_qa_id']) || !artexseo_bridge_uuid($proof['visual_qa_id']) || $proof['code_qa_id'] === $proof['visual_qa_id'] ||
         !is_array($proof['checks']) || !array_is_list($proof['checks']) || count($proof['checks']) > 16 || !in_array($check, $proof['checks'], true) ||
         !is_array($proof['affected_routes']) || !array_is_list($proof['affected_routes']) || !$proof['affected_routes'] ||
-        count($proof['affected_routes']) > ARTEXSEO_TEMPLATE_MAX_BATCHED_ROUTES || !is_array($proof['preview']) || !array_is_list($proof['preview']) ||
+        count($proof['affected_routes']) > artexseo_template_batch_route_limit() || !is_array($proof['preview']) || !array_is_list($proof['preview']) ||
         count($proof['preview']) !== 2 * count($proof['affected_routes'])) {
         return false;
     }

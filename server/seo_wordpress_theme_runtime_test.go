@@ -22,6 +22,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/wordpress"
+	"github.com/Autumn-27/artex/internal/wordpress/templateproof"
 	"github.com/Autumn-27/artex/internal/wordpress/themeartifact"
 	"github.com/Autumn-27/norma/llm"
 )
@@ -274,7 +275,12 @@ FROM seo.template_candidates WHERE site_id=$1 ORDER BY created_at DESC LIMIT 1`,
 		}
 		expected := make(map[string]archivedFrame)
 		rows, err := pg.QueryContext(r.Context(), `SELECT route,width,sha256 FROM seo.template_preview_frames
-WHERE (site_id,task_id,revision)=($1,$2,$3)`, wpFixtureSite, task, revision)
+WHERE (site_id,task_id,revision)=($1,$2,$3)
+UNION ALL
+SELECT frame.route,frame.width,frame.sha256 FROM seo.template_preview_batch_frames frame
+JOIN seo.template_implementation_runs run USING(site_id,task_id)
+WHERE (frame.site_id,frame.task_id,frame.revision)=($1,$2,$3)
+  AND run.record->>'batch_contract'=$4`, wpFixtureSite, task, revision, templateproof.LargeContract)
 		if err != nil {
 			t.Errorf("visual request frame archive: %v", err)
 			http.Error(w, "frame", http.StatusBadRequest)
