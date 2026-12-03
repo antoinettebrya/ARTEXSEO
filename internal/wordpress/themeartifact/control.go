@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
 	"time"
 )
@@ -102,7 +101,7 @@ func (s Store) Handler() http.Handler {
 		switch {
 		case err == nil:
 			_ = json.NewEncoder(w).Encode(receipt)
-		case errors.Is(err, os.ErrNotExist):
+		case errors.Is(err, ErrAbsent):
 			writeControlError(w, http.StatusNotFound, "receipt_absent")
 		case errors.Is(err, ErrConflict):
 			writeControlError(w, http.StatusConflict, "source_changed")

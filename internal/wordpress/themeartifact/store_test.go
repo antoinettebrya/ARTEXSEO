@@ -2,6 +2,7 @@ package themeartifact
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -49,6 +50,26 @@ func TestStorePinsAuthorizedBytesAndReconcilesAtomicPointer(t *testing.T) {
 		t.Fatalf("unreviewed file was signed: %v", err)
 	}
 
+	if _, err := store.Status(artifact.ID); !errors.Is(err, ErrAbsent) {
+		t.Fatalf("reserved operation without an actual send: %v", err)
+	}
+	if _, err := store.PreparePreview(artifact.Source, artifact.Target, artifact.Changes); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(artifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared := Receipt{Operation: artifact.ID, Source: artifact.Source, Target: artifact.Target, Payload: Digest(raw), State: "prepared"}
+	if err := store.locked(func(open *os.Root) error { return saveReceipt(open, prepared) }); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Status(artifact.ID); err != nil || got != prepared {
+		t.Fatalf("restart before switch was not recognized: %+v %v", got, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "current", "index.php")); err != nil || !bytes.Equal(data, old) {
+		t.Fatalf("prepared operation changed the source: %q %v", data, err)
+	}
 	executed, err := store.Apply(artifact, signature, now)
 	if err != nil || executed.State != "applied" {
 		t.Fatalf("apply valid artifact: %+v %v", executed, err)
@@ -75,5 +96,25 @@ func TestStorePinsAuthorizedBytesAndReconcilesAtomicPointer(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(root, "current", "index.php")); err != nil || string(data) != "independent change" {
 		t.Fatalf("independent change was lost: %q %v", data, err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "current", "index.php"), update, 0644); err != nil {
+		t.Fatal(err)
+	}
+	restoring := receipt
+	restoring.State = "restoring"
+	if err := store.locked(func(open *os.Root) error { return saveReceipt(open, restoring) }); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Status(artifact.ID); err != nil || got != restoring {
+		t.Fatalf("restart during restore was not recognized: %+v %v", got, err)
+	}
+	if restored, err := store.Restore(artifact.ID, receipt.Payload); err != nil || restored.State != "restored" {
+		t.Fatalf("restore did not resume: %+v %v", restored, err)
+	}
+	if err := store.locked(func(open *os.Root) error { return saveReceipt(open, restoring) }); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Status(artifact.ID); err != nil || got.State != "restored" {
+		t.Fatalf("status did not settle after restore switch: %+v %v", got, err)
 	}
 }

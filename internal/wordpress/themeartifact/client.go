@@ -85,7 +85,7 @@ func (c ControlClient) call(ctx context.Context, request ControlRequest) (Receip
 		if decoder.Decode(&result) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF ||
 			result.Operation != request.Operation || result.Payload != request.Payload ||
 			!validDigest(result.Source) || !validDigest(result.Target) {
-			return Receipt{}, ErrIdentity
+			return Receipt{}, errors.New("theme deployment worker returned an invalid receipt")
 		}
 		return result, nil
 	case http.StatusNotFound:
@@ -94,6 +94,8 @@ func (c ControlClient) call(ctx context.Context, request ControlRequest) (Receip
 		return result, ErrConflict
 	case http.StatusForbidden:
 		return result, ErrIdentity
+	case http.StatusBadRequest:
+		return result, ErrScope
 	default:
 		return result, errors.New("theme deployment worker did not settle the operation")
 	}

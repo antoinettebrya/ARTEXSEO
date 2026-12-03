@@ -52,6 +52,7 @@ func (s Store) Initialize(source string) error {
 }
 
 func (s Store) Apply(artifact Artifact, proof string, now time.Time) (Receipt, error) {
+	started := time.Now()
 	var receipt Receipt
 	if err := artifact.Authorize(s.Policy, s.Key, now, proof); err != nil {
 		return receipt, err
@@ -62,6 +63,9 @@ func (s Store) Apply(artifact Artifact, proof string, now time.Time) (Receipt, e
 	}
 	payload := Digest(raw)
 	err = s.locked(func(root *os.Root) error {
+		if err := artifact.Authorize(s.Policy, s.Key, now.Add(time.Since(started)), proof); err != nil {
+			return err
+		}
 		existing, err := loadReceipt(root, artifact.ID)
 		if err == nil {
 			if existing.Payload != payload || existing.Source != artifact.Source || existing.Target != artifact.Target {
@@ -130,6 +134,16 @@ func (s Store) Status(id string) (Receipt, error) {
 	err := s.locked(func(root *os.Root) error {
 		var err error
 		receipt, err = loadReceipt(root, id)
+		if errors.Is(err, os.ErrNotExist) {
+			active, err := current(root)
+			if err != nil {
+				return err
+			}
+			if _, err := verifyVersion(root, active); err != nil {
+				return err
+			}
+			return ErrAbsent
+		}
 		if err != nil || receipt.State == "restored" {
 			return err
 		}
@@ -150,6 +164,8 @@ func (s Store) Status(id string) (Receipt, error) {
 			receipt.State = "restored"
 			return saveReceipt(root, receipt)
 		case active == receipt.Source && receipt.State == "prepared":
+			_, err = verifyVersion(root, receipt.Source)
+			return err
 		default:
 			receipt.State = "conflict"
 		}

@@ -67,22 +67,12 @@ func loadConfig(name string) (configuration, []byte, error) {
 }
 
 func serve(ctx context.Context, cfg configuration, key []byte) error {
-	socketDirectory, err := os.Stat(filepath.Dir(cfg.Socket))
+	listener, lock, err := listenThemeSocket(cfg.Socket)
 	if err != nil {
 		return err
 	}
-	if !socketDirectory.IsDir() || socketDirectory.Mode().Perm()&0022 != 0 {
-		return errors.New("theme worker socket directory must be owned and protected")
-	}
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: cfg.Socket, Net: "unix"})
-	if err != nil {
-		return err
-	}
+	defer lock.Close()
 	defer listener.Close()
-	listener.SetUnlinkOnClose(true)
-	if err := os.Chmod(cfg.Socket, 0600); err != nil {
-		return err
-	}
 	worker := themeartifact.Store{Root: cfg.Root, Policy: cfg.Policy, Key: key}
 	server := &http.Server{Handler: worker.Handler(), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 25 * time.Second}
 	shutdown := make(chan error, 1)
@@ -96,6 +86,63 @@ func serve(ctx context.Context, cfg configuration, key []byte) error {
 		return err
 	}
 	return <-shutdown
+}
+
+func listenThemeSocket(socket string) (*net.UnixListener, *os.File, error) {
+	dir, err := os.Lstat(filepath.Dir(socket))
+	if err != nil {
+		return nil, nil, err
+	}
+	owned := func(info os.FileInfo) bool { return int(info.Sys().(*syscall.Stat_t).Uid) == os.Geteuid() }
+	if !dir.IsDir() || !owned(dir) || dir.Mode().Perm()&0022 != 0 {
+		return nil, nil, errors.New("theme worker socket directory must be owned and protected")
+	}
+	lock, err := os.OpenFile(socket+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, nil, err
+	}
+	fail := func(err error) (*net.UnixListener, *os.File, error) {
+		lock.Close()
+		return nil, nil, err
+	}
+	info, err := lock.Stat()
+	if err != nil {
+		return fail(err)
+	}
+	if !info.Mode().IsRegular() || !owned(info) || info.Mode().Perm() != 0600 {
+		return fail(errors.New("theme worker lock must be a private, regular file"))
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fail(fmt.Errorf("theme worker already running or lock unavailable: %w", err))
+	}
+	if existing, err := os.Lstat(socket); err == nil {
+		if existing.Mode().Type() != os.ModeSocket || !owned(existing) {
+			return fail(errors.New("theme worker refuses to replace non-owned socket path"))
+		}
+		conn, err := net.DialTimeout("unix", socket, time.Second)
+		if err == nil {
+			conn.Close()
+			return fail(errors.New("theme worker socket already in use"))
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			return fail(err)
+		}
+		if err := os.Remove(socket); err != nil {
+			return fail(err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fail(err)
+	}
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	if err != nil {
+		return fail(err)
+	}
+	listener.SetUnlinkOnClose(true)
+	if err := os.Chmod(socket, 0600); err != nil {
+		listener.Close()
+		return fail(err)
+	}
+	return listener, lock, nil
 }
 
 func main() {
