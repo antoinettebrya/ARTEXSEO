@@ -296,7 +296,8 @@ func testStructuredImageWorkflowUpdate(t *testing.T, transport http.RoundTripper
 	const target = "/r603-shared-zero/"
 	const frozenVersion = "r603-legacy-body-v1"
 	site := db.SEOSite{ID: wpFixtureSite, Origin: wpFixtureOrigin, Name: "隔离结构化配图", Language: "zh-cn", Pages: []string{"/", target}}
-	f := newSEOImageWorkflowTestForSite(t, seoImageWorkflowCase{count: 1}, site, target)
+	const updatedParagraph = "The new explanation retains the original structure."
+	f := newSEOImageWorkflowTestForSite(t, seoImageWorkflowCase{count: 1, anchorText: updatedParagraph}, site, target)
 	counted := &wpImageWorkflowTransport{base: transport}
 	gateway := &wpReleaseFixtureTransport{base: counted}
 	f.s.seoWordPressTransport = gateway
@@ -423,7 +424,7 @@ VALUES($1,$2,'r603-nested-source',now()-interval '1 minute',$3)`, frozenVersion,
 				}
 				draft := editorialTestDraft(*input.Editorial, false)
 				draft.Title = archive.Title
-				draft.Sections[0].Paragraphs = []string{"The new explanation retains the original structure."}
+				draft.Sections[0].Paragraphs = []string{updatedParagraph}
 				draft = imageEditorialFixture(draft, 1)
 				draft.Images[0].Featured = false
 				raw := imageEditorialWire(t, draft)

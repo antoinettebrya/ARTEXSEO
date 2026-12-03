@@ -41,6 +41,7 @@ type seoImageWorkflowCase struct {
 	unpriced       bool
 	firstGenerate  int
 	firstVisual    int
+	anchorText     string
 }
 
 type seoImageWorkflowTest struct {
@@ -334,6 +335,10 @@ func (f *seoImageWorkflowTest) textProvider(ref db.SEOProfileRef, profile *db.LL
 }
 
 func (f *seoImageWorkflowTest) loopbackProvider(scenario seoImageWorkflowCase) http.HandlerFunc {
+	anchorText := scenario.anchorText
+	if anchorText == "" {
+		anchorText = "The capture describes the topic. Wait... 12x34 -- A & B. 1990--1999 --- Straße."
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		reject := func(format string, args ...any) {
 			f.t.Errorf(format, args...)
@@ -362,7 +367,7 @@ FROM seo.image_attempts a WHERE a.site_id=$1 AND a.id=$2`, f.site.ID, id).
 		w.Header().Set("Content-Type", "application/json")
 		hasAnchor := func(prompt string) bool {
 			return strings.Contains(prompt, `"language":"zh-cn"`) && strings.Contains(prompt, `"heading":"Overview"`) &&
-				strings.Contains(prompt, `"anchor":"slot-2"`) && strings.Contains(prompt, `"target":"The capture describes the topic.`) &&
+				strings.Contains(prompt, `"anchor":"slot-2"`) && strings.Contains(prompt, fmt.Sprintf(`"target":%q`, anchorText)) &&
 				!strings.Contains(prompt, "Review the stored evidence before drawing conclusions.")
 		}
 		switch r.URL.Path {
