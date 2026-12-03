@@ -20,6 +20,7 @@ const (
 	seoTemplatePublicUnavailable seoTemplatePublicResult = iota
 	seoTemplatePublicMismatch
 	seoTemplatePublicMatched
+	seoTemplatePublicRenderFailure
 )
 
 type seoTemplatePublicStyleFrame struct {
@@ -43,7 +44,7 @@ func (s *Server) checkSEOTemplateRender(ctx context.Context, origin, theme, rout
 	render, err := wordpress.ProbeTemplateRender(ctx, origin, route, s.seoWordPressTransport)
 	page := render.Page
 	if err == nil && page.Status == http.StatusInternalServerError && sameSEOAssetPath(page.URL, origin, route) {
-		return seoTemplatePublicMismatch
+		return seoTemplatePublicRenderFailure
 	}
 	if err != nil || page.Status != http.StatusOK {
 		return seoTemplatePublicUnavailable

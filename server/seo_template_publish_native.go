@@ -590,6 +590,14 @@ func (s *Server) checkSEONativeTemplateReadback(ctx context.Context, client word
 		return nativePublicObservation(public)
 	}
 	block := run.Block
+	current, nativeErr := client.ReadBlockTemplatePostcondition(ctx, id, op, receipt, *block)
+	legacy := errors.Is(nativeErr, wordpress.ErrUnsupported)
+	if errors.Is(nativeErr, wordpress.ErrConflict) {
+		return "conflict", "native_object_version_changed"
+	}
+	if nativeErr != nil && !legacy {
+		return "unavailable", "native_object_unavailable"
+	}
 	var target wordpress.BlockTemplatePatch
 	if json.Unmarshal(receipt.Target, &target) != nil || target.PostID <= 0 || target.Kind != block.Kind || target.BlockID != block.BlockID {
 		return "conflict", "receipt_target_changed"
@@ -600,28 +608,41 @@ func (s *Server) checkSEONativeTemplateReadback(ctx context.Context, client word
 	}
 	public := seoTemplatePublicMatched
 	for _, route := range op.Evidence.AffectedRoutes {
-		// A signed discovery read bypasses the ordinary public cache. Verify
-		// the exact native revision before assessing what visitors can see.
+		// Keep the signed route association for successful verification. A
+		// rendering fault can prevent discovery before it reaches its hook.
 		native, err := client.DiscoverActiveTemplate(ctx, id, route)
 		if err != nil || native.Status != "resolved" {
-			return "unavailable", "native_object_unavailable"
+			if !legacy && !restoring && errors.Is(err, wordpress.ErrRemote) &&
+				s.nativeTemplatePublicReadback(ctx, connection, op, route, proof, original[route]) == seoTemplatePublicRenderFailure {
+				public = seoTemplatePublicRenderFailure
+				continue
+			}
+			return "unavailable", "public_template_discovery_unavailable"
 		}
 		source, found := db.FindSEOTemplateBlock(native, block.BlockID)
 		if !found || native.Theme != block.Theme || source.Kind != block.Kind || source.Hash != op.TargetVersion ||
 			source.Revision != receipt.AfterVersion || source.PostID != postID || restoring && source.Origin != block.Origin {
 			return "conflict", "native_object_version_changed"
 		}
-		if _, err := client.ReadBlockTemplateSource(ctx, id, source); err != nil {
-			if errors.Is(err, wordpress.ErrConflict) {
-				return "conflict", "native_object_version_changed"
+		if legacy {
+			if _, err := client.ReadBlockTemplateSource(ctx, id, source); err != nil {
+				if errors.Is(err, wordpress.ErrConflict) {
+					return "conflict", "native_object_version_changed"
+				}
+				return "unavailable", "native_object_unavailable"
 			}
-			return "unavailable", "native_object_unavailable"
+		} else if source.EffectiveHash != current.EffectiveHash {
+			return "conflict", "native_object_version_changed"
 		}
 		switch s.nativeTemplatePublicReadback(ctx, connection, op, route, proof, original[route]) {
 		case seoTemplatePublicUnavailable:
 			return "unavailable", "public_render_unavailable"
+		case seoTemplatePublicRenderFailure:
+			public = seoTemplatePublicRenderFailure
 		case seoTemplatePublicMismatch:
-			public = seoTemplatePublicMismatch
+			if public == seoTemplatePublicMatched {
+				public = seoTemplatePublicMismatch
+			}
 		}
 	}
 	return nativePublicObservation(public)
@@ -657,6 +678,8 @@ func nativePublicObservation(public seoTemplatePublicResult) (string, string) {
 		return "verified", "native_and_public_readback_verified"
 	case seoTemplatePublicMismatch:
 		return "mismatch", "public_render_mismatch"
+	case seoTemplatePublicRenderFailure:
+		return "mismatch", "public_render_failure"
 	default:
 		return "unavailable", "public_render_unavailable"
 	}

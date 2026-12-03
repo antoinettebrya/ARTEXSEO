@@ -117,6 +117,7 @@ if len(sys.argv) > 4 and sys.argv[4] in ("shared-native-block-runtime", "element
     if sys.argv[4] == "shared-native-block-runtime":
         runtime = "TestWordPressNativeBlockSharedRuntime"
         required = {runtime, "TestWordPressTemplateResponsivePublicProof"}
+        required.update(f"{runtime}/{scenario}" for scenario in ("render_500_lost_restore", "render_500_conflict"))
     else:
         runtime = "TestSEOElementorSharedRecovery"
         required = {runtime}

@@ -30,6 +30,20 @@ update_option('page_on_front', $home);
 PHP
 )"
   wp theme activate artex-runtime-block
+  docker exec -i "$prefix-wp" sh -c 'mkdir -p /var/www/html/wp-content/mu-plugins && cat > /var/www/html/wp-content/mu-plugins/artex-block-runtime-fault.php' <<'PHP'
+<?php
+if (wp_get_environment_type() === 'local') {
+    add_action('template_redirect', static function (): void {
+        if (!is_front_page() || get_stylesheet() !== 'artex-runtime-block' || get_option('artex_fixture_block_render_fault') !== '1') {
+            return;
+        }
+        $target = get_block_template('artex-runtime-block//front-page', 'wp_template');
+        if ($target && $target->wp_id > 0) {
+            wp_die('Isolated fixture front-end rendering failure', '', array('response' => 500));
+        }
+    }, -100);
+}
+PHP
   set_bridge_config "define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');
 define('ARTEXSEO_PILOT_USER_ID', $release_user);
 define('ARTEXSEO_BRIDGE_TEMPLATE_DISCOVERY_ENABLED', true);
@@ -44,5 +58,5 @@ define('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_TARGETS', array(
     go_result=$?
   fi
   python3 integrations/wordpress/test/go-results.py "$fixture/shared-native-block-tests.json" "$results" "$go_result" shared-native-block-runtime
-  shared_block_runtime_expected=5
+  shared_block_runtime_expected=8
 fi

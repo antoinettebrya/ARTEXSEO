@@ -15,12 +15,16 @@ function artexseo_block_template_source_read(WP_REST_Request $request): WP_REST_
     $raw_hash = $request->get_param('source_sha256');
     $effective = $request->get_param('effective_sha256');
     $revision = $request->get_param('source_revision');
+    $mode = $request->get_param('mode');
+    $postcondition = $mode === 'postcondition';
     if (!in_array('block_theme', $identity['template_deployment_adapters'] ?? array(), true) ||
+        ($mode !== null && !$postcondition) ||
         !in_array($kind, array('wp_template','wp_template_part'), true) || !is_string($block) || !artexseo_block_template_slug($block) ||
         !is_string($post) || !ctype_digit($post) || (string) (int) $post !== $post ||
-        !artexseo_bridge_hash($raw_hash) || !artexseo_bridge_hash($effective) || !artexseo_bridge_hash($revision) ||
+        !artexseo_bridge_hash($raw_hash) || ($postcondition ? $effective !== '' : !artexseo_bridge_hash($effective)) || !artexseo_bridge_hash($revision) ||
         !artexseo_inventory_valid_proof($nonce, $request->get_param('expires_ms'), $request->get_param('proof'), $identity, $secret,
-            array(ARTEXSEO_BLOCK_TEMPLATE_SOURCE_CONTRACT, 'request'), array($kind, $block, $post, $raw_hash, $effective, $revision))) {
+            array(ARTEXSEO_BLOCK_TEMPLATE_SOURCE_CONTRACT, $postcondition ? 'postcondition' : 'request'),
+            array($kind, $block, $post, $raw_hash, $effective, $revision))) {
         return artexseo_bridge_error('block_template_source_permit', 403);
     }
     $id = (int) $post;
@@ -35,7 +39,10 @@ function artexseo_block_template_source_read(WP_REST_Request $request): WP_REST_
             throw new RuntimeException('storage');
         }
         $source = artexseo_block_template_current($kind, $block, $id);
-        if (!$source || $source['sha256'] !== $raw_hash || $source['effective_sha256'] !== $effective || $source['revision'] !== $revision) {
+        // The deployment revision already incorporates the effective digest.
+        // Receipt-bound callers do not need a separate public discovery read.
+        if (!$source || $source['sha256'] !== $raw_hash || $source['revision'] !== $revision ||
+            (!$postcondition && $source['effective_sha256'] !== $effective)) {
             throw new DomainException('block_template_source_changed');
         }
         if ($id === 0) {
@@ -64,7 +71,7 @@ function artexseo_block_template_source_read(WP_REST_Request $request): WP_REST_
         $theme = wp_get_theme();
         return artexseo_inventory_signed(array('contract_version' => ARTEXSEO_BLOCK_TEMPLATE_SOURCE_CONTRACT, 'kind' => $kind,
             'block_id' => $block, 'post_id' => $id, 'origin' => $source['origin'], 'theme' => $theme->get_stylesheet(),
-            'theme_version' => $theme->get('Version'), 'source_sha256' => $raw_hash, 'effective_sha256' => $effective,
+            'theme_version' => $theme->get('Version'), 'source_sha256' => $raw_hash, 'effective_sha256' => $source['effective_sha256'],
             'source_revision' => $revision, 'value' => $value), 'response', ARTEXSEO_BLOCK_TEMPLATE_SOURCE_CONTRACT, $nonce, $identity, $secret);
     } catch (Throwable $error) {
         $db->rollback();
