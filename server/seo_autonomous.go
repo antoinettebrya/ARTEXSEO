@@ -12,6 +12,7 @@ const autonomousRoute = "/api/seo/v1/sites/{site}/autonomous"
 const seoTopicsRoute = "/api/seo/v1/sites/{site}/topics"
 
 func (s *Server) registerSEOAutonomous(mux *http.ServeMux) {
+	s.registerSEOPageCatalog(mux)
 	mux.HandleFunc("GET "+autonomousRoute, s.getAutonomousWorkspace)
 	mux.HandleFunc("PUT "+autonomousRoute+"/policy", s.saveAutonomousPolicy)
 	mux.HandleFunc("POST "+autonomousRoute+"/tasks", s.createAutonomousTask)
@@ -32,7 +33,8 @@ func (s *Server) registerSEOAutonomous(mux *http.ServeMux) {
 
 func seoAutonomousRoute(pattern string) bool {
 	switch pattern {
-	case "GET " + autonomousRoute, "PUT " + autonomousRoute + "/policy", "POST " + autonomousRoute + "/tasks",
+	case "GET " + seoPageCatalogRoute, "PUT " + seoPageCatalogRoute + "/policy",
+		"GET " + autonomousRoute, "PUT " + autonomousRoute + "/policy", "POST " + autonomousRoute + "/tasks",
 		"GET " + autonomousRoute + "/releases", "PUT " + autonomousRoute + "/release-policy",
 		"POST " + autonomousRoute + "/releases/{release}/revoke", "POST " + autonomousRoute + "/releases/{release}/reconcile",
 		"GET " + autonomousRoute + "/proposals/{proposal}/images/{asset}",

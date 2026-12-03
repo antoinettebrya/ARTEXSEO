@@ -194,3 +194,39 @@ func TestGSCVerifiesPermissionAndURLPrefixScope(t *testing.T) {
 		t.Fatalf("out-of-scope requests reached the provider %d times", checks.Load())
 	}
 }
+
+func TestGSCSiteResearchCoversVerifiedDirectoryAndRejectsSibling(t *testing.T) {
+	const origin = "https://tenant.example.test"
+	property := origin + "/docs/"
+	var sibling atomic.Bool
+	client := gscFixtureClient(t, func(w http.ResponseWriter, req *http.Request) {
+		query := readGSCFixtureQuery(t, req)
+		if slices.Equal(query.Dimensions, []string{"date"}) {
+			fmt.Fprint(w, `{"responseAggregationType":"byProperty","rows":[{"keys":["2025-01-01"]}]}`)
+			return
+		}
+		if query.Filters[0].Filters[0].Expression != "^https://tenant\\.example\\.test/docs/" {
+			t.Errorf("unexpected GSC research scope: %+v", query.Filters)
+		}
+		if len(query.Dimensions) == 2 {
+			fmt.Fprint(w, `{"responseAggregationType":"byPage","rows":[]}`)
+			return
+		}
+		page := origin + "/docs/later-in-catalog/"
+		if sibling.Load() {
+			page = origin + "/docs-private/outside/"
+		}
+		sendSearchFixture(t, w, map[string]any{"responseAggregationType": "byPage", "rows": []any{
+			map[string]any{"keys": []string{page}, "clicks": 2, "impressions": 14, "position": 5},
+		}})
+	}, 4)
+	req := GSCRequest{Property: property, Origin: origin, SiteResearch: true, StartDate: "2025-01-01", EndDate: "2025-01-01"}
+	got, err := client.Search(t.Context(), req)
+	if err != nil || !got.Complete || len(got.URLRows) != 1 || !strings.HasSuffix(got.URLRows[0].Page, "/later-in-catalog/") {
+		t.Fatalf("verified directory research failed: %+v %v", got, err)
+	}
+	sibling.Store(true)
+	if got, err := client.Search(t.Context(), req); err == nil || got.Complete {
+		t.Fatalf("provider returned data outside the verified subdirectory: %+v %v", got, err)
+	}
+}

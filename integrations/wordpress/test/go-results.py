@@ -88,6 +88,15 @@ if len(sys.argv) > 4 and sys.argv[4] == "v3-media":
         "StructuredUpdateRetainsProtectedBodyAndThumbnail",
     ))
 
+if len(sys.argv) > 4 and sys.argv[4] == "v3-managed":
+    required = {"TestWordPressR604ManagedBridge", "TestWordPressR604ManagedWorkflow"}
+    required.update(f"TestWordPressR604ManagedBridge/{case}" for case in (
+        "SignedKeysetInventory", "post", "page", "IncrementalInventory",
+    ))
+    required.update(f"TestWordPressR604ManagedWorkflow/{case}" for case in (
+        "NestedPageTwoUpdatesAndUnchanged", "OrdinaryPage", "StaticHomepage",
+    ))
+
 with report.open("a") as dest:
     def record(status, name):
         print(f"{status} {name}")

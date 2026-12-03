@@ -68,11 +68,12 @@ func NewGSC(credentials GSCCredentials, options HTTPOptions) (*GSCClient, error)
 // An empty path list requests the site's own origin, never other hosts on a
 // domain property. An explicit path list restricts the provider query itself.
 type GSCRequest struct {
-	Property  string   `json:"property"`
-	Origin    string   `json:"origin"`
-	StartDate string   `json:"start_date"`
-	EndDate   string   `json:"end_date"`
-	Paths     []string `json:"paths,omitempty"`
+	SiteResearch bool     `json:"site_research,omitempty"`
+	Property     string   `json:"property"`
+	Origin       string   `json:"origin"`
+	StartDate    string   `json:"start_date"`
+	EndDate      string   `json:"end_date"`
+	Paths        []string `json:"paths,omitempty"`
 }
 
 const (
@@ -341,6 +342,7 @@ func gscDateWithin(day, start, end string) bool {
 }
 
 type gscPageScope struct {
+	prefix     string
 	origin     *url.URL
 	paths      map[string]bool
 	expression string
@@ -385,6 +387,22 @@ func ScopeGSCPaths(property, siteOrigin string, paths []string) ([]string, error
 }
 
 func newGSCPageScope(request GSCRequest) (gscPageScope, error) {
+	if request.SiteResearch {
+		if len(request.Paths) != 0 || ValidateGSCProperty(request.Property, request.Origin) != nil {
+			return gscPageScope{}, &ProviderError{Code: "gsc_property_out_of_scope"}
+		}
+		origin, _ := gscPageURL(request.Origin)
+		base := regexp.QuoteMeta(origin.Scheme + "://" + origin.Host)
+		scope := gscPageScope{origin: origin, expression: "^" + base + "(/|$)"}
+		if property, ok := gscPageURL(request.Property); ok && gscPath(property) != "/" {
+			scope.prefix = gscPath(property)
+			scope.expression = "^" + base + regexp.QuoteMeta(property.EscapedPath())
+			if !strings.HasSuffix(property.EscapedPath(), "/") {
+				scope.expression += "(/|$)"
+			}
+		}
+		return scope, nil
+	}
 	paths, err := ScopeGSCPaths(request.Property, request.Origin, request.Paths)
 	if err != nil {
 		return gscPageScope{}, err
@@ -427,7 +445,7 @@ func inGSCPrefix(page, prefix string) bool {
 
 func (s gscPageScope) allows(value string) bool {
 	page, ok := gscPageURL(value)
-	return ok && sameGSCOrigin(s.origin, page) && (len(s.paths) == 0 || s.paths[gscPath(page)])
+	return ok && sameGSCOrigin(s.origin, page) && inGSCPrefix(gscPath(page), s.prefix) && (len(s.paths) == 0 || s.paths[gscPath(page)])
 }
 
 func (c *GSCClient) pageRows(ctx context.Context, endpoint, token, date string, scope gscPageScope, detail bool) ([]GSCRow, error) {

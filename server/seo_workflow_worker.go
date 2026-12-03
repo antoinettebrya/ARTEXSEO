@@ -114,7 +114,8 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 		return db.SEOWorkflowOutput{}, err
 	}
 	failure := func(code string) (db.SEOWorkflowOutput, error) { return db.SEOWorkflowOutput{Error: code}, nil }
-	if stage.Type == db.SEOReleaseStage || stage.Type == db.SEOMonitorStage || stage.Type == db.SEOImageStage || stage.Type == db.SEOSearchStage {
+	if stage.Type == db.SEOReleaseStage || stage.Type == db.SEOMonitorStage || stage.Type == db.SEOImageStage ||
+		stage.Type == db.SEOSearchStage || stage.Type == db.SEOPageCatalogStage {
 		if e.seoHostStage == nil {
 			return failure("host_stage_unavailable")
 		}
@@ -122,7 +123,7 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 		if stage.Type == db.SEOImageStage || stage.Type == db.SEOReleaseStage && stage.Content.HasImagePlan() {
 			timeout = 12 * time.Minute
 		}
-		if stage.Type == db.SEOSearchStage {
+		if stage.Type == db.SEOSearchStage || stage.Type == db.SEOPageCatalogStage {
 			timeout = 8 * time.Minute
 		}
 		deadline := time.Now().Add(timeout)
@@ -240,7 +241,8 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 			return failure("model_delivery_unknown")
 		case errors.Is(decorated.beginErr, db.ErrSEOWorkflowBudget):
 			return failure("task_budget_exhausted")
-		case errors.Is(decorated.beginErr, db.ErrSEOAutonomousPolicy), errors.Is(decorated.beginErr, db.ErrSEOAutonomousQuota):
+		case errors.Is(decorated.beginErr, db.ErrSEOAutonomousPolicy), errors.Is(decorated.beginErr, db.ErrSEOAutonomousQuota),
+			errors.Is(decorated.beginErr, db.ErrSEOPageUpdateStale):
 			return failure(decorated.beginErr.Error())
 		case errors.Is(decorated.beginErr, db.ErrSEOTopicEvidence), errors.Is(decorated.beginErr, db.ErrSEOTopicScope):
 			return failure(decorated.beginErr.Error())

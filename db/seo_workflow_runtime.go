@@ -315,6 +315,15 @@ FROM seo.task_stages WHERE shared_task_id=$1`, shared).Scan(&charged); err != ni
 		}
 		var now time.Time
 		now, err = reserveSEOContentDispatch(ctx, tx, w, stage, reserve)
+		if errors.Is(err, ErrSEOPageUpdateStale) {
+			if recordErr := recordSEOPageUpdateRecheck(ctx, tx, w.site, w.content.PageUpdate.ID, "managed_evidence_changed"); recordErr != nil {
+				return recordErr
+			}
+			if commitErr := tx.Commit(); commitErr != nil {
+				return commitErr
+			}
+			return err
+		}
 		if err != nil {
 			return err
 		}

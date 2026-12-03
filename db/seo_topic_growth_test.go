@@ -221,6 +221,7 @@ MAX(id::text) FILTER(WHERE stage_type='topic_qa') FROM seo.task_stages WHERE (si
 		{"contested", "market", "1 hour", "topic_target_already_exists"},
 		{"expired", "market", "8 hours", "topic_evidence_expired"},
 		{"stale-source", "pages", "1 hour", "topic_evidence_source_changed"},
+		{"update-existing", "market", "1 hour", ""},
 	} {
 		archive := uuid.NewString()
 		exec(`INSERT INTO seo.search_sync_attempts(id,site_id,task_id,source,revision,kind,fingerprint,claim_hash,requested,state)
@@ -235,6 +236,9 @@ VALUES($1,$2,$3,1,'keyword_suggestions',$4,'ready','{}',now()-$5::interval,'{}')
 		version := SEOTopicVersion{ID: entry.name, PolicyRevision: 1, TaskID: f.seoID, CreatedAt: time.Now(), Language: "zh-cn", Market: "cn",
 			Candidate: SEOTopicCandidate{Keyword: entry.name, Path: "/guides/" + entry.name + "/", EvidenceIDs: []string{archive}},
 			QA:        SEOTopicQA{Outcome: "approved", Recommendation: "create_new"}}
+		if entry.name == "update-existing" {
+			version.QA.Recommendation, version.QA.CoveragePaths = "update_existing", []string{"/news"}
+		}
 		if err := insertSEOTopicVersion(ctx, tx, f.site, version, research, qa, []string{entry.name}); err != nil {
 			t.Fatal(err)
 		}
@@ -267,6 +271,15 @@ VALUES($1,$2,$3,1,'keyword_suggestions',$4,'ready','{}',now()-$5::interval,'{}')
 		if !slices.ContainsFunc(recheck, func(item SEOTopicRecheck) bool { return item.Reason == reason }) {
 			t.Fatalf("missing cause %s in %+v", reason, recheck)
 		}
+	}
+	update := &SEOPageUpdateAdmission{Site: f.site, Path: "/news"}
+	topic := []SEOPageTopicEvidence{{ID: "update-existing", Revision: 1}}
+	if err := requireSEOPageTopicProof(ctx, read, update, 4, topic); err != nil {
+		t.Fatalf("current independent topic approval rejected for the reviewed path: %v", err)
+	}
+	update.Path = "/other/"
+	if err := requireSEOPageTopicProof(ctx, read, update, 4, topic); !errors.Is(err, ErrSEOPageUpdateStale) {
+		t.Fatalf("topic evidence authorized an unreviewed path: %v", err)
 	}
 }
 

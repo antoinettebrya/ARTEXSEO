@@ -9,7 +9,7 @@ import (
 const SEOImageEditorialContract = 5
 
 func IsSEOEditorialContract(version int) bool {
-	return version == SEOContentStageContract || version == SEOImageEditorialContract
+	return version == SEOContentStageContract || version == SEOImageEditorialContract || version == SEOManagedEditorialContract
 }
 
 // SEOImagePolicy is frozen with the existing site release policy. Costs use

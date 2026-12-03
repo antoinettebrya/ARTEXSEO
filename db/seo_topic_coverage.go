@@ -127,6 +127,13 @@ func (d *DB) RankSEOTopicCoverage(ctx context.Context, site string, input *SEOTo
 	}
 	pages := make([][]seoTopicCoverageHit[SEOTopicPage], len(matches))
 	rows, err := d.QueryContext(ctx, `SELECT DISTINCT ON (path) path,title,context,state FROM (
+ SELECT a.path,left(a.title,60) AS title,
+   left(COALESCE(v.record#>>'{content,metadata,description}',v.record#>>'{signals,description}',''),72) AS context,
+   CASE WHEN a.managed_source<>'' THEN 'managed' ELSE 'published' END AS state,0 AS priority
+ FROM seo.page_assets a JOIN seo.cms_connections c ON (c.site_id,c.id)=(a.site_id,a.connection_id)
+ LEFT JOIN seo.page_versions v ON (v.site_id,v.id)=(a.site_id,a.evidence_version)
+ WHERE a.site_id=$1 AND a.asset_state='published' AND c.is_current AND c.status='verified'
+ UNION ALL
  SELECT CASE WHEN left(p.url_key,length(s.origin)+1)=s.origin||'/' THEN substr(p.url_key,length(s.origin)+1) ELSE p.url_key END path,
    left(COALESCE(v.record#>>'{signals,title}',v.record#>>'{content,metadata,title}',''),60) title,
    left(concat_ws(' ',v.record#>>'{signals,heading}',COALESCE(v.record#>>'{signals,description}',v.record#>>'{content,metadata,description}')),72) context,

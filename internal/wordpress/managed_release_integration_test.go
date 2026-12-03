@@ -41,7 +41,7 @@ func TestWordPressR604ManagedBridge(t *testing.T) {
 	if err != nil || id.Inventory != InventoryContract || id.ManagedUpdate != ManagedPublishContract ||
 		!id.AllowsManagedUpdate("post", "/articles/managed-post/", false, true) ||
 		!id.AllowsManagedUpdate("page", "/services/managed-page/", true, true) ||
-		id.AllowsManagedUpdate("page", "/services-old/managed-page/", false, false) {
+		id.AllowsManagedUpdate("post", "/articles-old/managed-post/", false, false) {
 		t.Fatalf("managed identity: %+v %v", id, err)
 	}
 	var seed map[string]int64

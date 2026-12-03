@@ -346,7 +346,8 @@ LEFT JOIN seo.topic_admission_deferrals d ON (d.site_id,d.topic_id,d.topic_revis
 `+seoTopicEvidenceStatusSQL+`
 WHERE v.site_id=$1 AND v.policy_revision=$2 AND o.rule='topic' AND o.state='new'
  AND NOT EXISTS (SELECT 1 FROM seo.topic_admissions a WHERE (a.site_id,a.topic_id)=(v.site_id,v.topic_id))
- AND (d.site_id IS NOT NULL AND d.next_at IS NULL OR v.record#>>'{admission_decision,reason}'='topic_evidence_not_ready'
+ AND (d.site_id IS NOT NULL AND d.next_at IS NULL OR v.record#>>'{admission_decision,reason}' IN
+   ('topic_evidence_not_ready','topic_target_already_exists')
   OR v.recommendation='create_new' AND evidence.reason<>'')
 ORDER BY v.created_at,v.topic_id LIMIT 4`, site, revision)
 	if err != nil {
@@ -745,8 +746,36 @@ WHERE (site_id,id)=($1,$2) AND rule='topic'`, w.site, id).Scan(&state)
 		if err := insertSEOTopicVersion(ctx, tx, w.site, version, research.ID, stage.ID, keys); err != nil {
 			return err
 		}
+		if decision.Outcome == "approved" && decision.Recommendation == "update_existing" {
+			if err := wakeSEOPageTopicChecks(ctx, tx, w.site, version.ID, decision.CoveragePaths); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
+}
+
+func wakeSEOPageTopicChecks(ctx context.Context, tx *sql.Tx, site, topic string, paths []string) error {
+	var revision int
+	err := tx.QueryRowContext(ctx, `SELECT revision FROM seo.optimization_opportunities
+WHERE (site_id,id)=($1,$2) AND rule='topic' AND state='new'`, site, topic).Scan(&revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := requireTopicEvidenceFresh(ctx, tx, site, topic, revision); err != nil {
+		if errors.Is(err, ErrSEOTopicEvidence) {
+			return nil
+		}
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE seo.page_assets a SET next_due_at=LEAST(a.next_due_at,clock_timestamp())
+FROM seo.cms_connections c
+WHERE (a.site_id,a.connection_id)=(c.site_id,c.id) AND c.is_current AND c.status='verified'
+ AND a.site_id=$1 AND a.path=ANY($2::text[]) AND a.asset_state='published' AND a.managed_source<>''`, site, paths)
+	return err
 }
 
 func validateSEOTopicAdmissionEvidence(candidate SEOTopicCandidate, qa SEOTopicQA, topic *SEOTopicInput, now time.Time) SEOTopicQA {

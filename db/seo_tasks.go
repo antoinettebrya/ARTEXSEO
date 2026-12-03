@@ -114,18 +114,18 @@ func (d *DB) CreateSEOSharedTask(ctx context.Context, request SEOTaskRequest, ke
 	if request.Content != nil {
 		return "", nil, ErrSEOBridgeDenied
 	}
-	return d.createSEOSharedTask(ctx, request, key, "", "", nil, nil, nil, nil)
+	return d.createSEOSharedTask(ctx, request, key, "", "", nil, nil, nil, nil, nil, nil)
 }
 
 func (d *DB) CreateSEOAutonomousTask(ctx context.Context, request SEOTaskRequest, key, account, session string) (string, *Task, error) {
 	if request.Content == nil || request.Kind != SEOWorkflowKind || account == "" {
 		return "", nil, ErrSEOBridgeDenied
 	}
-	return d.createSEOSharedTask(ctx, request, key, account, session, nil, nil, nil, nil)
+	return d.createSEOSharedTask(ctx, request, key, account, session, nil, nil, nil, nil, nil, nil)
 }
 
 func (d *DB) createSEOSharedTask(ctx context.Context, request SEOTaskRequest, key, account, session string, monitor *SEOReleaseMonitorSchedule,
-	refresh *SEOSourceRecapture, search *SEOSearchTrigger, topic *SEOTopicAdmissionRequest) (string, *Task, error) {
+	refresh *SEOSourceRecapture, search *SEOSearchTrigger, topic *SEOTopicAdmissionRequest, catalog *SEOPageCatalogRequest, update *SEOPageUpdateRequest) (string, *Task, error) {
 	request.Goal = strings.TrimSpace(request.Goal)
 	if request.Kind == "" {
 		request.Kind = "analysis"
@@ -163,7 +163,7 @@ FROM seo.sites WHERE id=$1 FOR UPDATE`, request.SiteID).Scan(&status, &origin, &
 	if err != nil {
 		return "", nil, err
 	}
-	if request.Content != nil && monitor == nil && refresh == nil && topic == nil || search != nil && !search.Automatic {
+	if request.Content != nil && monitor == nil && refresh == nil && topic == nil && update == nil || search != nil && !search.Automatic {
 		auth := SEOBridgeTx{q: tx, ctx: ctx, Site: SEOConsoleSite{ID: request.SiteID}}
 		owner, err := auth.Member(account, session)
 		if err != nil {
@@ -227,8 +227,16 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 			return "", nil, err
 		}
 	}
+	var pageAdmission *SEOPageUpdateAdmission
+	if update != nil {
+		pageAdmission, err = prepareSEOPageUpdate(ctx, tx, profile, *update)
+		if err != nil {
+			return "", nil, err
+		}
+	}
 	for _, page := range paths {
 		if !slices.Contains(site.Pages, page) && (topicAdmission == nil || page != topicAdmission.Path) &&
+			(pageAdmission == nil || page != pageAdmission.Path) &&
 			(monitor == nil || monitor.Replan || page != monitor.Path) {
 			return "", nil, ErrSEOTaskInput
 		}
@@ -236,6 +244,15 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 
 	if monitor != nil {
 		if err := verifySEOMonitorAdmission(ctx, tx, monitor, profile); err != nil {
+			return "", nil, err
+		}
+	}
+	var pageWork SEOPageCatalogWork
+	var pagePolicyRevision int
+	if catalog != nil {
+		auth := SEOBridgeTx{q: tx, ctx: ctx, Site: SEOConsoleSite{ID: site.ID, Origin: site.Origin, Status: status}}
+		pageWork, pagePolicyRevision, err = auth.prepareSEOPageCatalog(catalog)
+		if err != nil {
 			return "", nil, err
 		}
 	}
@@ -255,7 +272,7 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 		search.TopicSeeds, search.RequiredEvidence = growth.Settings.Seeds, growth.Settings.RequiredEvidence
 		search.TopicEvidenceMaxAgeHours = growth.Settings.EvidenceMaxAgeHours
 	}
-	if request.Kind == SEOWorkflowKind {
+	if request.Kind == SEOWorkflowKind && catalog == nil {
 		searchItems, err = buildSEOSearchItems(ctx, tx, site, paths, search, monitor)
 		if err != nil {
 			return "", nil, err
@@ -272,7 +289,10 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 	var content *SEOContentRun
 	var workflowRevision, timeout int
 	description, summary := "SEO plan", "Prepare a read-only SEO plan"
-	if search != nil {
+	if catalog != nil {
+		workflowRevision, timeout, workflowJSON = 1, 900, []byte("{}")
+		description, summary = "SEO 页面目录", "采集页面目录和检查页面证据"
+	} else if search != nil {
 		workflowRevision, timeout, workflowJSON = 1, 1800, []byte("{}")
 		description, summary = "SEO 搜索数据同步", "采集和冻结站点搜索证据"
 		if growth != nil {
@@ -287,7 +307,7 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 		description, summary = "SEO release monitoring", "Check the published page and its current WordPress revision"
 	} else if request.Kind == SEOWorkflowKind {
 		if request.Content != nil {
-			content, err = admitSEOContent(ctx, tx, profile, paths, *request.Content, topicAdmission)
+			content, err = admitSEOContentBound(ctx, tx, profile, paths, *request.Content, topicAdmission, pageAdmission)
 			if err != nil {
 				return "", nil, err
 			}
@@ -356,9 +376,28 @@ VALUES ($1,$2,$3,$10,'queued',1,now(),now(),
 	if err != nil {
 		return "", nil, err
 	}
+	if catalog != nil {
+		auth := SEOBridgeTx{q: tx, ctx: ctx, Site: SEOConsoleSite{ID: site.ID}}
+		if err := auth.saveSEOPageCatalogRun(id, pageWork, pagePolicyRevision); err != nil {
+			return "", nil, err
+		}
+		spec := workflowSystemStage(SEOPageCatalogStage, SEOTechnicalRole, summary, paths, 1, nil)
+		spec.ContractVersion, spec.TokenBudget = seoHostStageContract, 0
+		if err := insertSEOWorkflowStage(ctx, tx, request.SiteID, id, shared.ID, shared.ExplorationID, intentID,
+			SEOPageCatalogStage, 1, 1, spec, SEOModelSnapshot{}); err != nil {
+			return "", nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", nil, err
+		}
+		return id, shared, nil
+	}
 	if request.Kind == SEOWorkflowKind {
 		if content != nil {
 			if err := saveSEOTopicAdmission(ctx, tx, request.SiteID, id, topicAdmission); err != nil {
+				return "", nil, err
+			}
+			if err := saveSEOPageUpdate(ctx, tx, id, pageAdmission); err != nil {
 				return "", nil, err
 			}
 			if err := saveSEOContentRun(ctx, tx, id, content); err != nil {

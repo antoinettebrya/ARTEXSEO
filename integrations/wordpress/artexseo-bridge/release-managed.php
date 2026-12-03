@@ -22,7 +22,7 @@ function artexseo_release_managed_rules(): array {
     }
     $rules = array();
     foreach ($configured as $rule) {
-        if (!is_array($rule) || !artexseo_bridge_keys($rule, array('object_type','prefix','fields')) ||
+        if (!is_array($rule) || !artexseo_bridge_keys($rule, array('object_type','prefix','fields'), array('static_home')) ||
             !in_array($rule['object_type'], array('post','page'), true) || !is_string($rule['prefix']) ||
             strlen($rule['prefix']) > 159 || !str_ends_with($rule['prefix'], '/') ||
             ($rule['prefix'] !== '/' && !artexseo_release_path_format($rule['prefix'])) || !is_array($rule['fields']) ||
@@ -32,8 +32,15 @@ function artexseo_release_managed_rules(): array {
             !wp_revisions_enabled((object) array('post_type' => $rule['object_type']))) {
             return array();
         }
+        if (array_key_exists('static_home', $rule) && (!is_bool($rule['static_home']) || $rule['static_home'] &&
+            ($rule['object_type'] !== 'page' || $rule['prefix'] !== '/' || !artexseo_release_managed_home_storage()))) {
+            return array();
+        }
         sort($rule['fields']);
         $normalized = array('object_type' => $rule['object_type'], 'prefix' => $rule['prefix'], 'fields' => $rule['fields']);
+        if (!empty($rule['static_home'])) {
+            $normalized['static_home'] = true;
+        }
         if (in_array($normalized, $rules, true)) {
             return array();
         }
@@ -46,23 +53,37 @@ function artexseo_release_managed_proof(array $identity): array {
     $proof = isset($identity['inventory_contract']) ? array(ARTEXSEO_INVENTORY_CONTRACT) : array();
     if (isset($identity['managed_update_contract'])) {
         $rules = array_map(static fn(array $rule): string => $rule['object_type'] . '|' . $rule['prefix'] . '|' .
-            implode(':', $rule['fields']), $identity['managed_update_rules']);
+            implode(':', $rule['fields']) . (!empty($rule['static_home']) ? '|static-home' : ''), $identity['managed_update_rules']);
         array_push($proof, ARTEXSEO_MANAGED_PUBLISH_CONTRACT, ARTEXSEO_MANAGED_BODY_CONTRACT, implode(',', $rules));
     }
     return $proof;
 }
 
 function artexseo_release_managed_authorized(array $identity, mixed $kind, string $path, bool $title = false, bool $body = false): bool {
-    if (!artexseo_release_path_format($path)) {
+    if (!artexseo_release_managed_path_format($kind, $path)) {
         return false;
     }
     foreach ($identity['managed_update_rules'] ?? array() as $rule) {
-        if ($rule['object_type'] === $kind && str_starts_with($path, $rule['prefix']) && strlen($path) > strlen($rule['prefix']) &&
+        $matches = !empty($rule['static_home']) ? $path === '/' :
+            str_starts_with($path, $rule['prefix']) && strlen($path) > strlen($rule['prefix']);
+        if ($rule['object_type'] === $kind && $matches &&
             (!$title || in_array('title', $rule['fields'], true)) && (!$body || in_array('content', $rule['fields'], true))) {
             return true;
         }
     }
     return false;
+}
+
+function artexseo_release_managed_path_format(mixed $kind, string $path): bool {
+    return in_array($kind, array('post','page'), true) &&
+        (artexseo_release_path_format($path) || $kind === 'page' && $path === '/');
+}
+
+function artexseo_release_managed_home_storage(): bool {
+    global $wpdb;
+    $engine = $wpdb->get_var($wpdb->prepare(
+        'SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s', $wpdb->options));
+    return is_string($engine) && strtolower($engine) === 'innodb';
 }
 
 function artexseo_inventory_path(string $url, string $origin): string {
@@ -75,8 +96,8 @@ function artexseo_inventory_path(string $url, string $origin): string {
     return str_starts_with($path, '/') && preg_match('#[\x00-\x1f\x7f]#', $path) === 0 && preg_match('//u', $path) === 1 ? $path : '';
 }
 
-// Recompute the native path from locked rows. Filtered/custom permalinks and
-// front pages are catalogued without acquiring write authority.
+// Resolve the native path from trusted rows and lock routing options for
+// writes. A managed homepage is only the page currently assigned by WordPress.
 function artexseo_release_managed_path(mysqli $db, array $row, bool $lock): string {
     global $wpdb;
     if ($row['post_status'] !== 'publish' || $row['post_password'] !== '' || $row['post_name'] === '') {
@@ -86,8 +107,26 @@ function artexseo_release_managed_path(mysqli $db, array $row, bool $lock): stri
         $path = artexseo_release_permalink();
         return $path === '' || (int) $row['post_parent'] !== 0 ? '' : str_replace('%postname%', $row['post_name'], $path);
     }
-    if ($row['post_type'] !== 'page' || get_option('permalink_structure') === '' || (int) $row['ID'] === (int) get_option('page_on_front') ||
-        (int) $row['ID'] === (int) get_option('page_for_posts')) {
+    if ($row['post_type'] !== 'page') {
+        return '';
+    }
+    $options = array();
+    $routing = artexseo_bridge_query($db, "SELECT option_name,option_value FROM $wpdb->options
+        WHERE option_name IN ('show_on_front','page_on_front','page_for_posts','permalink_structure')
+        ORDER BY option_name" . ($lock ? ' FOR UPDATE' : ''));
+    while ($option = $routing->fetch_assoc()) {
+        $options[$option['option_name']] = $option['option_value'];
+    }
+    $routing->free();
+    if (($options['show_on_front'] ?? '') === 'page') {
+        if ((int) $row['ID'] === (int) ($options['page_for_posts'] ?? 0)) {
+            return '';
+        }
+        if ((int) $row['ID'] === (int) ($options['page_on_front'] ?? 0)) {
+            return '/';
+        }
+    }
+    if (($options['permalink_structure'] ?? '') === '') {
         return '';
     }
     $names = array($row['post_name']);
@@ -181,7 +220,7 @@ function artexseo_release_inventory(WP_REST_Request $request): WP_REST_Response|
             }
             $format = has_blocks($row['post_content']) ? 'gutenberg' : 'classic';
             $capability = 'scope_excluded';
-            if (!artexseo_release_path_format($path) || $path !== artexseo_release_managed_path($db, $row, false)) {
+            if (!artexseo_release_managed_path_format($row['post_type'], $path) || $path !== artexseo_release_managed_path($db, $row, false)) {
                 $capability = 'unsupported_permalink';
             } elseif (artexseo_release_managed_authorized($identity, $row['post_type'], $path)) {
                 $capability = $featured === null ? 'unsupported_thumbnail' :
@@ -211,7 +250,7 @@ function artexseo_release_managed_object(WP_REST_Request $request): WP_REST_Resp
     $id = (int) $request['id'];
     $kind = $request->get_param('kind');
     $path = $request->get_param('path');
-    if (!in_array($kind, array('post','page'), true) || !is_string($path) || !artexseo_release_path_format($path) ||
+    if (!is_string($path) || !artexseo_release_managed_path_format($kind, $path) ||
         (!isset($identity['inventory_contract']) && !artexseo_release_managed_authorized($identity, $kind, $path)) ||
         !artexseo_inventory_valid_proof($nonce, $request->get_param('expires_ms'), $request->get_param('proof'), $identity, $secret,
             array(ARTEXSEO_MANAGED_PUBLISH_CONTRACT, 'read'), array($kind, $id, $path))) {
@@ -229,7 +268,8 @@ function artexseo_release_managed_object(WP_REST_Request $request): WP_REST_Resp
         $row = artexseo_bridge_row($db, $wpdb->prepare("SELECT * FROM $wpdb->posts WHERE ID=%d", $id));
         $url = $row ? (get_permalink($id) ?: '') : '';
         if (!$row || $row['post_type'] !== $kind || $row['post_status'] !== 'publish' || $row['post_password'] !== '' ||
-            artexseo_inventory_path($url, $identity['origin']) !== $path) {
+            artexseo_inventory_path($url, $identity['origin']) !== $path ||
+            ($path === '/' && artexseo_release_managed_path($db, $row, false) !== '/')) {
             $db->rollback();
             return artexseo_bridge_error('target_absent', 404);
         }

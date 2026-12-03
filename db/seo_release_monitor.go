@@ -180,7 +180,7 @@ func (d *DB) CreateReleaseMonitorTask(ctx context.Context, s SEOReleaseMonitorSc
 		request.Goal = "Research a sustained decline in the page's recorded search impressions and clicks. Use verified evidence to propose and review a body-only update."
 		request.Content = &SEOContentRequest{Mode: "update", TargetPath: s.Path}
 	}
-	_, task, err := d.createSEOSharedTask(ctx, request, key, "", "", &s, nil, nil, nil)
+	_, task, err := d.createSEOSharedTask(ctx, request, key, "", "", &s, nil, nil, nil, nil, nil)
 	return task, err
 }
 
@@ -337,10 +337,14 @@ func (x *SEOBridgeTx) archiveMonitorPage(s SEOReleaseMonitor, content *SEOOrigin
 }
 
 func wordpressPageContent(content *SEOOriginalContent) map[string]any {
-	return map[string]any{"status": "complete", "truncated": false, "blocks": content.Blocks,
+	projection := map[string]any{"status": "complete", "truncated": false, "blocks": content.Blocks,
 		"wordpress_body_sha256": content.WordPressBodyHash, "wordpress_edit_mode": content.WordPressEditMode,
 		"protected_blocks": content.ProtectedBlocks,
 		"metadata":         map[string]string{"title": content.Title, "description": content.Description}}
+	if content.ManagedBody != nil {
+		projection["managed_body"] = content.ManagedBody
+	}
+	return projection
 }
 
 func (x *SEOBridgeTx) archiveWordPressPage(path string, at time.Time, capture map[string]any) (string, string, error) {

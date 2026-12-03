@@ -20,23 +20,30 @@ const (
 )
 
 type ManagedUpdateRule struct {
-	Kind   string   `json:"object_type"`
-	Prefix string   `json:"prefix"`
-	Fields []string `json:"fields"`
+	Kind       string   `json:"object_type"`
+	Prefix     string   `json:"prefix"`
+	Fields     []string `json:"fields"`
+	StaticHome bool     `json:"static_home,omitempty"`
 }
 
 func validManagedKind(kind string) bool { return kind == "post" || kind == "page" }
 
+func ValidManagedReleasePath(kind, path string) bool {
+	return validManagedKind(kind) && (ValidReleasePath(path) || kind == "page" && path == "/")
+}
+
 func (r ManagedUpdateRule) valid() bool {
 	return validManagedKind(r.Kind) && strings.HasSuffix(r.Prefix, "/") && len(r.Prefix) <= 159 &&
 		(r.Prefix == "/" || ValidReleasePath(r.Prefix)) &&
+		(!r.StaticHome || r.Kind == "page" && r.Prefix == "/") &&
 		(slices.Equal(r.Fields, []string{"title"}) || slices.Equal(r.Fields, []string{"content"}) ||
 			slices.Equal(r.Fields, []string{"content", "title"}))
 }
 
 func (i ReleaseIdentity) AllowsManagedUpdate(kind, path string, titleChanged, bodyChanged bool) bool {
-	return i.ManagedUpdate == ManagedPublishContract && ValidReleasePath(path) && slices.ContainsFunc(i.ManagedRules, func(rule ManagedUpdateRule) bool {
-		return rule.valid() && rule.Kind == kind && strings.HasPrefix(path, rule.Prefix) && len(path) > len(rule.Prefix) &&
+	return i.ManagedUpdate == ManagedPublishContract && ValidManagedReleasePath(kind, path) && slices.ContainsFunc(i.ManagedRules, func(rule ManagedUpdateRule) bool {
+		matches := rule.StaticHome && path == "/" || !rule.StaticHome && strings.HasPrefix(path, rule.Prefix) && len(path) > len(rule.Prefix)
+		return rule.valid() && rule.Kind == kind && matches &&
 			(!titleChanged || slices.Contains(rule.Fields, "title")) && (!bodyChanged || slices.Contains(rule.Fields, "content"))
 	})
 }
@@ -59,6 +66,9 @@ func (i ReleaseIdentity) managedProof() ([]string, bool) {
 	rules := make([]string, 0, len(i.ManagedRules))
 	for _, rule := range i.ManagedRules {
 		encoded := rule.Kind + "|" + rule.Prefix + "|" + strings.Join(rule.Fields, ":")
+		if rule.StaticHome {
+			encoded += "|static-home"
+		}
 		if !rule.valid() || slices.Contains(rules, encoded) {
 			return nil, false
 		}
@@ -72,7 +82,7 @@ func (i ReleaseIdentity) managedProof() ([]string, bool) {
 func (c Connector) ReadManagedReleaseObject(ctx context.Context, id ReleaseIdentity, kind string, objectID int64, path string) (ReleaseObject, error) {
 	var out ReleaseObject
 	if id.Site != c.site || id.Origin != c.origin || !ValidID(id.Remote) || !ValidHash(id.Revision) ||
-		objectID <= 0 || !validManagedKind(kind) || !ValidReleasePath(path) ||
+		objectID <= 0 || !ValidManagedReleasePath(kind, path) ||
 		id.Inventory != InventoryContract && !id.AllowsManagedUpdate(kind, path, false, false) {
 		return out, ErrInvalid
 	}

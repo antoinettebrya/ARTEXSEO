@@ -8,59 +8,27 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-func (s *Server) scheduleSEOTopicDiscovery(ctx context.Context) {
-	if s.engine.seoPlanProvider == nil {
-		return
+func (s *Server) startSEOTopicCandidate(ctx context.Context, candidate db.SEOTopicAdmissionRequest) bool {
+	_, err := s.admitSEOTopic(ctx, candidate)
+	if err == nil {
+		return true
 	}
-	query, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	due, err := s.m.pg.DueSEOTopicDiscoverySites(query)
-	if err != nil {
-		return
+	now := time.Now().UTC()
+	reason, delay := "bridge_create_scope_unavailable", 15*time.Minute
+	switch {
+	case errors.Is(err, db.ErrSEOTaskBusy):
+		return false
+	case errors.Is(err, db.ErrSEOAutonomousQuota):
+		reason, delay = "topic_quota", time.Hour
+	case errors.Is(err, db.ErrSEOTopicPath), errors.Is(err, db.ErrSEOTopicEvidence):
+		_ = s.m.pg.DeferSEOTopic(ctx, candidate, err.Error(), nil)
+		return false
+	case errors.Is(err, db.ErrSEOTopicScope) || errors.Is(err, db.ErrSEOAutonomousPolicy):
+		reason, delay = "topic_creation_scope_changed", time.Hour
 	}
-	for _, site := range due {
-		if _, task, err := s.admitSEOSearchTask(query, site.Site, site.Key, "", "",
-			db.SEOSearchTrigger{Automatic: true, TopicDiscovery: true}); err == nil && task != nil {
-			go s.reconcileConcurrency()
-		}
-	}
-}
-
-func (s *Server) scheduleSEOTopicAdmissions(ctx context.Context) {
-	if s.engine.seoPlanProvider == nil {
-		return
-	}
-	query, cancel := context.WithTimeout(ctx, 7*time.Second)
-	defer cancel()
-	due, err := s.m.pg.DueSEOTopicAdmissions(query)
-	if err != nil {
-		return
-	}
-	for _, candidate := range due {
-		_, err := s.admitSEOTopic(query, candidate)
-		if err == nil {
-			continue
-		}
-		now := time.Now().UTC()
-		reason, delay := "bridge_create_scope_unavailable", 15*time.Minute
-		switch {
-		case errors.Is(err, db.ErrSEOTaskBusy):
-			reason, delay = "site_busy", time.Minute
-		case errors.Is(err, db.ErrSEOAutonomousQuota):
-			reason, delay = "topic_quota", time.Hour
-		case errors.Is(err, db.ErrSEOTopicPath):
-			reason = err.Error()
-			_ = s.m.pg.DeferSEOTopic(query, candidate, reason, nil)
-			continue
-		case errors.Is(err, db.ErrSEOTopicEvidence):
-			_ = s.m.pg.DeferSEOTopic(query, candidate, err.Error(), nil)
-			continue
-		case errors.Is(err, db.ErrSEOTopicScope) || errors.Is(err, db.ErrSEOAutonomousPolicy):
-			reason, delay = "topic_creation_scope_changed", time.Hour
-		}
-		next := now.Add(delay)
-		_ = s.m.pg.DeferSEOTopic(query, candidate, reason, &next)
-	}
+	next := now.Add(delay)
+	_ = s.m.pg.DeferSEOTopic(ctx, candidate, reason, &next)
+	return false
 }
 
 func (s *Server) admitSEOTopic(ctx context.Context, req db.SEOTopicAdmissionRequest) (string, error) {

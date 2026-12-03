@@ -25,18 +25,19 @@ type SEOSearchTrigger struct {
 }
 
 type SEOSearchItem struct {
-	Source      string   `json:"source"`
-	Revision    int      `json:"connection_revision"`
-	Kind        string   `json:"kind"`
-	Origin      string   `json:"origin"`
-	StartDate   string   `json:"start_date,omitempty"`
-	EndDate     string   `json:"end_date,omitempty"`
-	Paths       []string `json:"paths,omitempty"`
-	ScopeReason string   `json:"scope_reason,omitempty"`
-	Terms       []string `json:"terms,omitempty"`
-	Fingerprint string   `json:"fingerprint"`
-	Required    bool     `json:"required,omitempty"`
-	FreshHours  int      `json:"fresh_hours"`
+	Source       string   `json:"source"`
+	Revision     int      `json:"connection_revision"`
+	Kind         string   `json:"kind"`
+	Origin       string   `json:"origin"`
+	StartDate    string   `json:"start_date,omitempty"`
+	EndDate      string   `json:"end_date,omitempty"`
+	Paths        []string `json:"paths,omitempty"`
+	ScopeReason  string   `json:"scope_reason,omitempty"`
+	SiteResearch bool     `json:"site_research,omitempty"`
+	Terms        []string `json:"terms,omitempty"`
+	Fingerprint  string   `json:"fingerprint"`
+	Required     bool     `json:"required,omitempty"`
+	FreshHours   int      `json:"fresh_hours"`
 }
 
 type SEOSearchArchive struct {
@@ -167,6 +168,35 @@ func buildSEOSearchItems(ctx context.Context, tx *sql.Tx, site SEOSite, paths []
 				requestedPaths = []string{monitor.Path}
 			}
 			base.Kind = "search_analytics"
+			fullMetrics := false
+			if scheduled {
+				p, err := readSEOPagePolicy(ctx, tx, site.ID)
+				if err != nil {
+					return nil, err
+				}
+				if p != nil && p.Settings.Enabled {
+					err = requireSEOPagePolicyOwner(ctx, tx, p)
+					if err != nil && !errors.Is(err, ErrSEOReleaseAuthority) {
+						return nil, err
+					}
+					fullMetrics = err == nil
+				}
+			}
+			if fullMetrics || trigger != nil && trigger.TopicDiscovery {
+				base.SiteResearch = true
+				base.StartDate, base.EndDate = start, end
+				if err := add(base); err != nil {
+					return nil, err
+				}
+				if fullMetrics {
+					base.StartDate = finalDay.AddDate(0, 0, -13).Format(time.DateOnly)
+					base.EndDate = finalDay.AddDate(0, 0, -7).Format(time.DateOnly)
+					if err := add(base); err != nil {
+						return nil, err
+					}
+				}
+				continue
+			}
 			base.Paths, err = searchsync.ScopeGSCPaths(source.Settings.Property, site.Origin, requestedPaths)
 			if err != nil {
 				var scopeErr *searchsync.ProviderError
@@ -316,7 +346,7 @@ func (d *DB) CreateSEOSearchTask(ctx context.Context, site, key, account, sessio
 		return "", nil, ErrSEOTaskInput
 	}
 	request := SEOTaskRequest{SiteID: site, Kind: SEOWorkflowKind, Goal: "同步站点搜索证据"}
-	return d.createSEOSharedTask(ctx, request, key, account, session, nil, nil, &trigger, nil)
+	return d.createSEOSharedTask(ctx, request, key, account, session, nil, nil, &trigger, nil, nil, nil)
 }
 
 type SEOSearchDueSite struct {

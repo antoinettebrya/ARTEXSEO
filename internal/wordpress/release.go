@@ -220,7 +220,8 @@ func (c Connector) SendRelease(ctx context.Context, command ReleaseCommand, raw 
 	}{g.ID, fence, start, end, digest, string(raw), signature(c.key, PublishContract, g.ID, g.Site, g.Remote, fence,
 		strconv.FormatInt(start, 10), strconv.FormatInt(end, 10), digest)})
 	managed := command.Contract == ManagedPublishContract
-	if err != nil || g.Site != c.site || g.Revoked != nil || !ValidReleasePath(command.Path) || command.Fields.Hash() != g.After ||
+	pathAllowed := !managed && ValidReleasePath(command.Path) || managed && ValidManagedReleasePath(g.ObjectType, command.Path)
+	if err != nil || g.Site != c.site || g.Revoked != nil || !pathAllowed || command.Fields.Hash() != g.After ||
 		g.Admission != "" && (!ValidID(g.Admission) || g.Action != StageDraft && g.Action != PublishDraft) ||
 		managed != (g.PageAdmission != "") || managed && (!ValidID(g.PageAdmission) || !validManagedKind(g.ObjectType) ||
 		g.Admission != "" || g.Action != UpdateReleased && g.Action != RestoreRelease || command.Fields.FeaturedMedia == nil ||

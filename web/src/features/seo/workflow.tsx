@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { t } from "@/i18n";
 
+import { pageCatalogStateLabel } from "./page-catalog";
 import { WorkflowArtifacts, type WorkflowArtifact } from "./workflow-artifacts";
 import { stageColumns } from "./workflow-graph";
 
@@ -19,6 +20,11 @@ interface Result {
   summary?: string;
   status?: string;
   reason?: string;
+  kind?: string;
+  count?: number;
+  pagination_complete?: boolean;
+  checks?: Record<string, number>;
+  checked_pages?: { path: string; status: string; reason?: string }[];
   objectives?: string[];
   roles?: string[];
   observations?: { path: string; text: string; evidence_ids: string[] }[];
@@ -61,6 +67,18 @@ export interface Workflow {
 }
 
 function ResultText({ result }: { result: Result }) {
+  if (result.kind === "inventory") {
+    return <p className="text-sm">{result.reason ? pageCatalogStateLabel(result.reason) :
+      `已归档 ${result.count ?? 0} 个 WordPress 对象 · ${result.pagination_complete ? "本轮枚举结束" : "仍有下一批"}`}</p>;
+  }
+  if (result.kind === "check" && result.checks) {
+    return <div className="space-y-2 text-sm">
+      <p>{Object.entries(result.checks).map(([state, count]) => `${pageCatalogStateLabel(state)} ${count}`).join(" · ")}</p>
+      {result.checked_pages?.map((page) => <p className="break-all" key={page.path}>
+        <code>{page.path}</code> · {pageCatalogStateLabel(page.reason || (page.status === "checked" ? "checked_page" : page.status))}
+      </p>)}
+    </div>;
+  }
   return (
     <div className="space-y-3 text-sm">
       {result.status && <p>{t(result.status)}{result.reason && <> · {t(result.reason)}</>}</p>}

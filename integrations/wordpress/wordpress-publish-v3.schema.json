@@ -10,6 +10,12 @@
     "fields",
     "body"
   ],
+  "if": {
+    "properties": {"path": {"const": "/"}}
+  },
+  "then": {
+    "properties": {"grant": {"properties": {"remote_object_type": {"const": "page"}}}}
+  },
   "properties": {
     "contract_version": {
       "const": "WordPressPublish@3"
@@ -17,7 +23,7 @@
     "path": {
       "type": "string",
       "maxLength": 161,
-      "pattern": "^/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?:/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?)*/?(?![\\s\\S])"
+      "pattern": "^/(?:[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?:/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?)*/?)?(?![\\s\\S])"
     },
     "grant": {
       "$ref": "#/$defs/grant"

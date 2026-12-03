@@ -146,7 +146,7 @@ func (d *DB) CreateSEOTopicTask(ctx context.Context, req SEOTopicAdmissionReques
 	}
 	task := SEOTaskRequest{SiteID: req.Site, Kind: SEOWorkflowKind, Goal: "研究并制作已准入主题。主题：" + req.Title,
 		Paths: []string{"/", req.Path}, Content: &SEOContentRequest{Mode: "create", TargetPath: req.Path, Language: req.Language}}
-	return d.createSEOSharedTask(ctx, task, req.Topic, "", "", nil, nil, nil, &req)
+	return d.createSEOSharedTask(ctx, task, req.Topic, "", "", nil, nil, nil, &req, nil, nil)
 }
 
 func prepareSEOTopicAdmission(ctx context.Context, tx *sql.Tx, profile SEOSiteProfile, req *SEOTopicAdmissionRequest) (*seoTopicAdmission, error) {

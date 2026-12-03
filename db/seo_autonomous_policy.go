@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -188,6 +189,7 @@ type SEOOriginalContent struct {
 	WordPressBodyHash string                    `json:"wordpress_body_sha256,omitempty"`
 	WordPressEditMode string                    `json:"wordpress_edit_mode,omitempty"`
 	ProtectedBlocks   []seoimage.ProtectedBlock `json:"protected_blocks,omitempty"`
+	ManagedBody       *wordpress.ManagedBody    `json:"managed_body,omitempty"`
 }
 
 const (
@@ -207,7 +209,7 @@ func sameSEOOriginalContent(a, b *SEOOriginalContent) bool {
 	}
 	return a.Title == b.Title && a.Description == b.Description && slices.Equal(a.Blocks, b.Blocks) &&
 		a.WordPressBodyHash == b.WordPressBodyHash && a.WordPressEditMode == b.WordPressEditMode &&
-		slices.Equal(a.ProtectedBlocks, b.ProtectedBlocks)
+		slices.Equal(a.ProtectedBlocks, b.ProtectedBlocks) && reflect.DeepEqual(a.ManagedBody, b.ManagedBody)
 }
 
 type SEOContentRun struct {
@@ -215,17 +217,18 @@ type SEOContentRun struct {
 	TaskID     string `json:"task_id"`
 	SiteID     string `json:"site_id"`
 	SEOContentRequest
-	TargetURL      string              `json:"target_url"`
-	PageID         string              `json:"target_page_id,omitempty"`
-	PageVersion    string              `json:"source_page_version,omitempty"`
-	Original       *SEOOriginalContent `json:"original,omitempty"`
-	RefreshedFrom  string              `json:"source_recaptured_from_task_id,omitempty"`
-	Market         string              `json:"market,omitempty"`
-	ContentType    string              `json:"content_type"`
-	Action         string              `json:"action"`
-	Policy         SEOAutonomousPolicy `json:"policy"`
-	ReleasePolicy  *SEOReleasePolicy   `json:"release_policy,omitempty"`
-	TopicAdmission string              `json:"topic_admission_id,omitempty"`
+	TargetURL      string                  `json:"target_url"`
+	PageID         string                  `json:"target_page_id,omitempty"`
+	PageVersion    string                  `json:"source_page_version,omitempty"`
+	Original       *SEOOriginalContent     `json:"original,omitempty"`
+	RefreshedFrom  string                  `json:"source_recaptured_from_task_id,omitempty"`
+	Market         string                  `json:"market,omitempty"`
+	ContentType    string                  `json:"content_type"`
+	Action         string                  `json:"action"`
+	Policy         SEOAutonomousPolicy     `json:"policy"`
+	ReleasePolicy  *SEOReleasePolicy       `json:"release_policy,omitempty"`
+	TopicAdmission string                  `json:"topic_admission_id,omitempty"`
+	PageUpdate     *SEOPageUpdateAdmission `json:"page_update,omitempty"`
 }
 
 const seoUTCDay = "date_trunc('day',statement_timestamp(),'UTC')"
@@ -239,12 +242,23 @@ func (e *SEOProposalQuotaError) Error() string { return ErrSEOAutonomousQuota.Er
 func (e *SEOProposalQuotaError) Unwrap() error { return ErrSEOAutonomousQuota }
 
 func admitSEOContent(ctx context.Context, tx *sql.Tx, profile SEOSiteProfile, paths []string, request SEOContentRequest, topic ...*seoTopicAdmission) (*SEOContentRun, error) {
+	var admission *seoTopicAdmission
+	if len(topic) == 1 {
+		admission = topic[0]
+	}
+	return admitSEOContentBound(ctx, tx, profile, paths, request, admission, nil)
+}
+
+func admitSEOContentBound(ctx context.Context, tx *sql.Tx, profile SEOSiteProfile, paths []string, request SEOContentRequest,
+	topic *seoTopicAdmission, pageUpdate *SEOPageUpdateAdmission) (*SEOContentRun, error) {
 	p, err := readAutonomousPolicy(ctx, tx, profile.ID)
 	if err != nil {
 		return nil, err
 	}
-	topicCreate := len(topic) == 1 && topic[0] != nil && topic[0].Path == request.TargetPath && request.Mode == "create"
-	if p == nil || !p.Enabled || !topicCreate && !slices.Contains(p.Settings.AllowedPaths, request.TargetPath) || !slices.Contains(paths, request.TargetPath) {
+	topicCreate := topic != nil && topic.Path == request.TargetPath && request.Mode == "create"
+	managedUpdate := pageUpdate != nil && pageUpdate.Site == profile.ID && pageUpdate.Path == request.TargetPath && request.Mode == "update"
+	if p == nil || !p.Enabled ||
+		!topicCreate && !managedUpdate && !slices.Contains(p.Settings.AllowedPaths, request.TargetPath) || !slices.Contains(paths, request.TargetPath) {
 		return nil, ErrSEOAutonomousPolicy
 	}
 	request.Language = strings.ToLower(strings.TrimSpace(request.Language))
@@ -282,7 +296,7 @@ FROM seo.autonomous_content_runs WHERE site_id=$1 AND created_at>=`+seoUTCDay, p
 	if request.Mode == "update" {
 		releaseAction = wordpress.UpdateReleased
 	}
-	if releasePolicy.allows(request.TargetPath, releaseAction) {
+	if releasePolicy.allows(request.TargetPath, releaseAction) || managedUpdate && releasePolicy.allowsManagedUpdate(releaseAction) {
 		if err := releasePolicy.currentOwner(ctx, tx); err != nil {
 			return nil, err
 		}
@@ -292,7 +306,13 @@ FROM seo.autonomous_content_runs WHERE site_id=$1 AND created_at>=`+seoUTCDay, p
 		if !run.ReleasePolicy.allowsTopicPath(request.TargetPath) {
 			return nil, ErrSEOTopicScope
 		}
-		run.TopicAdmission = topic[0].ID
+		run.TopicAdmission = topic.ID
+	}
+	if managedUpdate {
+		if !run.ReleasePolicy.allowsManagedUpdate(releaseAction) {
+			return nil, ErrSEOReleaseAuthority
+		}
+		run.PageUpdate = pageUpdate
 	}
 	if run.ReleasePolicy != nil && run.ReleasePolicy.Images != nil {
 		images := run.ReleasePolicy.Images
@@ -327,6 +347,9 @@ FROM seo.autonomous_content_runs WHERE site_id=$1 AND created_at>=`+seoUTCDay, p
 		original, err := originalSEOContent(record, run.TargetURL)
 		if err != nil {
 			return nil, err
+		}
+		if managedUpdate && (version != pageUpdate.EvidenceVersion || !original.UsesManagedWordPressBody()) {
+			return nil, ErrSEOPageUpdateStale
 		}
 		run.PageID, run.PageVersion, run.Original = page, version, original
 	}
@@ -367,6 +390,7 @@ func originalSEOContent(raw []byte, target string) (*SEOOriginalContent, error) 
 			WordPressBodyHash string                    `json:"wordpress_body_sha256"`
 			WordPressEditMode string                    `json:"wordpress_edit_mode"`
 			ProtectedBlocks   []seoimage.ProtectedBlock `json:"protected_blocks"`
+			ManagedBody       *wordpress.ManagedBody    `json:"managed_body"`
 			Metadata          struct {
 				Title       string `json:"title"`
 				Description string `json:"description"`
@@ -380,12 +404,21 @@ func originalSEOContent(raw []byte, target string) (*SEOOriginalContent, error) 
 	if capture.Content.WordPressBodyHash != "" && !wordpress.ValidHash(capture.Content.WordPressBodyHash) {
 		return nil, ErrSEOContentSource
 	}
-	if mode := capture.Content.WordPressEditMode; mode != "" && mode != SEOBodyPlain && mode != SEOBodyPreserveSlots {
-		return nil, ErrSEOContentSource
-	}
 	content := &SEOOriginalContent{Title: capture.Content.Metadata.Title, Description: capture.Content.Metadata.Description,
 		Blocks: capture.Content.Blocks, WordPressBodyHash: capture.Content.WordPressBodyHash, WordPressEditMode: capture.Content.WordPressEditMode,
-		ProtectedBlocks: capture.Content.ProtectedBlocks}
+		ProtectedBlocks: capture.Content.ProtectedBlocks, ManagedBody: capture.Content.ManagedBody}
+	switch content.WordPressEditMode {
+	case "", SEOBodyPlain, SEOBodyPreserveSlots:
+		if content.ManagedBody != nil {
+			return nil, ErrSEOContentSource
+		}
+	case SEOBodyManagedBlocks:
+		if !content.UsesManagedWordPressBody() {
+			return nil, ErrSEOContentSource
+		}
+	default:
+		return nil, ErrSEOContentSource
+	}
 	snapshot, err := json.Marshal(content)
 	if err != nil || len(snapshot) > 20000 {
 		return nil, ErrSEOContentSource

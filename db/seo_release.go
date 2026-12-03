@@ -62,7 +62,13 @@ func (x *SEOReleaseTx) Run() SEOContentRun { return *x.run }
 
 func (x *SEOReleaseTx) releaseTargetAuthority(action string) error {
 	run, policy := x.run, x.run.ReleasePolicy
-	if x.Site.Status != "active" || !policy.allows(run.TargetPath, action) {
+	if x.Site.Status != "active" {
+		return ErrSEOReleaseAuthority
+	}
+	if run.PageUpdate != nil {
+		return x.PageUpdateAllowed(run, action)
+	}
+	if !policy.allows(run.TargetPath, action) {
 		return ErrSEOReleaseAuthority
 	}
 	if run.TopicAdmission == "" {
@@ -78,6 +84,14 @@ func (x *SEOReleaseTx) releaseTargetAuthority(action string) error {
 	return requireSEOTopicAdmission(x.ctx, x.q, run)
 }
 
+func (x *SEOReleaseTx) PageUpdateAllowed(run *SEOContentRun, action string) error {
+	if run == nil || x.Site.Status != "active" || run.TaskID != x.run.TaskID || run.SiteID != x.Site.ID ||
+		run.TopicAdmission != "" || !run.ReleasePolicy.allowsManagedUpdate(action) {
+		return ErrSEOReleaseAuthority
+	}
+	return requireSEOPageUpdateAuthority(x.ctx, x.q, run)
+}
+
 // ReleaseCapability intersects the frozen site create authorization with the
 // authenticated bridge's local routing capability for this exact target.
 func (x *SEOReleaseTx) ReleaseCapability(action string, identity wordpress.ReleaseIdentity) bool {
@@ -85,6 +99,9 @@ func (x *SEOReleaseTx) ReleaseCapability(action string, identity wordpress.Relea
 		return false
 	}
 	run := x.run
+	if run.PageUpdate != nil {
+		return identity.AllowsManagedUpdate(run.PageUpdate.Kind, run.TargetPath, false, false)
+	}
 	return run.TopicAdmission == "" || (action == wordpress.StageDraft || action == wordpress.PublishDraft) &&
 		identity.Permalink == run.ReleasePolicy.CreatePermalink && identity.AllowsCreate(run.TargetPath)
 }
@@ -257,6 +274,10 @@ func (x *SEOReleaseTx) validUpdateSource(proof *wordpress.ReleaseBody) bool {
 	if original == nil {
 		return false
 	}
+	if x.run.PageUpdate != nil {
+		return original.UsesManagedWordPressBody() && proof != nil && proof.Contract == wordpress.ManagedBodyContract &&
+			original.WordPressBodyHash == proof.Source
+	}
 	if proof == nil {
 		return !original.KeepsWordPressSlots()
 	}
@@ -280,7 +301,22 @@ func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.
 		c.Remote != identity.Remote || c.Status != "verified" || !x.ReleaseCapability(action, identity) {
 		return nil, ErrSEOReleaseAuthority
 	}
-	if media != nil {
+	managed := run.PageUpdate
+	if managed != nil {
+		changedTitle, changedBody := before.Fields.Title != after.Title, before.Fields.Content != after.Content
+		if media != nil || a.ImageManifest != nil || proof == nil || proof.Contract != wordpress.ManagedBodyContract ||
+			proof.Source != wordpress.Hash([]byte(before.Fields.Content)) || c.ID != managed.Connection ||
+			c.Revision != managed.ConnectionRevision || c.Remote != managed.Remote || before.Kind != managed.Kind ||
+			before.ID != managed.ObjectID || before.Author != managed.AuthorID || before.URL != run.TargetURL ||
+			action == wordpress.UpdateReleased && before.Version != managed.Version ||
+			before.Fields.Status != "publish" || after.Status != "publish" || before.Fields.FeaturedMedia == nil ||
+			after.FeaturedMedia == nil || *after.FeaturedMedia != *before.Fields.FeaturedMedia ||
+			!changedTitle && !changedBody || changedTitle && !slices.Contains(managed.Fields, "title") ||
+			changedBody && !slices.Contains(managed.Fields, "body") ||
+			!identity.AllowsManagedUpdate(managed.Kind, run.TargetPath, changedTitle, changedBody) {
+			return nil, ErrSEOReleaseAuthority
+		}
+	} else if media != nil {
 		if err := x.checkMediaRelease(c, identity, a, before, after, proof, media); err != nil {
 			return nil, err
 		}
@@ -304,6 +340,9 @@ func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.
 	if media != nil {
 		contract = wordpress.MediaPublishContract
 	}
+	if managed != nil {
+		contract = wordpress.ManagedPublishContract
+	}
 	beforeHash := before.Fields.Hash()
 	if action == wordpress.StageDraft {
 		contract, grantContract = wordpress.DraftContract, wordpress.DraftPermit
@@ -319,6 +358,9 @@ func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.
 		Remote: c.Remote, Connection: c.ID, ConnectionRevision: c.Revision, Capability: identity.Revision, ObjectType: "post",
 		ObjectID: before.ID, ObjectVersion: before.Version, Before: beforeHash, After: after.Hash(), Action: action,
 		Key: wordpress.Hash([]byte(id)), Issued: now, Expires: minSEOReleaseTime(now.Add(2*time.Minute), a.ExpiresAt.Truncate(time.Second))}
+	if managed != nil {
+		grant.ObjectType, grant.PageAdmission = managed.Kind, managed.ID
+	}
 	if !grant.Expires.After(now.Add(8 * time.Second)) {
 		return nil, ErrSEOReleaseAuthority
 	}
@@ -436,9 +478,15 @@ func minSEOReleaseTime(a, b time.Time) time.Time {
 func (x *SEOReleaseTx) AuthorizeReleaseDispatch(op *SEOReleaseExecution) (SEOBridgeConnection, error) {
 	var c SEOBridgeConnection
 	g := op.Command.Grant
+	managed := x.run.PageUpdate
 	if g.Site != x.Site.ID || g.Task != x.run.TaskID || g.Admission != x.run.TopicAdmission || op.Command.Path != x.run.TargetPath ||
 		op.Summary.Grant.Revoked != nil ||
 		op.Summary.Status != "reserved" || op.Summary.SentAt != nil {
+		return c, ErrSEOReleaseAuthority
+	}
+	if managed == nil && g.PageAdmission != "" || managed != nil &&
+		(g.PageAdmission != managed.ID || g.ObjectType != managed.Kind || g.ObjectID != managed.ObjectID ||
+			op.Command.Contract != wordpress.ManagedPublishContract) {
 		return c, ErrSEOReleaseAuthority
 	}
 	if g.Action == wordpress.UpdateReleased && !x.validUpdateSource(op.Command.Body) {
@@ -477,6 +525,41 @@ func (x *SEOBridgeTx) RecordRelease(op *SEOReleaseExecution, event, reason strin
 	}
 	_, err = x.q.ExecContext(x.ctx, `INSERT INTO seo.release_execution_events(site_id,operation_id,event,record)
 VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, x.Site.ID, op.Command.Grant.ID, event, body)
+	if err == nil && event == "conflict" && op.Command.Grant.PageAdmission != "" {
+		err = recordSEOPageUpdateRecheck(x.ctx, x.q, x.Site.ID, op.Command.Grant.PageAdmission, "managed_object_changed")
+	}
+	return err
+}
+
+func (x *SEOReleaseTx) QueueManagedPageRecheck(reason string) error {
+	if x.run.PageUpdate == nil {
+		return ErrSEOReleaseAuthority
+	}
+	return recordSEOPageUpdateRecheck(x.ctx, x.q, x.Site.ID, x.run.PageUpdate.ID, reason)
+}
+
+func (x *SEOReleaseTx) MarkManagedPageUnchanged() error {
+	r := x.run.PageUpdate
+	if r == nil {
+		return ErrSEOReleaseAuthority
+	}
+	_, err := x.q.ExecContext(x.ctx, `UPDATE seo.page_assets
+SET result='unchanged',failure=''
+WHERE (site_id,connection_id,object_type,object_id,path,remote_version,evidence_version)=($1,$2,$3,$4,$5,$6,$7)`,
+		r.Site, r.Connection, r.Kind, r.ObjectID, r.Path, r.Version, r.EvidenceVersion)
+	if err != nil {
+		return err
+	}
+	return setSEOPageOpportunityState(x.ctx, x.q, r.Site, r.ID, "addressed")
+}
+
+func recordSEOPageUpdateRecheck(ctx context.Context, tx *sql.Tx, site, admission, reason string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE seo.page_assets a
+SET next_due_at=clock_timestamp(),result='waiting_evidence',failure=$3
+FROM seo.page_update_admissions d
+WHERE (d.site_id,d.id)=($1,$2)
+ AND (a.site_id,a.connection_id,a.object_type,a.object_id)=(d.site_id,d.connection_id,d.object_type,d.object_id)`,
+		site, admission, reason)
 	return err
 }
 
@@ -505,6 +588,9 @@ func (x *SEOBridgeTx) RememberReleaseObject(c SEOBridgeConnection, path string, 
 
 func (x *SEOBridgeTx) RememberPublishedReleaseObject(c SEOBridgeConnection, op *SEOReleaseExecution, object wordpress.ReleaseObject) error {
 	grant := op.Command.Grant
+	if grant.PageAdmission != "" {
+		return x.rememberManagedReleaseObject(c, op, object)
+	}
 	if grant.Admission == "" {
 		return x.RememberReleaseObject(c, op.Command.Path, object)
 	}
@@ -515,8 +601,53 @@ func (x *SEOBridgeTx) RememberPublishedReleaseObject(c SEOBridgeConnection, op *
 	return x.rememberReleaseObject(c, op.Command.Path, object, &grant)
 }
 
-func (x *SEOBridgeTx) rememberReleaseObject(c SEOBridgeConnection, path string, object wordpress.ReleaseObject, topic *wordpress.Grant) error {
-	if object.Fields.Status != "publish" || object.Kind != "post" || !wordpress.ValidHash(object.Version) {
+func (x *SEOBridgeTx) rememberManagedReleaseObject(c SEOBridgeConnection, op *SEOReleaseExecution, object wordpress.ReleaseObject) error {
+	g := op.Command.Grant
+	if g.ObjectID != object.ID || g.ObjectType != object.Kind || g.Site != c.Site || g.Connection != c.ID ||
+		g.Remote != c.Remote || object.URL != c.Origin+op.Command.Path || object.Fields.Hash() != g.After ||
+		!wordpress.ValidHash(object.Version) || object.Fields.Status != "publish" {
+		return ErrSEOBridgeState
+	}
+	var author int64
+	err := x.q.QueryRowContext(x.ctx, `SELECT (record->>'author_id')::bigint FROM seo.page_update_admissions
+WHERE (site_id,id,connection_id,object_type,object_id,task_id)=($1,$2,$3,$4,$5,$6)`,
+		g.Site, g.PageAdmission, g.Connection, g.ObjectType, g.ObjectID, g.Task).Scan(&author)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && author != object.Author {
+		return ErrSEOBridgeState
+	}
+	if err != nil {
+		return err
+	}
+	modified, err := time.Parse("2006-01-02T15:04:05", object.Modified)
+	if err != nil {
+		return ErrSEOBridgeState
+	}
+	if err := x.rememberReleaseObject(c, op.Command.Path, object, &g); err != nil {
+		return err
+	}
+	result := "verified_update"
+	if g.Action == wordpress.RestoreRelease {
+		result = "restored"
+	}
+	_, err = x.q.ExecContext(x.ctx, `UPDATE seo.page_assets a
+SET remote_version=$5,remote_modified_at=$6,title=$7,result=$8,failure=''
+WHERE (a.site_id,a.connection_id,a.object_type,a.object_id)=($1,$2,$3,$4)
+ AND a.path=$9 AND a.remote_version=$10 AND a.author_id=$11`,
+		c.Site, c.ID, object.Kind, object.ID, object.Version, modified, object.Fields.Title,
+		result, op.Command.Path, g.ObjectVersion, author)
+	if err != nil {
+		return err
+	}
+	state := "addressed"
+	if g.Action == wordpress.RestoreRelease {
+		state = "new"
+	}
+	return setSEOPageOpportunityState(x.ctx, x.q, c.Site, g.PageAdmission, state)
+}
+
+func (x *SEOBridgeTx) rememberReleaseObject(c SEOBridgeConnection, path string, object wordpress.ReleaseObject, grant *wordpress.Grant) error {
+	if object.Fields.Status != "publish" || object.Kind != "post" && object.Kind != "page" ||
+		grant != nil && grant.Admission != "" && object.Kind != "post" || !wordpress.ValidHash(object.Version) {
 		return ErrSEOBridgeState
 	}
 	if err := x.rememberObjectMapping(c, SEOBridgeObject{Kind: object.Kind, ID: object.ID, Path: path}); err != nil {
@@ -524,14 +655,19 @@ func (x *SEOBridgeTx) rememberReleaseObject(c SEOBridgeConnection, path string, 
 	}
 	observation := struct {
 		SEOReleaseObservation
-		Admission string `json:"topic_admission_id,omitempty"`
-		Task      string `json:"task_id,omitempty"`
-		Release   string `json:"release_id,omitempty"`
+		Admission     string `json:"topic_admission_id,omitempty"`
+		PageAdmission string `json:"page_update_admission_id,omitempty"`
+		Task          string `json:"task_id,omitempty"`
+		Release       string `json:"release_id,omitempty"`
+		Author        int64  `json:"author_id,omitempty"`
 	}{
 		SEOReleaseObservation: SEOReleaseObservation{Version: object.Version, Hash: object.Fields.Hash(), Status: object.Fields.Status, Modified: object.Modified, URL: object.URL},
 	}
-	if topic != nil {
-		observation.Admission, observation.Task, observation.Release = topic.Admission, topic.Task, topic.ID
+	if grant != nil {
+		observation.Admission, observation.PageAdmission, observation.Task, observation.Release = grant.Admission, grant.PageAdmission, grant.Task, grant.ID
+		if grant.PageAdmission != "" {
+			observation.Author = object.Author
+		}
 	}
 	record, err := json.Marshal(observation)
 	if err != nil {

@@ -97,19 +97,9 @@ func (s *Server) admitSEOSearchTask(ctx context.Context, site, key, account, ses
 	return id, task, err
 }
 
-func (s *Server) scheduleSEOSearch(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	due, err := s.m.pg.DueSEOSearchSites(ctx)
-	if err != nil {
-		return
-	}
-	for _, site := range due {
-		_, task, err := s.admitSEOSearchTask(ctx, site.Site, site.Key, "", "", db.SEOSearchTrigger{Automatic: true})
-		if err == nil && task != nil {
-			go s.reconcileConcurrency()
-		}
-	}
+func (s *Server) startSEOScheduledSearch(ctx context.Context, site db.SEOSearchDueSite, topics bool) bool {
+	_, task, err := s.admitSEOSearchTask(ctx, site.Site, site.Key, "", "", db.SEOSearchTrigger{Automatic: true, TopicDiscovery: topics})
+	return err == nil && task != nil
 }
 
 func (s *Server) runSEOSearchStage(ctx context.Context, stage db.SEOClaimedWorkflowStage, token string) (db.SEOWorkflowOutput, error) {
@@ -166,14 +156,14 @@ func (s *Server) collectSEOSearch(ctx context.Context, work db.SEOSearchCall) db
 		if input.ScopeReason != "" {
 			return db.SEOSearchResult{Status: "failed", Reason: input.ScopeReason}
 		}
-		paths, err := searchsync.ScopeGSCPaths(work.Settings.Property, input.Origin, input.Paths)
-		if err != nil {
-			return searchFailure(err, nil)
-		}
-		if !slices.Equal(paths, input.Paths) {
-			// Older frozen plans cannot publish coverage for paths they
-			// requested outside the configured property.
-			return db.SEOSearchResult{Status: "failed", Reason: "gsc_path_out_of_scope"}
+		if !input.SiteResearch {
+			paths, err := searchsync.ScopeGSCPaths(work.Settings.Property, input.Origin, input.Paths)
+			if err != nil {
+				return searchFailure(err, nil)
+			}
+			if !slices.Equal(paths, input.Paths) {
+				return db.SEOSearchResult{Status: "failed", Reason: "gsc_path_out_of_scope"}
+			}
 		}
 		client, err := searchsync.NewGSC(searchsync.GSCCredentials{
 			ClientID: c.ClientID, ClientSecret: c.ClientSecret, RefreshToken: c.RefreshToken,
@@ -185,7 +175,7 @@ func (s *Server) collectSEOSearch(ctx context.Context, work db.SEOSearchCall) db
 			return searchFailure(err, nil)
 		}
 		result, err := client.Search(ctx, searchsync.GSCRequest{Property: work.Settings.Property,
-			Origin: input.Origin, Paths: input.Paths, StartDate: input.StartDate, EndDate: input.EndDate})
+			Origin: input.Origin, Paths: input.Paths, SiteResearch: input.SiteResearch, StartDate: input.StartDate, EndDate: input.EndDate})
 		if err != nil {
 			return searchFailure(err, map[string]any{"coverage": result.Coverage})
 		}

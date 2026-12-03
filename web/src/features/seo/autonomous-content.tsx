@@ -37,15 +37,19 @@ interface Article {
   created_at: string;
   draft: {
     brief: string; title: string; description: string; h1: string;
-    sections: { level: number; heading: string; paragraphs: string[] }[];
-    faq: { question: string; answer: string }[];
+    sections: { level: number; heading: string; paragraphs: string[] }[] | null;
+    faq: { question: string; answer: string }[] | null;
     citations: { claim: string; evidence_id: string }[];
-    links: { path: string; anchor: string }[];
+    links: { path: string; anchor: string }[] | null;
     keyword_cluster: string[];
     search_intent: string;
     schema_suggestions: string[];
     image_brief: { purpose: string; alt: string };
     images?: { id: string; purpose: string; alt: string; after: string; featured: boolean; required: boolean }[];
+    managed_body_update?: {
+      source_content_sha256: string;
+      edits: { id: string; html?: string; items?: string[]; alt?: string; caption?: string }[];
+    };
     page_issues: string[]; intent_gaps: string[]; preserved: string[];
     repair_targets: string[]; expected_benefits: string[]; risks: string[];
   };
@@ -259,17 +263,32 @@ function ArticleView({ article }: { article: Article }) {
       <p>{t("Content brief")} · {draft.brief}</p>
       <p>{t("Search intent")} · {draft.search_intent} · {draft.keyword_cluster.join(", ")}</p>
       <p className="font-medium">{draft.h1}</p>
-      {draft.sections.map((section, index) => <section className="space-y-1" key={index}>
+      {draft.sections?.map((section, index) => <section className="space-y-1" key={index}>
         <p className="font-medium">H{section.level} · {section.heading}</p>
         {section.paragraphs.map((paragraph, i) => <p className="whitespace-pre-wrap" key={i}>{paragraph}</p>)}
       </section>)}
-      {draft.faq.map((item, index) => <div key={index}><p className="font-medium">{item.question}</p><p>{item.answer}</p></div>)}
+      {draft.faq?.map((item, index) => <div key={index}><p className="font-medium">{item.question}</p><p>{item.answer}</p></div>)}
+      {draft.managed_body_update && (
+        <div className="space-y-2">
+          <p className="font-medium">正文修改</p>
+          {draft.managed_body_update.edits.length === 0 && <p>正文无需修改</p>}
+          {draft.managed_body_update.edits.map((edit) => (
+            <div className="space-y-1 rounded-md border px-3 py-2" key={edit.id}>
+              <code>{edit.id}</code>
+              {edit.html && <p className="whitespace-pre-wrap">{edit.html}</p>}
+              {edit.items && <ul className="ml-5 list-disc">{edit.items.map((item, index) => <li key={index}>{item}</li>)}</ul>}
+              {edit.alt !== undefined && <p>替代文本 · {edit.alt || "清空"}</p>}
+              {edit.caption !== undefined && <p>图注 · {edit.caption || "清空"}</p>}
+            </div>
+          ))}
+        </div>
+      )}
       {draft.images?.length ? <ul>{draft.images.map((image) => <li key={image.id}>
         {image.purpose} · {image.after || "仅特色图"}{image.featured && " · 特色图"}{image.required && " · 必需"}
         {image.alt && <> · {image.alt}</>}
       </li>)}</ul> : draft.image_brief?.purpose && <p>{t("Image brief")} · {draft.image_brief.purpose} · {draft.image_brief.alt}</p>}
       <p>{t("Schema suggestions")} · {draft.schema_suggestions.join(", ")}</p>
-      <ul>{draft.links.map((link) => <li key={link.path}>{link.anchor} · <code>{link.path}</code></li>)}</ul>
+      {draft.links?.length ? <ul>{draft.links.map((link) => <li key={link.path}>{link.anchor} · <code>{link.path}</code></li>)}</ul> : null}
       <ul>{draft.citations.map((citation, index) => <li key={index}>{citation.claim} · <code>{citation.evidence_id}</code></li>)}</ul>
       {notes.map(([label, entries]) => entries.length > 0 && <div key={label}>
         <p className="font-medium">{t(label)}</p><ul className="ml-5 list-disc">{entries.map((entry, index) => <li key={index}>{entry}</li>)}</ul>

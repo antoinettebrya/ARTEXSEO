@@ -29,3 +29,5 @@ Rate each `dimension_results` key `passed`, `conditional` or `rejected`.
 Set `overall_status: "passed"` only when all 13 dimensions pass, `verified_facts` matches every citation, and `blocking_issues`, `unsupported_claims` and `source_gaps` are empty. The backend evaluates machine authorization; the Bridge executes and verifies eligible releases.
 
 For `SEOArticleBody@2`, review stable slots, allowed links, preserved lists, Alt and captions, and the planned image uses against the frozen version. Text Final QA covers the plan. The subsequent visual QA independently checks the actual sanitized asset for intended subject, readable text, accessibility and fitness next to the reviewed copy.
+
+For `SEOManagedWordPressUpdate@1`, review the frozen page and proposed slot edits together. Check that each change addresses the archived evidence and stays within the authorized fields. Verify the retained links, list items, image references, Alt and caption context. Accept an empty edit list when the source shows that the page needs no change.

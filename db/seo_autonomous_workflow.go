@@ -30,6 +30,7 @@ type SEOEditorialInput struct {
 	SourcePageVersion      string               `json:"source_page_version,omitempty"`
 	Original               *SEOOriginalContent  `json:"original,omitempty"`
 	PreserveWordPressSlots bool                 `json:"preserve_wordpress_slots,omitempty"`
+	ManagedFields          []string             `json:"managed_fields,omitempty"`
 	ImageCount             *int                 `json:"image_count,omitempty"`
 	ImagePolicy            *SEOImagePolicy      `json:"image_policy,omitempty"`
 	Sources                []SEOEditorialSource `json:"sources"`
@@ -62,27 +63,28 @@ type SEOArticleImage struct {
 	Alt     string `json:"alt"`
 }
 type SEOArticleDraft struct {
-	Brief             string               `json:"brief"`
-	Title             string               `json:"title"`
-	Description       string               `json:"description"`
-	H1                string               `json:"h1"`
-	Sections          []SEOArticleSection  `json:"sections"`
-	FAQ               []SEOArticleFAQ      `json:"faq"`
-	Citations         []SEOArticleCitation `json:"citations"`
-	Links             []SEOArticleLink     `json:"links"`
-	Keywords          []string             `json:"keyword_cluster"`
-	Intent            string               `json:"search_intent"`
-	Schema            []string             `json:"schema_suggestions"`
-	Image             SEOArticleImage      `json:"image_brief"`
-	ImagePlanContract string               `json:"image_plan_contract,omitempty"`
-	Images            []seoimage.PlanItem  `json:"images,omitempty"`
-	Body              *seoimage.Body       `json:"body_v2,omitempty"`
-	PageIssues        []string             `json:"page_issues"`
-	IntentGaps        []string             `json:"intent_gaps"`
-	Preserved         []string             `json:"preserved"`
-	RepairTargets     []string             `json:"repair_targets"`
-	ExpectedBenefits  []string             `json:"expected_benefits"`
-	Risks             []string             `json:"risks"`
+	Brief             string                `json:"brief"`
+	Title             string                `json:"title"`
+	Description       string                `json:"description"`
+	H1                string                `json:"h1"`
+	Sections          []SEOArticleSection   `json:"sections"`
+	FAQ               []SEOArticleFAQ       `json:"faq"`
+	Citations         []SEOArticleCitation  `json:"citations"`
+	Links             []SEOArticleLink      `json:"links"`
+	Keywords          []string              `json:"keyword_cluster"`
+	Intent            string                `json:"search_intent"`
+	Schema            []string              `json:"schema_suggestions"`
+	Image             SEOArticleImage       `json:"image_brief"`
+	ImagePlanContract string                `json:"image_plan_contract,omitempty"`
+	Images            []seoimage.PlanItem   `json:"images,omitempty"`
+	Body              *seoimage.Body        `json:"body_v2,omitempty"`
+	ManagedUpdate     *SEOManagedBodyUpdate `json:"managed_body_update,omitempty"`
+	PageIssues        []string              `json:"page_issues"`
+	IntentGaps        []string              `json:"intent_gaps"`
+	Preserved         []string              `json:"preserved"`
+	RepairTargets     []string              `json:"repair_targets"`
+	ExpectedBenefits  []string              `json:"expected_benefits"`
+	Risks             []string              `json:"risks"`
 }
 
 type SEOArticleDiff struct {
@@ -190,6 +192,12 @@ func insertSEOContentStage(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow,
 	if w.content.HasImagePlan() {
 		spec.ContractVersion = SEOImageEditorialContract
 	}
+	if w.content.PageUpdate != nil {
+		if !w.content.Original.UsesManagedWordPressBody() || w.content.HasImagePlan() {
+			return ErrSEOContentSource
+		}
+		spec.ContractVersion = SEOManagedEditorialContract
+	}
 	return insertSEOWorkflowStage(ctx, tx, w.site, w.task, w.shared, w.exploration, 0, kind, w.generation, 1, spec, model)
 }
 
@@ -223,6 +231,12 @@ func (d *DB) BuildSEOEditorialInput(ctx context.Context, stage SEOClaimedWorkflo
 	input := &SEOEditorialInput{Mode: run.Mode, TargetURL: run.TargetURL, TargetPath: run.TargetPath, Language: run.Language,
 		Market: run.Market, ProposalRevision: rev, SourcePageVersion: run.PageVersion, Original: run.Original,
 		PreserveWordPressSlots: run.Original.KeepsWordPressSlots()}
+	if stage.Definition.ContractVersion == SEOManagedEditorialContract {
+		if run.PageUpdate == nil || !run.Original.UsesManagedWordPressBody() {
+			return nil, ErrSEOContentSource
+		}
+		input.ManagedFields = run.PageUpdate.Fields
+	}
 	if stage.Definition.ContractVersion == SEOImageEditorialContract {
 		if run.ImageCount == nil || run.ReleasePolicy == nil || run.ReleasePolicy.Images == nil {
 			return nil, ErrSEOAutonomousConflict
@@ -300,6 +314,22 @@ func (d *DB) editorialSources(ctx context.Context, stage SEOClaimedWorkflowStage
 			return nil, err
 		}
 		sources = append(sources, SEOEditorialSource{ID: "page-" + stage.Content.PageVersion, Kind: seoUpdateBody,
+			Paths: []string{stage.Content.TargetPath}, Data: body})
+	}
+	if admission := stage.Content.PageUpdate; admission != nil {
+		var observations json.RawMessage
+		if len(admission.Evidence) <= 4500 {
+			observations = admission.Evidence
+		}
+		body, err := json.Marshal(struct {
+			Version      string          `json:"version_id"`
+			Reasons      []string        `json:"reasons"`
+			Observations json.RawMessage `json:"observations,omitempty"`
+		}{admission.EvidenceVersion, admission.Reasons, observations})
+		if err != nil {
+			return nil, err
+		}
+		sources = append(sources, SEOEditorialSource{ID: "page-check-" + admission.EvidenceVersion, Kind: "page_check",
 			Paths: []string{stage.Content.TargetPath}, Data: body})
 	}
 	comparison, err := d.editorialComparisonPages(ctx, stage)
@@ -383,7 +413,7 @@ func requireSEOContentPolicy(ctx context.Context, tx *sql.Tx, run *SEOContentRun
 	var active bool
 	err := tx.QueryRowContext(ctx, `SELECT s.status='active' AND s.origin||$2=$3 AND ($4 OR v.record->'pages' ? $2)
 FROM seo.sites s JOIN seo.site_profile_versions v ON (v.site_id,v.version)=(s.id,s.current_profile_version)
-WHERE s.id=$1 FOR SHARE OF s`, run.SiteID, run.TargetPath, run.TargetURL, run.TopicAdmission != "").Scan(&active)
+WHERE s.id=$1 FOR SHARE OF s`, run.SiteID, run.TargetPath, run.TargetURL, run.TopicAdmission != "" || run.PageUpdate != nil).Scan(&active)
 	if err != nil {
 		return err
 	}
@@ -392,13 +422,22 @@ WHERE s.id=$1 FOR SHARE OF s`, run.SiteID, run.TargetPath, run.TargetURL, run.To
 		return err
 	}
 	if !active || p == nil || !p.Enabled || p.ID != run.Policy.ID || p.Revision != run.Policy.Revision ||
-		run.TopicAdmission == "" && !slices.Contains(p.Settings.AllowedPaths, run.TargetPath) || !slices.Contains(p.Settings.AllowedActions, run.Action) ||
+		run.TopicAdmission == "" && run.PageUpdate == nil && !slices.Contains(p.Settings.AllowedPaths, run.TargetPath) ||
+		!slices.Contains(p.Settings.AllowedActions, run.Action) ||
 		!slices.Contains(p.Settings.AllowedLanguages, run.Language) || !slices.Contains(p.Settings.AllowedContentTypes, run.ContentType) {
 		return ErrSEOAutonomousPolicy
 	}
 	if run.TopicAdmission != "" {
 		if err := requireSEOTopicAdmission(ctx, tx, run); err != nil {
 			if errors.Is(err, ErrSEOTopicScope) {
+				return ErrSEOAutonomousPolicy
+			}
+			return err
+		}
+	}
+	if run.PageUpdate != nil {
+		if err := requireSEOPageUpdateAuthority(ctx, tx, run); err != nil {
+			if errors.Is(err, ErrSEOReleaseAuthority) {
 				return ErrSEOAutonomousPolicy
 			}
 			return err
@@ -460,6 +499,10 @@ func sealSEOEditorialOutput(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow
 			*input.ImagePolicy != *w.content.ReleasePolicy.Images) {
 		return nil, ErrSEOAutonomousConflict
 	}
+	if stage.Definition.ContractVersion == SEOManagedEditorialContract &&
+		(w.content.PageUpdate == nil || !slices.Equal(input.ManagedFields, w.content.PageUpdate.Fields)) {
+		return nil, ErrSEOAutonomousConflict
+	}
 	sourceJSON, err := json.Marshal(struct {
 		Original *SEOOriginalContent  `json:"original"`
 		Sources  []SEOEditorialSource `json:"sources"`
@@ -477,6 +520,10 @@ func sealSEOEditorialOutput(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow
 		var draft SEOArticleDraft
 		if err := json.Unmarshal(raw, &draft); err != nil {
 			return nil, err
+		}
+		if stage.Definition.ContractVersion == SEOManagedEditorialContract &&
+			!validManagedEditorialUpdate(draft, input.Original, input.ManagedFields) {
+			return nil, ErrSEOAutonomousConflict
 		}
 		if stage.Type == "repair" && (input.Prior == nil || input.Prior.SourceHash != sourceHash ||
 			input.Prior.Revision+1 != input.ProposalRevision) {
@@ -511,6 +558,9 @@ func sealSEOEditorialOutput(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow
 }
 
 func diffSEOArticle(draft SEOArticleDraft, prior *SEOArticleVersion, original *SEOOriginalContent) SEOArticleDiff {
+	if draft.ManagedUpdate != nil && original.UsesManagedWordPressBody() {
+		return managedArticleDiff(draft, prior, original)
+	}
 	var title, description string
 	var before []string
 	if prior != nil {
@@ -566,13 +616,15 @@ func diffLines(from, to []string) []string {
 }
 
 func advanceSEOContent(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, stage SEOWorkflowStage, out SEOWorkflowOutput) (*SEOTerminalState, error) {
-	if out.Error == "model_delivery_unknown" {
+	if out.Error == "model_delivery_unknown" || out.Error == ErrSEOPageUpdateStale.Error() {
 		return closeSEOWorkflow(ctx, tx, w, "failed", out.Error)
 	}
 	if out.Error != "" {
 		return closeSEOWorkflow(ctx, tx, w, "failed", "auto_review_blocked")
 	}
-	if err := requireSEOContentPolicy(ctx, tx, w.content); errors.Is(err, ErrSEOAutonomousPolicy) {
+	if err := requireSEOContentPolicy(ctx, tx, w.content); errors.Is(err, ErrSEOPageUpdateStale) {
+		return stopSEOContentOnStalePageEvidence(ctx, tx, w)
+	} else if errors.Is(err, ErrSEOAutonomousPolicy) {
 		return closeSEOWorkflow(ctx, tx, w, "failed", "auto_review_blocked")
 	} else if err != nil {
 		return nil, err
@@ -632,7 +684,9 @@ func finalizeSEOImageStage(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow,
 }
 
 func finalizeSEOContent(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, final SEOWorkflowStage, after string) (*SEOTerminalState, error) {
-	if err := requireSEOContentPolicy(ctx, tx, w.content); errors.Is(err, ErrSEOAutonomousPolicy) {
+	if err := requireSEOContentPolicy(ctx, tx, w.content); errors.Is(err, ErrSEOPageUpdateStale) {
+		return stopSEOContentOnStalePageEvidence(ctx, tx, w)
+	} else if errors.Is(err, ErrSEOAutonomousPolicy) {
 		return closeSEOWorkflow(ctx, tx, w, "failed", "auto_review_blocked")
 	} else if err != nil {
 		return nil, err
@@ -653,6 +707,13 @@ func finalizeSEOContent(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, fi
 			SEOReleaseStage, w.generation, 1, spec, SEOModelSnapshot{})
 	}
 	return closeSEOWorkflow(ctx, tx, w, "done", "")
+}
+
+func stopSEOContentOnStalePageEvidence(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow) (*SEOTerminalState, error) {
+	if err := recordSEOPageUpdateRecheck(ctx, tx, w.site, w.content.PageUpdate.ID, "managed_evidence_changed"); err != nil {
+		return nil, err
+	}
+	return closeSEOWorkflow(ctx, tx, w, "failed", ErrSEOPageUpdateStale.Error())
 }
 
 func readSEOContentModels(ctx context.Context, q seoReadRow, site, task string) (map[string]SEOModelSnapshot, error) {

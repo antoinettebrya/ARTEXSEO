@@ -77,9 +77,7 @@ func (sc *Scheduler) scheduleTasks(ctx context.Context) {
 	}
 	sc.s.scheduleSEOSourceRecaptures(ctx)
 	sc.s.scheduleSEOReleaseMonitoring(ctx)
-	sc.s.scheduleSEOTopicAdmissions(ctx)
-	sc.s.scheduleSEOTopicDiscovery(ctx)
-	sc.s.scheduleSEOSearch(ctx)
+	sc.s.scheduleSEORoutines(ctx)
 }
 
 // init seeds the watermarks on first run so pre-existing findings/goals don't all

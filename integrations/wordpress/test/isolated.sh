@@ -105,6 +105,8 @@ docker cp integrations/wordpress/artexseo-bridge "$prefix-wp:/var/www/html/wp-co
 check PHP_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/artexseo-bridge.php
 check PHP_release_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release.php
 check PHP_create_routes_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-create-routes.php
+check PHP_managed_routes_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-managed.php
+check PHP_managed_body_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-managed-body.php
 check PHP_release_body_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-body.php
 check PHP_media_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-media.php
 check PHP_rich_body_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-rich-body.php
@@ -161,7 +163,7 @@ verify_legacy_rest
 export ARTEX_WP_FIXTURE_COMMAND="$fixture/command.json"
 export ARTEX_WP_FIXTURE_REQUIRED=1
 export ARTEX_TEST_REQUIRE_POSTGRES=1
-if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(R504|R603(Media|ImageWorkflow)|R604(CreateRoutes|TopicWorkflow))$' > "$fixture/go-tests.json"; then
+if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(R504|R603(Media|ImageWorkflow)|R604(CreateRoutes|TopicWorkflow|Managed(Bridge|Workflow)))$' > "$fixture/go-tests.json"; then
   go_result=0
 else
   go_result=$?
@@ -269,13 +271,36 @@ python3 integrations/wordpress/test/go-results.py "$fixture/media-tests.json" "$
 check V3_media_generated_request python3 integrations/wordpress/test/schema.py --schema media "$ARTEX_WP_FIXTURE_MEDIA_COMMAND"
 check V3_media_article_request python3 integrations/wordpress/test/schema.py --schema v3-media "$ARTEX_WP_FIXTURE_RICH_COMMAND"
 
+wp rewrite structure '/articles/%postname%/'
+wp cap add artexseo-release artexseo_inventory_pages artexseo_update_managed_objects
+set_bridge_config "define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');
+define('ARTEXSEO_PILOT_USER_ID', $release_user);
+define('ARTEXSEO_BRIDGE_RELEASE_ENABLED', true);
+define('ARTEXSEO_BRIDGE_RELEASE_RESTORE', true);
+define('ARTEXSEO_BRIDGE_INVENTORY_ENABLED', true);
+define('ARTEXSEO_BRIDGE_MANAGED_UPDATE_RULES', array(
+    array('object_type' => 'post', 'prefix' => '/articles/', 'fields' => array('content')),
+    array('object_type' => 'page', 'prefix' => '/services/', 'fields' => array('title', 'content')),
+    array('object_type' => 'page', 'prefix' => '/', 'fields' => array('content')),
+    array('object_type' => 'page', 'prefix' => '/', 'fields' => array('content'), 'static_home' => true)
+));"
+export ARTEX_WP_FIXTURE_MANAGED_REQUIRED=1
+export ARTEX_WP_FIXTURE_MANAGED_COMMAND="$fixture/managed-command.json"
+if go test -json -race -p 1 -count=1 ./internal/wordpress ./server -run '^TestWordPressR604Managed(Bridge|Workflow)$' > "$fixture/managed-tests.json"; then
+  go_result=0
+else
+  go_result=$?
+fi
+python3 integrations/wordpress/test/go-results.py "$fixture/managed-tests.json" "$results" "$go_result" v3-managed
+check V3_managed_article_request python3 integrations/wordpress/test/schema.py --schema v3-managed "$ARTEX_WP_FIXTURE_MANAGED_COMMAND"
+
 # Count persisted Bridge mutations by protocol. Idempotent requests and the
 # seeded V1 historical receipt do not contribute to this acceptance total.
 # shellcheck disable=SC2016
 wp eval '
 global $wpdb;
 $table = artexseo_bridge_table();
-$counts = array("v2_transactions" => 0, "v2_actions" => 0, "v3_drafts" => 0, "v3_releases" => 0, "v3_imported_assets" => 0);
+$counts = array("v2_transactions" => 0, "v2_actions" => 0, "v3_drafts" => 0, "v3_releases" => 0, "v3_managed_releases" => 0, "v3_imported_assets" => 0);
 foreach ($wpdb->get_col("SELECT result FROM $table WHERE result<>\"\"") as $raw) {
     $receipt = json_decode($raw, true, 24, JSON_THROW_ON_ERROR);
     switch ($receipt["contract_version"] ?? "") {
@@ -290,6 +315,9 @@ foreach ($wpdb->get_col("SELECT result FROM $table WHERE result<>\"\"") as $raw)
         case "WordPressPublish@1":
         case "WordPressPublish@2":
             $counts["v3_releases"]++;
+            break;
+        case "WordPressPublish@3":
+            $counts["v3_managed_releases"]++;
             break;
         case "WordPressMedia@1":
             if ($receipt["state"] === "complete") {

@@ -88,7 +88,7 @@ func (c Connector) ReadInventory(ctx context.Context, id ReleaseIdentity, cursor
 			return InventoryPage{}, ErrIdentity
 		}
 		if item.Path != "" && (!strings.HasPrefix(item.Path, "/") || !c.MatchesPath(item.URL, item.Path)) ||
-			item.Capability == "managed_update" && (!ValidReleasePath(item.Path) || !id.AllowsManagedUpdate(item.Kind, item.Path, false, false)) {
+			item.Capability == "managed_update" && !id.AllowsManagedUpdate(item.Kind, item.Path, false, false) {
 			return InventoryPage{}, ErrIdentity
 		}
 		last = item.ID

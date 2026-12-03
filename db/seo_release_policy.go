@@ -25,7 +25,7 @@ const (
 )
 
 func isSEOHostStage(kind string) bool {
-	return kind == SEOReleaseStage || kind == SEOMonitorStage || kind == SEOImageStage || kind == SEOSearchStage
+	return kind == SEOReleaseStage || kind == SEOMonitorStage || kind == SEOImageStage || kind == SEOSearchStage || kind == SEOPageCatalogStage
 }
 
 var ErrSEOReleaseAuthority = errors.New("autonomous release authority changed or is disabled")
@@ -252,6 +252,12 @@ func (p *SEOReleasePolicy) allows(path, action string) bool {
 func (p *SEOReleasePolicy) allowsTopicPath(path string) bool {
 	return p != nil && p.Enabled && slices.Contains(p.Actions, wordpress.PublishDraft) &&
 		slices.ContainsFunc(p.CreateRules, func(r wordpress.CreateRule) bool { return r.Allows(path, p.CreatePermalink) })
+}
+
+func (p *SEOReleasePolicy) allowsManagedUpdate(action string) bool {
+	return p != nil && p.Enabled && slices.Equal(p.Statuses, []string{"publish"}) &&
+		p.FinalQA && p.IndependentModels && p.Readback && slices.Contains(p.Actions, wordpress.UpdateReleased) &&
+		(action == wordpress.UpdateReleased || action == wordpress.RestoreRelease && p.Rollback)
 }
 
 func (p *SEOReleasePolicy) currentOwner(ctx context.Context, tx *sql.Tx) error {
