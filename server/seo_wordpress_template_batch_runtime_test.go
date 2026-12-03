@@ -251,7 +251,13 @@ AND stage.stage_type='template_preview' AND stage.current_attempt AND stage.stat
 		reloaded.restoreTaskRuntimes()
 		stop = start(reloaded, reloadCtx)
 	}
-	waitSEOAcceptanceFor(t, 7*time.Minute, scenario+" final state", func() bool {
+	timeout := 7 * time.Minute
+	if scenario == "later_public_mismatch" {
+		// Allow the scheduled 60s and 180s rechecks plus all three
+		// restore readbacks on the slower GitHub Chromium runner.
+		timeout = 10 * time.Minute
+	}
+	waitSEOAcceptanceFor(t, timeout, scenario+" final state", func() bool {
 		var complete bool
 		var query string
 		switch scenario {
