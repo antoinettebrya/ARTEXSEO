@@ -24,6 +24,9 @@ func (s *Server) getSEOTemplateCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := tx.SEOTemplateCatalog(r.URL.Query().Get("after"), owner.Operator())
+	if err == nil {
+		out.Operations, out.OperationsAfter, err = tx.SEOTemplateDirectoryOperations(r.URL.Query().Get("after_object"))
+	}
 	respondAutonomous(w, tx, http.StatusOK, out, err)
 }
 

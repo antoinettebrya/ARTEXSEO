@@ -21,6 +21,7 @@ type SEOTemplateDiscoverySettings struct {
 	Batch          int                                `json:"batch_size"`
 	IntervalHours  int                                `json:"interval_hours"`
 	Implementation *SEOTemplateImplementationSettings `json:"implementation,omitempty"`
+	Directory      *SEOTemplateDirectorySettings      `json:"directory_operations,omitempty"`
 }
 
 type SEOTemplateDiscoveryPolicy struct {
@@ -38,7 +39,7 @@ type SEOTemplateDiscoveryChange struct {
 
 func (s SEOTemplateDiscoverySettings) valid() bool {
 	if !s.Enabled {
-		return s.Implementation == nil
+		return s.Implementation == nil && s.Directory == nil
 	}
 	if len(s.Paths) > 100 || len(s.Prefixes) > 32 || !s.IncludeAssets && len(s.Paths) == 0 ||
 		s.IncludeAssets && len(s.Prefixes) == 0 || s.IntervalHours < 1 || s.IntervalHours > 720 ||
@@ -54,6 +55,9 @@ func (s SEOTemplateDiscoverySettings) valid() bool {
 		if !wordpress.ValidTemplateProbePath(prefix) || !strings.HasSuffix(prefix, "/") || slices.Contains(s.Prefixes[:i], prefix) {
 			return false
 		}
+	}
+	if s.Directory != nil {
+		return s.Implementation == nil && s.Directory.valid()
 	}
 	return s.Implementation == nil || s.Implementation.valid(s.Paths)
 }
@@ -223,6 +227,9 @@ func (x *SEOBridgeTx) finishSEOTemplateCatalog(task string, work SEOPageCatalogW
 			return err
 		}
 	}
+	if work.Plan.TemplatePolicy.Settings.Directory != nil {
+		return x.refreshSEOTemplateDirectory(work.Connection, work.Plan.TemplatePolicy)
+	}
 	return nil
 }
 
@@ -272,10 +279,12 @@ latest_confirmed_version=CASE WHEN $7 THEN EXCLUDED.latest_confirmed_version
 }
 
 type SEOTemplateCatalogView struct {
-	CanManage bool                        `json:"can_manage"`
-	Policy    *SEOTemplateDiscoveryPolicy `json:"policy,omitempty"`
-	Routes    []SEOTemplateCatalogRoute   `json:"routes"`
-	After     string                      `json:"after,omitempty"`
+	CanManage       bool                            `json:"can_manage"`
+	Policy          *SEOTemplateDiscoveryPolicy     `json:"policy,omitempty"`
+	Routes          []SEOTemplateCatalogRoute       `json:"routes"`
+	After           string                          `json:"after,omitempty"`
+	Operations      []SEOTemplateDirectoryOperation `json:"operations,omitempty"`
+	OperationsAfter string                          `json:"operations_after,omitempty"`
 }
 
 type SEOTemplateCatalogRoute struct {

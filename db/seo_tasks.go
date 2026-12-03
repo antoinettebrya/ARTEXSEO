@@ -244,6 +244,9 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 		if err != nil {
 			return "", nil, err
 		}
+		if err := requireSEOTemplateDirectoryAdmission(ctx, tx, templateRun); err != nil {
+			return "", nil, err
+		}
 	}
 	for _, page := range paths {
 		if !slices.Contains(site.Pages, page) && (topicAdmission == nil || page != topicAdmission.Path) &&

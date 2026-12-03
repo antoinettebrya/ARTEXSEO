@@ -14,6 +14,8 @@ type SEOTemplateImplementationDue struct {
 	ConnectionRevision int
 	Evidence           map[string]string
 	SourceDigest       string
+	Directory          *SEOTemplateDirectoryOperation
+	DirectoryBasis     string
 }
 
 func (d *DB) DueSEOTemplateImplementation(ctx context.Context, mounted []string) ([]SEOTemplateImplementationDue, error) {
