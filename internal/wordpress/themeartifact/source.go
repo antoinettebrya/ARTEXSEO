@@ -8,16 +8,28 @@ import (
 )
 
 type SourceSnapshot struct {
-	Version  string
-	Manifest []File
-	Sources  map[string]string
+	Version  string            `json:"manifest_sha256"`
+	Manifest []File            `json:"manifest"`
+	Sources  map[string]string `json:"sources"`
+}
+
+func validSourcePaths(paths []string) bool {
+	if len(paths) < 1 || len(paths) > maxChanges {
+		return false
+	}
+	for i, item := range paths {
+		if !validChangePath(item) || slices.Contains(paths[:i], item) {
+			return false
+		}
+	}
+	return true
 }
 
 // Source reads the checked active generation through the configured store.
 // Only explicitly permitted source files leave the local deployment boundary.
 func (s Store) Source(approved []string) (SourceSnapshot, error) {
 	var out SourceSnapshot
-	if len(approved) < 1 || len(approved) > maxChanges {
+	if !validSourcePaths(approved) {
 		return out, ErrScope
 	}
 	err := s.locked(func(root *os.Root) error {

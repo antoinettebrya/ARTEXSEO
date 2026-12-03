@@ -27,7 +27,25 @@ func (s *Server) getSEOTemplateCatalog(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		out.Operations, out.OperationsAfter, err = tx.SEOTemplateDirectoryOperations(r.URL.Query().Get("after_object"))
 	}
-	respondAutonomous(w, tx, http.StatusOK, out, err)
+	var connection db.SEOBridgeConnection
+	if err == nil && owner.Operator() {
+		connection, _ = tx.Connection("")
+	}
+	if err == nil {
+		err = tx.Commit()
+	}
+	if err != nil {
+		writeSEOTaskError(w, err)
+		return
+	}
+	response := struct {
+		db.SEOTemplateCatalogView
+		Workers []seoThemeWorkerView `json:"workers,omitempty"`
+	}{SEOTemplateCatalogView: out}
+	if owner.Operator() {
+		response.Workers = seoThemeWorkerViews(r.Context(), out.Policy, connection)
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *Server) saveSEOTemplatePolicy(w http.ResponseWriter, r *http.Request) {

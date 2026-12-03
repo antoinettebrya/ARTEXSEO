@@ -74,12 +74,9 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 		return state("template_preview_evidence_missing", false, nil)
 	}
 	config := seoMountedThemes()[stage.SiteID]
-	key, err := seoThemeWorkerKey(config.KeyFile)
-	if err != nil || config.Socket == "" {
-		return state("template_deployment_worker_unavailable", op != nil, nil)
-	}
 	var prepared db.SEOReviewedTemplateCandidate
 	var policy themeartifact.Policy
+	var scopes []themeartifact.RemoteScope
 	if op == nil {
 		prepared, err = ledger.ReviewedSEOTemplateCandidate(ctx, stage.SiteID, stage.TaskID)
 		if errors.Is(err, db.ErrSEOReleaseAuthority) {
@@ -89,13 +86,31 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 			return db.SEOWorkflowOutput{}, err
 		}
 		run := prepared.Run
+		scopes = run.Workers
+		if !slices.Equal(scopes, config.remoteScopes()) {
+			return state("template_worker_membership_changed", false, nil)
+		}
 		policy = themeartifact.Policy{Site: stage.SiteID, Theme: run.Policy.Theme, Revision: run.PolicyRevision,
 			Routes: run.Policy.Routes, Files: run.Policy.Files}
 	} else {
+		scopes = op.Workers
 		a := op.Artifact
 		policy = themeartifact.Policy{Site: a.Site, Theme: a.Theme, Revision: a.PolicyRevision}
+		for _, check := range a.Evidence.Checks {
+			policy.Routes = append(policy.Routes, check.Route)
+		}
+		for _, change := range a.Changes {
+			policy.Files = append(policy.Files, change.Path)
+		}
 	}
-	worker, err := themeartifact.NewControlClient(config.Socket, policy, key)
+	var scope themeartifact.RemoteScope
+	if len(scopes) > 1 {
+		return state("template_deployment_worker_unavailable", false, nil)
+	}
+	if len(scopes) == 1 {
+		scope = scopes[0]
+	}
+	worker, key, err := newSEOThemeWorker(config, policy, scope)
 	if err != nil {
 		return state("template_deployment_worker_unavailable", op != nil, nil)
 	}
@@ -114,7 +129,8 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 	}
 	pilot := currentWPReleasePilot()
 	if op == nil {
-		if !active || !pilot.matches(connection) || connection.Revision != prepared.Run.ConnectionRevision {
+		if !active || !pilot.matches(connection) || connection.Revision != prepared.Run.ConnectionRevision ||
+			scope.Installation != "" && scope.Installation != connection.Remote {
 			return state("template_pilot_authority_unavailable", false, nil)
 		}
 		op, err = s.seoThemeFileArtifact(ctx, stage, prepared, proof, policy, key)
@@ -177,7 +193,8 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 		}
 		return state("template_delivery_unknown", true, detail)
 	}
-	if connection.ID != op.Connection || connection.Revision != op.ConnectionRevision {
+	if connection.ID != op.Connection || connection.Revision != op.ConnectionRevision ||
+		scope.Installation != "" && scope.Installation != connection.Remote {
 		return finish("apply", "authority_changed", "template_readback_authority_changed", receipt)
 	}
 	if errors.Is(err, themeartifact.ErrAbsent) || receipt.State == "prepared" {
@@ -194,6 +211,15 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 		if !match {
 			return finish("apply", "conflict", "template_source_changed", detail)
 		}
+		signed := op.Signed
+		if scope != (themeartifact.RemoteScope{}) {
+			// Re-sign the same reserved bytes after rotation. The operation ID,
+			// artifact and receipt payload remain stable.
+			signed, err = op.Artifact.Sign(policy, key, time.Now())
+			if err != nil {
+				return finish("apply", "expired", "template_apply_permit_expired", detail)
+			}
+		}
 		started, err := ledger.BeginSEOTemplateDispatch(ctx, stage.SharedTaskID, stage.Intent, token, operation, "apply", true)
 		if errors.Is(err, db.ErrSEOReleaseAuthority) {
 			return finish("apply", "authority_changed", "template_scope_changed", detail)
@@ -204,7 +230,7 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 		if !started {
 			return state("template_delivery_unknown", true, detail)
 		}
-		receipt, err = worker.Apply(ctx, op.Artifact, op.Signed)
+		receipt, err = worker.Apply(ctx, op.Artifact, signed)
 		if errors.Is(err, themeartifact.ErrIdentity) || errors.Is(err, themeartifact.ErrScope) {
 			return finish("apply", "rejected", "template_release_rejected", detail)
 		}
@@ -242,6 +268,18 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 		return state(status, true, report)
 	}
 	verifyRestored := func(receipt themeartifact.Receipt) (db.SEOWorkflowOutput, error) {
+		if scope != (themeartifact.RemoteScope{}) {
+			info, err := worker.Info(ctx)
+			if err != nil {
+				return readbackPending("restore", "template_restore_readback_pending", "template_remote_worker_readback_unavailable", receipt, nil)
+			}
+			if info.CurrentVersion != op.Artifact.Source {
+				if err := observe("apply", "conflict", "template_remote_worker_version_changed"); err != nil {
+					return db.SEOWorkflowOutput{}, err
+				}
+				return finish("restore", "conflict", "template_remote_worker_version_changed", receipt)
+			}
+		}
 		check := func(routes []string) seoTemplateReadbackResult {
 			return s.checkSEORestoredTheme(ctx, connection, stage.SiteID, stage.TaskID, *op, routes)
 		}
@@ -282,6 +320,15 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 	}
 	if receipt.State == "restored" {
 		return verifyRestored(receipt)
+	}
+	if receipt.State == "applied" && scope != (themeartifact.RemoteScope{}) {
+		info, err := worker.Info(ctx)
+		if err != nil {
+			return readbackPending("apply", "template_readback_pending", "template_remote_worker_readback_unavailable", receipt, nil)
+		}
+		if info.CurrentVersion != op.Artifact.Target {
+			return finish("apply", "conflict", "template_remote_worker_version_changed", receipt)
+		}
 	}
 	doRestore := func(receipt themeartifact.Receipt) (db.SEOWorkflowOutput, error) {
 		stop := func(outcome, reason string) (db.SEOWorkflowOutput, error) {
@@ -552,7 +599,7 @@ func (s *Server) seoThemeFileArtifact(ctx context.Context, stage db.SEOClaimedWo
 		return nil, err
 	}
 	return &db.SEOTemplateFileRelease{Artifact: a, Payload: wordpress.Digest(a), Signed: signed,
-		Connection: prepared.Run.Connection, ConnectionRevision: prepared.Run.ConnectionRevision}, nil
+		Connection: prepared.Run.Connection, ConnectionRevision: prepared.Run.ConnectionRevision, Workers: prepared.Run.Workers}, nil
 }
 
 func (s *Server) checkSEOClassicTemplateBatch(ctx context.Context, connection db.SEOBridgeConnection, op db.SEOTemplateFileRelease,

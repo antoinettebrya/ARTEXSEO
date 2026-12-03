@@ -16,6 +16,26 @@ type PreviewGeneration struct {
 // PreparePreview builds the candidate generation without setting the active
 // pointer or creating a receipt. Only a separate verified Apply can activate it.
 func (s Store) PreparePreview(source, target string, changes []Change) (PreviewGeneration, error) {
+	return s.preparePreview(source, target, changes, true)
+}
+
+// PreparePreviewFromVersion reads a hash-verified source already staged in an
+// isolated mirror. It never moves the isolated or production active pointer.
+func (s Store) PreparePreviewFromVersion(source, target string, changes []Change) (PreviewGeneration, error) {
+	return s.preparePreview(source, target, changes, false)
+}
+
+func (s Store) CheckPreviewSource(source string) error {
+	if !validDigest(source) {
+		return ErrIdentity
+	}
+	return s.locked(func(root *os.Root) error {
+		_, err := verifyVersion(root, source)
+		return err
+	})
+}
+
+func (s Store) preparePreview(source, target string, changes []Change, requireCurrent bool) (PreviewGeneration, error) {
 	var result PreviewGeneration
 	if !validDigest(source) || !validDigest(target) || source == target || len(changes) == 0 || len(changes) > maxChanges {
 		return result, ErrIdentity
@@ -31,12 +51,14 @@ func (s Store) PreparePreview(source, target string, changes []Change) (PreviewG
 		previous = item.Path
 	}
 	err := s.locked(func(root *os.Root) error {
-		active, err := current(root)
-		if err != nil {
-			return err
-		}
-		if active != source {
-			return ErrConflict
+		if requireCurrent {
+			active, err := current(root)
+			if err != nil {
+				return err
+			}
+			if active != source {
+				return ErrConflict
+			}
 		}
 		files, err := verifyVersion(root, source)
 		if err != nil {

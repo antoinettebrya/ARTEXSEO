@@ -160,7 +160,11 @@ func (s *Server) runSEOTemplatePreview(ctx context.Context, stage db.SEOClaimedW
 			store := themeartifact.Store{Root: config.Root, Policy: themeartifact.Policy{
 				Site: stage.SiteID, Theme: run.Policy.Theme, Revision: run.PolicyRevision, Routes: run.Policy.Routes, Files: run.Policy.Files,
 			}}
-			generation, err := store.PreparePreview(run.SourceHash, candidate.TargetHash, candidate.Changes)
+			preparePreview := store.PreparePreview
+			if len(run.Workers) != 0 {
+				preparePreview = store.PreparePreviewFromVersion
+			}
+			generation, err := preparePreview(run.SourceHash, candidate.TargetHash, candidate.Changes)
 			if errors.Is(err, themeartifact.ErrConflict) {
 				return db.SEOWorkflowOutput{Error: "template_source_changed"}, nil
 			}

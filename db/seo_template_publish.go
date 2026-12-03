@@ -15,6 +15,7 @@ import (
 const SEOTemplatePublishStage = "template_publish"
 
 type SEOTemplateFileRelease struct {
+	Workers            []themeartifact.RemoteScope                    `json:"remote_workers,omitempty"`
 	Artifact           themeartifact.Artifact                         `json:"artifact"`
 	Payload            string                                         `json:"payload_sha256"`
 	Signed             string                                         `json:"signature"`
@@ -79,6 +80,9 @@ func (d *DB) AuthorizeSEOTemplateFileRelease(ctx context.Context, shared, intent
 		return err
 	}
 	a := op.Artifact
+	if !slices.Equal(op.Workers, run.Workers) {
+		return ErrSEOReleaseAuthority
+	}
 	impact := run.ImpactDigest()
 	adapter := themeartifact.ClassicAdapter
 	if impact != "" {

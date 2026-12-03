@@ -13,12 +13,14 @@ import (
 	"time"
 )
 
-// ControlClient talks only to the site-local worker socket configured by the
-// trusted deployment service. A template proposal cannot choose its transport.
+// ControlClient uses an operator-configured site-local socket or mTLS
+// endpoint. Template proposals cannot choose their transport.
 type ControlClient struct {
-	client *http.Client
-	policy Policy
-	key    []byte
+	client    *http.Client
+	policy    Policy
+	key       []byte
+	remoteURL string
+	scope     RemoteScope
 }
 
 func NewControlClient(socket string, policy Policy, key []byte) (ControlClient, error) {
@@ -65,6 +67,16 @@ func (c ControlClient) call(ctx context.Context, request ControlRequest) (Receip
 	if c.client == nil || !opaqueID.MatchString(request.Operation) || !validDigest(request.Payload) {
 		return result, ErrIdentity
 	}
+	if c.remoteURL != "" {
+		response, err := c.remoteCall(ctx, request, nil)
+		if err != nil {
+			return result, err
+		}
+		if response.Receipt == nil || response.Info != nil || response.Source != nil || !validControlReceipt(*response.Receipt, request) {
+			return result, ErrIdentity
+		}
+		return *response.Receipt, nil
+	}
 	raw, err := json.Marshal(request)
 	if err != nil {
 		return result, err
@@ -79,24 +91,34 @@ func (c ControlClient) call(ctx context.Context, request ControlRequest) (Receip
 		return result, err
 	}
 	defer resp.Body.Close()
-	switch resp.StatusCode {
+	if err := controlHTTPError(resp.StatusCode); err != nil {
+		return result, err
+	}
+	decoder := json.NewDecoder(io.LimitReader(resp.Body, 4096))
+	if decoder.Decode(&result) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF || !validControlReceipt(result, request) {
+		return Receipt{}, errors.New("theme deployment worker returned an invalid receipt")
+	}
+	return result, nil
+}
+
+func validControlReceipt(receipt Receipt, request ControlRequest) bool {
+	return receipt.Operation == request.Operation && receipt.Payload == request.Payload &&
+		validDigest(receipt.Source) && validDigest(receipt.Target)
+}
+
+func controlHTTPError(status int) error {
+	switch status {
 	case http.StatusOK:
-		decoder := json.NewDecoder(io.LimitReader(resp.Body, 4096))
-		if decoder.Decode(&result) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF ||
-			result.Operation != request.Operation || result.Payload != request.Payload ||
-			!validDigest(result.Source) || !validDigest(result.Target) {
-			return Receipt{}, errors.New("theme deployment worker returned an invalid receipt")
-		}
-		return result, nil
+		return nil
 	case http.StatusNotFound:
-		return result, ErrAbsent
+		return ErrAbsent
 	case http.StatusConflict:
-		return result, ErrConflict
+		return ErrConflict
 	case http.StatusForbidden:
-		return result, ErrIdentity
+		return ErrIdentity
 	case http.StatusBadRequest:
-		return result, ErrScope
+		return ErrScope
 	default:
-		return result, errors.New("theme deployment worker did not settle the operation")
+		return errors.New("theme deployment worker did not settle the operation")
 	}
 }

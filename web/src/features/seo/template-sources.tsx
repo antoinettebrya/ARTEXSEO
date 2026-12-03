@@ -109,10 +109,14 @@ interface View {
   after?: string;
   operations?: DirectoryOperation[];
   operations_after?: string;
+  workers?: { installation_id: string; worker_id: string; state: string;
+    contract_version?: string; current_version?: string }[];
 }
 
 const names: Record<string, string> = {
   ...adapters, ...kinds,
+  configured: "已登记", online: "在线", offline: "暂未响应", identity_mismatch: "安装身份不匹配",
+  remote_theme_preview_source_missing: "等待相同版本的隔离预览源",
   ready: "待处理", awaiting_policy: "仅发现，等待运营授权", waiting_impact_limit: "等待跨批验证能力",
   running: "正在执行", unchanged: "无需修改", verified: "发布已验证", restored: "已恢复并验证",
   reviewed: "审核完成", failed: "执行失败", conflict: "来源版本冲突", out_of_scope: "当前范围外",
@@ -196,6 +200,20 @@ export function SEOTemplateSources({ site, settings = false }: { site: string; s
     return <TemplatePolicyForm key={data.policy?.revision ?? 0} data={data} path={path} refresh={() => setRefresh((n) => n + 1)} />;
   }
   return <div className="space-y-4">
+    {Boolean(data.workers?.length) && <Card>
+      <CardHeader><CardTitle>远程主题 Worker</CardTitle></CardHeader>
+      <CardContent className="space-y-2">
+        {data.workers?.map((worker) => <section className="rounded-md border p-3 text-sm" key={worker.worker_id}>
+          <div className="flex flex-wrap items-center gap-2">
+            <span>{worker.worker_id}</span>
+            <Badge variant="outline">{label(worker.state)}</Badge>
+          </div>
+          <p className="mt-1 text-muted-foreground">WordPress 安装 {worker.installation_id}</p>
+          {worker.contract_version && <p>通信合同 {worker.contract_version}</p>}
+          {worker.current_version && <p className="break-all">当前主题版本 {worker.current_version}</p>}
+        </section>)}
+      </CardContent>
+    </Card>}
     {data.policy?.settings.directory_operations && <Card>
       <CardHeader><CardTitle>模板运营对象</CardTitle></CardHeader>
       <CardContent className="space-y-3">

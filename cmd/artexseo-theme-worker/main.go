@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,9 +26,26 @@ import (
 
 type configuration struct {
 	Root   string               `json:"root"`
-	Socket string               `json:"socket"`
+	Socket string               `json:"socket,omitempty"`
 	Key    string               `json:"key_file"`
 	Policy themeartifact.Policy `json:"policy"`
+	Remote *remoteConfiguration `json:"remote,omitempty"`
+}
+
+type remoteConfiguration struct {
+	Listen string `json:"listen"`
+	themeartifact.RemoteScope
+	TLS           themeartifact.TLSFiles `json:"tls"`
+	PreviousKey   string                 `json:"previous_key_file,omitempty"`
+	PreviousUntil time.Time              `json:"previous_key_valid_until,omitempty"`
+}
+
+func (config remoteConfiguration) valid() bool {
+	_, port, err := net.SplitHostPort(config.Listen)
+	return err == nil && port != "" && config.RemoteScope.Valid() &&
+		filepath.IsAbs(config.TLS.Certificate) && filepath.IsAbs(config.TLS.Key) && filepath.IsAbs(config.TLS.CA) &&
+		(config.PreviousKey == "" && config.PreviousUntil.IsZero() ||
+			filepath.IsAbs(config.PreviousKey) && !config.PreviousUntil.IsZero())
 }
 
 func loadConfig(name string) (configuration, []byte, error) {
@@ -43,38 +61,61 @@ func loadConfig(name string) (configuration, []byte, error) {
 		return c, nil, err
 	}
 	if dec.Decode(new(json.RawMessage)) != io.EOF || !filepath.IsAbs(c.Root) ||
-		!filepath.IsAbs(c.Socket) || !filepath.IsAbs(c.Key) ||
+		!filepath.IsAbs(c.Key) ||
+		(c.Remote == nil && !filepath.IsAbs(c.Socket) || c.Remote != nil && (c.Socket != "" || !c.Remote.valid())) ||
 		c.Policy.Site == "" || c.Policy.Theme == "" || c.Policy.Revision < 1 ||
 		len(c.Policy.Files) == 0 || len(c.Policy.Routes) == 0 {
 		return c, nil, errors.New("invalid theme worker configuration")
 	}
-	info, err := os.Stat(c.Key)
-	if err != nil {
-		return c, nil, err
+	key, err := loadSigningKey(c.Key)
+	return c, key, err
+}
+
+func loadSigningKey(path string) ([]byte, error) {
+	if !filepath.IsAbs(path) {
+		return nil, errors.New("theme worker key requires an absolute path")
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 128 {
-		return c, nil, errors.New("theme worker key requires a private, regular file")
-	}
-	raw, err := os.ReadFile(c.Key)
+	file, err := os.Open(path)
 	if err != nil {
-		return c, nil, err
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 128 {
+		return nil, errors.New("theme worker key requires a private, regular file")
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, 129))
+	if err != nil || len(raw) > 128 {
+		return nil, errors.New("invalid theme worker key")
 	}
 	key, err := hex.DecodeString(string(bytes.TrimSpace(raw)))
 	if err != nil || len(key) != 32 {
-		return c, nil, errors.New("invalid theme worker key")
+		return nil, errors.New("invalid theme worker key")
 	}
-	return c, key, nil
+	return key, nil
 }
 
 func serve(ctx context.Context, cfg configuration, key []byte) error {
-	listener, lock, err := listenThemeSocket(cfg.Socket)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	defer listener.Close()
 	worker := themeartifact.Store{Root: cfg.Root, Policy: cfg.Policy, Key: key}
-	server := &http.Server{Handler: worker.Handler(), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 25 * time.Second}
+	var listener net.Listener
+	var handler http.Handler
+	if cfg.Remote == nil {
+		socket, lock, err := listenThemeSocket(cfg.Socket)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		listener, handler = socket, worker.Handler()
+	} else {
+		remote, err := listenThemeRemote(worker, *cfg.Remote)
+		if err != nil {
+			return err
+		}
+		listener, handler = remote.listener, remote.handler
+	}
+	defer listener.Close()
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second,
+		WriteTimeout: 25 * time.Second, IdleTimeout: 30 * time.Second}
 	shutdown := make(chan error, 1)
 	go func() {
 		<-ctx.Done()
@@ -86,6 +127,36 @@ func serve(ctx context.Context, cfg configuration, key []byte) error {
 		return err
 	}
 	return <-shutdown
+}
+
+type remoteService struct {
+	listener net.Listener
+	handler  http.Handler
+}
+
+func listenThemeRemote(worker themeartifact.Store, config remoteConfiguration) (remoteService, error) {
+	var service remoteService
+	tlsConfig, err := themeartifact.LoadServerTLS(config.TLS)
+	if err != nil {
+		return service, err
+	}
+	var previous []themeartifact.RemoteSigningKey
+	if config.PreviousKey != "" && time.Now().Before(config.PreviousUntil) {
+		key, err := loadSigningKey(config.PreviousKey)
+		if err != nil {
+			return service, err
+		}
+		previous = append(previous, themeartifact.RemoteSigningKey{Key: key, ValidUntil: config.PreviousUntil})
+	}
+	handler, err := worker.RemoteHandler(config.RemoteScope, previous...)
+	if err != nil {
+		return service, err
+	}
+	listener, err := net.Listen("tcp", config.Listen)
+	if err != nil {
+		return service, err
+	}
+	return remoteService{listener: tls.NewListener(listener, tlsConfig), handler: handler}, nil
 }
 
 func listenThemeSocket(socket string) (*net.UnixListener, *os.File, error) {

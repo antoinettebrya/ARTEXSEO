@@ -45,6 +45,7 @@ type SEOTemplateSourceFile struct {
 // hashes against the latest signed WordPress source ledger before admission.
 type SEOTemplateImplementationRequest struct {
 	Preview            bool                           `json:"isolated_preview_enabled,omitempty"`
+	Workers            []themeartifact.RemoteScope    `json:"remote_workers,omitempty"`
 	Site               string                         `json:"site_id"`
 	Goal               string                         `json:"goal"`
 	Connection         string                         `json:"connection_id"`
@@ -177,6 +178,9 @@ func prepareSEOTemplateImplementation(ctx context.Context, tx *sql.Tx, req SEOTe
 		req.Impact == nil || len(req.Impact.Routes) <= seoMaxTaskPaths) ||
 		req.Impact != nil && len(req.Impact.Routes) > seoMaxTaskPaths && req.BatchContract != seoTemplateBatchContract {
 		return nil, ErrSEOReleaseAuthority
+	}
+	if err := requireSEOTemplateWorkerScope(ctx, tx, req); err != nil {
+		return nil, err
 	}
 	implementation := p.Settings.Implementation
 	if p.Settings.Directory != nil {
@@ -383,6 +387,7 @@ func (d *DB) BuildSEOTemplateCandidateInput(ctx context.Context, stage SEOClaime
 		return nil, err
 	}
 	input := &SEOTemplateCandidateInput{Run: *run}
+	input.Run.Workers = nil
 	if run.Elementor != nil {
 		header := *run.Elementor
 		header.Slots = nil

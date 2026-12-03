@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,11 +16,12 @@ import (
 )
 
 type seoMountedTheme struct {
-	Site    string `json:"site_id"`
-	Root    string `json:"store_root"`
-	Preview string `json:"preview_executable,omitempty"`
-	Socket  string `json:"worker_socket,omitempty"`
-	KeyFile string `json:"worker_key_file,omitempty"`
+	Site          string                 `json:"site_id"`
+	Root          string                 `json:"store_root"`
+	Preview       string                 `json:"preview_executable,omitempty"`
+	Socket        string                 `json:"worker_socket,omitempty"`
+	KeyFile       string                 `json:"worker_key_file,omitempty"`
+	RemoteWorkers []seoRemoteThemeWorker `json:"remote_workers,omitempty"`
 }
 
 func seoMountedThemes() map[string]seoMountedTheme {
@@ -42,6 +44,16 @@ func seoMountedThemes() map[string]seoMountedTheme {
 	for _, item := range configured {
 		if item.Site == "" || item.Root != "" && !filepath.IsAbs(item.Root) || item.Preview != "" && !filepath.IsAbs(item.Preview) || (item.Socket != "" || item.KeyFile != "") && (!filepath.IsAbs(item.Socket) || !filepath.IsAbs(item.KeyFile)) || out[item.Site].Site != "" {
 			return nil
+		}
+		if len(item.RemoteWorkers) > 8 || len(item.RemoteWorkers) > 0 && (item.Socket != "" || item.KeyFile != "" || item.Root == "") {
+			return nil
+		}
+		ids := make(map[string]bool, len(item.RemoteWorkers))
+		for _, worker := range item.RemoteWorkers {
+			if !worker.valid() || ids[worker.Scope.Worker] || worker.Scope.Installation != item.RemoteWorkers[0].Scope.Installation {
+				return nil
+			}
+			ids[worker.Scope.Worker] = true
 		}
 		out[item.Site] = item
 	}
@@ -85,8 +97,9 @@ func (s *Server) startSEOTemplateImplementation(ctx context.Context, due db.SEOT
 		}()
 	}
 	classic := implementation.BlockID == "" && implementation.ElementorID == 0
+	workerAvailable := len(config.RemoteWorkers) == 1 || config.KeyFile != "" && config.Socket != ""
 	if classic && config.Root == "" || !classic && config.Preview == "" ||
-		implementation.AutoPublish && (config.Preview == "" || classic && (config.KeyFile == "" || config.Socket == "")) {
+		implementation.AutoPublish && (config.Preview == "" || classic && !workerAvailable) {
 		waitReason = "template_directory_runner_unavailable"
 		return false
 	}
@@ -133,11 +146,15 @@ func (s *Server) startSEOTemplateImplementation(ctx context.Context, due db.SEOT
 	} else {
 		paths := due.Paths()
 		slices.Sort(paths)
-		store := themeartifact.Store{Root: config.Root, Policy: themeartifact.Policy{Site: p.Site, Theme: implementation.Theme, Revision: p.Revision, Files: paths}}
-		source, err := store.Source(paths)
+		policy := themeartifact.Policy{Site: p.Site, Theme: implementation.Theme, Revision: p.Revision, Routes: implementation.Routes, Files: paths}
+		source, workers, err := s.collectSEOClassicThemeSource(ctx, config, due, policy, paths)
 		if err != nil {
+			if errors.Is(err, errSEOThemePreviewMirror) {
+				waitReason = errSEOThemePreviewMirror.Error()
+			}
 			return false
 		}
+		task.Workers = workers
 		sourceVersion, task.SourceManifest = source.Version, source.Manifest
 		for _, path := range paths {
 			body := source.Sources[path]

@@ -85,32 +85,41 @@ func (s Store) Handler() http.Handler {
 			writeControlError(w, http.StatusForbidden, "invalid_authorization")
 			return
 		}
-		var receipt Receipt
-		var err error
-		switch request.Action {
-		case "apply":
-			receipt, err = s.Apply(*request.Artifact, request.Proof, now)
-		case "status":
-			receipt, err = s.Status(request.Operation)
-			if err == nil && request.Payload != "" && request.Payload != receipt.Payload {
-				err = ErrIdentity
-			}
-		case "restore":
-			receipt, err = s.Restore(request.Operation, request.Payload)
-		}
-		switch {
-		case err == nil:
-			_ = json.NewEncoder(w).Encode(receipt)
-		case errors.Is(err, ErrAbsent):
-			writeControlError(w, http.StatusNotFound, "receipt_absent")
-		case errors.Is(err, ErrConflict):
-			writeControlError(w, http.StatusConflict, "source_changed")
-		case errors.Is(err, ErrIdentity), errors.Is(err, ErrScope):
-			writeControlError(w, http.StatusForbidden, "invalid_authorization")
-		default:
-			writeControlError(w, http.StatusServiceUnavailable, "deployment_unavailable")
-		}
+		receipt, err := s.executeControl(request, now)
+		writeControlResult(w, receipt, err)
 	})
+}
+
+func (s Store) executeControl(request ControlRequest, now time.Time) (Receipt, error) {
+	switch request.Action {
+	case "apply":
+		return s.Apply(*request.Artifact, request.Proof, now)
+	case "status":
+		receipt, err := s.Status(request.Operation)
+		if err == nil && request.Payload != "" && request.Payload != receipt.Payload {
+			err = ErrIdentity
+		}
+		return receipt, err
+	case "restore":
+		return s.Restore(request.Operation, request.Payload)
+	default:
+		return Receipt{}, ErrIdentity
+	}
+}
+
+func writeControlResult(w http.ResponseWriter, receipt Receipt, err error) {
+	switch {
+	case err == nil:
+		_ = json.NewEncoder(w).Encode(receipt)
+	case errors.Is(err, ErrAbsent):
+		writeControlError(w, http.StatusNotFound, "receipt_absent")
+	case errors.Is(err, ErrConflict):
+		writeControlError(w, http.StatusConflict, "source_changed")
+	case errors.Is(err, ErrIdentity), errors.Is(err, ErrScope):
+		writeControlError(w, http.StatusForbidden, "invalid_authorization")
+	default:
+		writeControlError(w, http.StatusServiceUnavailable, "deployment_unavailable")
+	}
 }
 
 func writeControlError(w http.ResponseWriter, status int, code string) {
