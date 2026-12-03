@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -31,6 +32,10 @@ func TestWordPressTemplateResponsivePublicProof(t *testing.T) {
 		classicNew
 		elementorOld
 		elementorNew
+		directoryBefore
+		directoryAfter
+		directoryArticleMissing
+		directoryHomeUnexpected
 	)
 	const (
 		oldBlockMarkup = `<main><div class="old-layout"><p>相同正文</p></div></main>`
@@ -39,7 +44,21 @@ func TestWordPressTemplateResponsivePublicProof(t *testing.T) {
 		classicAfter   = `<style>div.feature {background-color: green;} @media(max-width:500px){div.feature{background-color: blue}}</style><main><div class="feature"><p>相同正文</p></div></main>`
 		elementorCSS   = "/wp-content/uploads/elementor/css/post-8.css"
 		elementorPage  = `<link rel="stylesheet" id="elementor-post-8-css" href="` + elementorCSS + `?ver=approved"><main><div class="elementor-8" data-elementor-id="8"><div class="elementor-element elementor-element-abc1234" data-id="abc1234"><p>相同正文</p></div></div></main>`
+		articleRoute   = "/impact-article/"
+		beforeCSS      = ".directory-feature {color: red;}"
+		afterCSS       = ".directory-feature {color: blue;}"
 	)
+	directoryMarkup := func(route string, state int32) string {
+		class := ""
+		if route == articleRoute && state != directoryArticleMissing || route == "/" && state == directoryHomeUnexpected {
+			class = ` class="directory-feature"`
+		}
+		style := afterCSS
+		if state == directoryBefore {
+			style = beforeCSS
+		}
+		return "<style>" + style + "</style><main><div" + class + ">相同正文</div></main>"
+	}
 	var phase, actualStylesheet, wrongStylesheet atomic.Int32
 	endpoint := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == elementorCSS {
@@ -72,6 +91,8 @@ func TestWordPressTemplateResponsivePublicProof(t *testing.T) {
 			markup = classicAfter
 		case elementorOld, elementorNew:
 			markup = elementorPage
+		case directoryBefore, directoryAfter, directoryArticleMissing, directoryHomeUnexpected:
+			markup = directoryMarkup(r.URL.Path, phase.Load())
 		}
 		_, _ = w.Write([]byte(markup))
 	}))
@@ -164,4 +185,69 @@ func TestWordPressTemplateResponsivePublicProof(t *testing.T) {
 		t.Fatalf("Chromium used the wrong Elementor CSS resource: exact=%d unversioned=%d", actualStylesheet.Load(), wrongStylesheet.Load())
 	}
 	t.Logf("verified class-only HTTP 200, stale classic styles, desktop/mobile divergence and exact Elementor CSS (%d browser loads)", actualStylesheet.Load())
+
+	t.Run("DirectoryRouteStyleApplicability", func(t *testing.T) {
+		probes, err := wordpress.TemplateRouteStyleProbes(beforeCSS, afterCSS, true)
+		if err != nil || len(probes) != 1 {
+			t.Fatalf("directory stylesheet probes = %+v, %v", probes, err)
+		}
+		collect := func(state int32) []db.SEOTemplateFrameDigest {
+			t.Helper()
+			phase.Store(state)
+			frames := []db.SEOTemplateFrameDigest{}
+			for _, route := range []string{"/", articleRoute} {
+				query := db.SEOTemplatePreviewProof{Frames: []db.SEOTemplateFrameDigest{
+					{Route: route, Width: 1440, ComputedStyles: probes},
+					{Route: route, Width: 412, ComputedStyles: probes},
+				}}
+				got, ok := s.captureSEOTemplateComputedStyles(t.Context(), wpFixtureOrigin, route, query, wpFixtureSite)
+				if !ok {
+					t.Fatalf("cannot capture Chromium route %s in state %d", route, state)
+				}
+				frames = append(frames, got...)
+			}
+			return frames
+		}
+		approved := db.SEOTemplatePreviewProof{ImpactManifest: wordpress.Hash([]byte("route-style-manifest")), StyleProbes: probes}
+		packet := db.SEOTemplateRenderedPreview{ImpactManifest: approved.ImpactManifest, StyleBaseline: collect(directoryBefore)}
+		proposal := func(state int32) []db.SEOTemplateRenderCapture {
+			var captures []db.SEOTemplateRenderCapture
+			for _, frame := range collect(state) {
+				captures = append(captures, db.SEOTemplateRenderCapture{Route: frame.Route, Width: frame.Width,
+					ComputedStyles: frame.ComputedStyles})
+			}
+			return captures
+		}
+		packet.Captures = proposal(directoryArticleMissing)
+		if err := packet.ResolveRouteStyles(probes); !errors.Is(err, db.ErrSEOTemplateStyleRelationship) {
+			t.Fatalf("approved an absent article selector: %v", err)
+		}
+		packet.Captures = proposal(directoryAfter)
+		if err := packet.ResolveRouteStyles(probes); err != nil {
+			t.Fatal(err)
+		}
+		for _, capture := range packet.Captures {
+			expected := "required_present"
+			if capture.Route == "/" {
+				expected = "not_applicable"
+			}
+			if len(capture.StyleRequirements) != 1 || capture.StyleRequirements[0].Status != expected {
+				t.Fatalf("unexpected %s %dpx applicability: %+v", capture.Route, capture.Width, capture.StyleRequirements)
+			}
+			render, body := wordpress.TemplateRenderDigests(directoryMarkup(capture.Route, directoryAfter), wpFixtureOrigin, capture.Route)
+			approved.Frames = append(approved.Frames, db.SEOTemplateFrameDigest{Route: capture.Route, Width: capture.Width,
+				PublicRenderHash: render, PublicBodyHash: body, ComputedStyles: capture.ComputedStyles, StyleRequirements: capture.StyleRequirements})
+		}
+		checkRoute := func(state int32, route string, want seoTemplatePublicResult) {
+			t.Helper()
+			phase.Store(state)
+			if got := s.checkSEOTemplateRender(t.Context(), wpFixtureOrigin, "fixture", route, approved, wpFixtureSite); got != want {
+				t.Fatalf("route %s in state %d = %v, expected %v", route, state, got, want)
+			}
+		}
+		checkRoute(directoryAfter, "/", seoTemplatePublicMatched)
+		checkRoute(directoryAfter, articleRoute, seoTemplatePublicMatched)
+		checkRoute(directoryArticleMissing, articleRoute, seoTemplatePublicMismatch)
+		checkRoute(directoryHomeUnexpected, "/", seoTemplatePublicMismatch)
+	})
 }

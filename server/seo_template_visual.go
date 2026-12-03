@@ -36,7 +36,7 @@ func (s *Server) runSEOTemplateVisual(ctx context.Context, stage db.SEOClaimedWo
 		if err := provider.WaitReady(ctx); err != nil {
 			return db.SEOWorkflowOutput{}, err
 		}
-		work, err := s.m.pg.BeginSEOTemplateVisual(ctx, stage.SharedTaskID, stage.Intent, token, model, proof.Candidate)
+		work, err := s.m.pg.BeginSEOTemplateVisual(ctx, stage.SharedTaskID, stage.Intent, token, model, proof.Candidate, proof.ImpactManifest)
 		if errors.Is(err, db.ErrSEOModelUnavailable) {
 			continue
 		}
@@ -63,6 +63,7 @@ func (s *Server) runSEOTemplateVisual(ctx context.Context, stage db.SEOClaimedWo
 			s.engine.seoHealth.RecordCall(ctx, model.ProfileID, false, false, providerErr)
 		}
 		result := classifySEOTemplateVisual(reply, providerErr, proof.Candidate, int(snapshot.Budget.StageTokens))
+		result.ImpactManifest = proof.ImpactManifest
 		receiptStatus := "ok"
 		if providerErr != nil {
 			receiptStatus = "error"

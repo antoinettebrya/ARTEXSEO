@@ -16,14 +16,15 @@ import (
 const SEOTemplatePreviewStage = "template_preview"
 
 type SEOTemplateRenderCapture struct {
-	Route          string                              `json:"route"`
-	Width          int                                 `json:"width"`
-	TemplateHash   string                              `json:"template_sha256"`
-	Screenshot     []byte                              `json:"screenshot"`
-	PublicBodyHash string                              `json:"public_body_sha256,omitempty"`
-	PublicHTML     string                              `json:"public_html,omitempty"`
-	Stylesheets    []wordpress.TemplateStylesheetProof `json:"stylesheets,omitempty"`
-	ComputedStyles []wordpress.TemplateComputedStyle   `json:"computed_styles,omitempty"`
+	Route             string                              `json:"route"`
+	Width             int                                 `json:"width"`
+	TemplateHash      string                              `json:"template_sha256"`
+	Screenshot        []byte                              `json:"screenshot"`
+	PublicBodyHash    string                              `json:"public_body_sha256,omitempty"`
+	PublicHTML        string                              `json:"public_html,omitempty"`
+	Stylesheets       []wordpress.TemplateStylesheetProof `json:"stylesheets,omitempty"`
+	ComputedStyles    []wordpress.TemplateComputedStyle   `json:"computed_styles,omitempty"`
+	StyleRequirements []SEOTemplateStyleRequirement       `json:"-"`
 }
 
 type SEOTemplateRenderedPreview struct {
@@ -36,6 +37,8 @@ type SEOTemplateRenderedPreview struct {
 	Captures         []SEOTemplateRenderCapture  `json:"captures"`
 	Failures         []SEOTemplatePreviewFailure `json:"failures,omitempty"`
 	NativeTarget     string                      `json:"native_target_sha256,omitempty"`
+	ImpactManifest   string                      `json:"impact_manifest_sha256,omitempty"`
+	StyleBaseline    []SEOTemplateFrameDigest    `json:"-"`
 }
 
 type SEOTemplatePreviewFailure struct {
@@ -53,17 +56,19 @@ type SEOTemplatePreviewProof struct {
 	Frames           []SEOTemplateFrameDigest          `json:"frames"`
 	NativeTarget     string                            `json:"native_target_sha256,omitempty"`
 	StyleProbes      []wordpress.TemplateComputedStyle `json:"style_probes,omitempty"`
+	ImpactManifest   string                            `json:"impact_manifest_sha256,omitempty"`
 }
 
 type SEOTemplateFrameDigest struct {
-	Route            string                              `json:"route"`
-	Width            int                                 `json:"width"`
-	TemplateHash     string                              `json:"template_sha256"`
-	SHA              string                              `json:"sha256"`
-	PublicBodyHash   string                              `json:"public_body_sha256,omitempty"`
-	PublicRenderHash string                              `json:"public_render_sha256,omitempty"`
-	Stylesheets      []wordpress.TemplateStylesheetProof `json:"stylesheets,omitempty"`
-	ComputedStyles   []wordpress.TemplateComputedStyle   `json:"computed_styles,omitempty"`
+	Route             string                              `json:"route"`
+	Width             int                                 `json:"width"`
+	TemplateHash      string                              `json:"template_sha256"`
+	SHA               string                              `json:"sha256"`
+	PublicBodyHash    string                              `json:"public_body_sha256,omitempty"`
+	PublicRenderHash  string                              `json:"public_render_sha256,omitempty"`
+	Stylesheets       []wordpress.TemplateStylesheetProof `json:"stylesheets,omitempty"`
+	ComputedStyles    []wordpress.TemplateComputedStyle   `json:"computed_styles,omitempty"`
+	StyleRequirements []SEOTemplateStyleRequirement       `json:"style_requirements,omitempty"`
 }
 
 func (run SEOTemplateImplementationRun) StyleProbes(changes []themeartifact.Change) ([]wordpress.TemplateComputedStyle, error) {
@@ -88,7 +93,11 @@ func (run SEOTemplateImplementationRun) StyleProbes(changes []themeartifact.Chan
 		}
 		switch {
 		case strings.HasSuffix(change.Path, ".php"), strings.HasSuffix(change.Path, ".html"), strings.HasSuffix(change.Path, ".css"):
-			probes, err := wordpress.TemplateStyleProbes(before, string(change.Data), strings.HasSuffix(change.Path, ".css"))
+			extract := wordpress.TemplateStyleProbes
+			if run.ImpactDigest() != "" {
+				extract = wordpress.TemplateRouteStyleProbes
+			}
+			probes, err := extract(before, string(change.Data), strings.HasSuffix(change.Path, ".css"))
 			if err != nil {
 				return nil, err
 			}
@@ -136,8 +145,9 @@ ORDER BY c.revision DESC LIMIT 1`, task.site, task.task).Scan(&revision, &approv
 		return proof, err
 	}
 	proof = SEOTemplatePreviewProof{Candidate: approved, Target: target, StaticProof: packet.StaticProof,
-		WordPressVersion: packet.WordPressVersion, Checks: packet.Checks, NativeTarget: packet.NativeTarget}
+		WordPressVersion: packet.WordPressVersion, Checks: packet.Checks, NativeTarget: packet.NativeTarget, ImpactManifest: packet.ImpactManifest}
 	if packet.Contract != "WordPressThemePreview@1" || packet.Candidate != approved || packet.Target != target ||
+		packet.ImpactManifest != run.ImpactDigest() ||
 		!wordpress.ValidHash(packet.StaticProof) || packet.WordPressVersion == "" || len(packet.WordPressVersion) > 24 ||
 		run.Elementor != nil && !wordpress.ValidHash(packet.NativeTarget) || len(packet.Captures) != 2*len(run.Policy.Routes) || len(packet.Checks) > 16 {
 		return proof, ErrSEOTaskInput
@@ -163,6 +173,11 @@ ORDER BY c.revision DESC LIMIT 1`, task.site, task.task).Scan(&revision, &approv
 	if err != nil {
 		return proof, ErrSEOTaskInput
 	}
+	if proof.ImpactManifest != "" {
+		if err := packet.ResolveRouteStyles(proof.StyleProbes); err != nil {
+			return proof, err
+		}
+	}
 	requiredStyles := make(map[string]string)
 	for _, change := range changes {
 		if strings.HasSuffix(change.Path, ".css") {
@@ -182,9 +197,13 @@ ORDER BY c.revision DESC LIMIT 1`, task.site, task.task).Scan(&revision, &approv
 			return proof, ErrSEOTaskInput
 		}
 		renderHash, bodyHash := wordpress.TemplateRenderDigests(frame.PublicHTML, tx.Site.Origin, frame.Route)
+		digest := SEOTemplateFrameDigest{Route: frame.Route, Width: frame.Width,
+			TemplateHash: frame.TemplateHash, PublicRenderHash: renderHash,
+			Stylesheets: frame.Stylesheets, ComputedStyles: frame.ComputedStyles, SHA: wordpress.Hash(frame.Screenshot),
+			StyleRequirements: frame.StyleRequirements}
 		if run.Policy.AutoPublish && !wordpress.ValidHash(renderHash) || len(frame.Stylesheets) > 16 ||
 			len(frame.ComputedStyles) > wordpress.MaxTemplateStyleProbes || len(frame.Stylesheets) != 0 && len(frame.ComputedStyles) == 0 ||
-			!proof.RequiredStylesObserved(frame.ComputedStyles) ||
+			!proof.RequiredFrameStylesObserved(digest) ||
 			!wordpress.MatchTemplateStyleClasses(frame.PublicHTML, frame.ComputedStyles) ||
 			bodyHash != "" && frame.PublicBodyHash != "" && frame.PublicBodyHash != bodyHash {
 			return proof, ErrSEOTaskInput
@@ -209,9 +228,8 @@ ORDER BY c.revision DESC LIMIT 1`, task.site, task.task).Scan(&revision, &approv
 			matchedStyles[stylesheet.Path] = true
 		}
 		seen[key] = true
-		proof.Frames = append(proof.Frames, SEOTemplateFrameDigest{Route: frame.Route, Width: frame.Width,
-			TemplateHash: frame.TemplateHash, PublicBodyHash: bodyHash, PublicRenderHash: renderHash,
-			Stylesheets: frame.Stylesheets, ComputedStyles: frame.ComputedStyles, SHA: wordpress.Hash(frame.Screenshot)})
+		digest.PublicBodyHash = bodyHash
+		proof.Frames = append(proof.Frames, digest)
 	}
 	if len(requiredStyles) != len(matchedStyles) {
 		return proof, ErrSEOTaskInput
@@ -236,7 +254,7 @@ ORDER BY c.revision DESC LIMIT 1`, task.site, task.task).Scan(&revision, &approv
 	err = tx.q.QueryRowContext(ctx, `SELECT record FROM seo.template_preview_results WHERE (site_id,task_id,revision)=($1,$2,$3)`,
 		task.site, task.task, revision).Scan(&existing)
 	if err == nil {
-		if json.Unmarshal(existing, &proof) != nil {
+		if json.Unmarshal(existing, &proof) != nil || proof.Candidate != approved || proof.ImpactManifest != run.ImpactDigest() {
 			return proof, ErrSEOTaskInput
 		}
 		return proof, tx.Commit()

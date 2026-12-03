@@ -414,17 +414,21 @@ WHERE (run.site_id,run.task_id)=($1,$2) AND v.route=$3`, site, task, route.Route
 func (s *Server) seoThemeFileArtifact(ctx context.Context, stage db.SEOClaimedWorkflowStage,
 	prepared db.SEOReviewedTemplateCandidate, proof db.SEOTemplatePreviewProof, policy themeartifact.Policy, key []byte) (*db.SEOTemplateFileRelease, error) {
 	ref, visual, err := s.m.pg.SEOTemplateVisualEvidence(ctx, stage.SiteID, stage.TaskID, proof.Candidate)
-	if err != nil || prepared.Candidate.Hash != proof.Candidate {
+	impact := prepared.Run.ImpactDigest()
+	if err != nil || prepared.Candidate.Hash != proof.Candidate || proof.ImpactManifest != impact || visual.ImpactManifest != impact {
 		return nil, db.ErrSEOReleaseAuthority
 	}
 	now := time.Now().UTC()
 	expiration := now.Add(2 * time.Minute)
 	a := themeartifact.Artifact{Version: themeartifact.Contract, ID: uuid.NewString(), Site: stage.SiteID, Theme: policy.Theme,
-		Task: stage.TaskID, Adapter: "classic_theme_files@1", PolicyRevision: policy.Revision, TemplateEvidence: wordpress.Digest(prepared.Run.Evidence),
+		Task: stage.TaskID, Adapter: themeartifact.ClassicAdapter, PolicyRevision: policy.Revision, TemplateEvidence: wordpress.Digest(prepared.Run.Evidence),
 		Source: prepared.Run.SourceHash, Target: proof.Target, Issued: now, Expires: expiration, Changes: prepared.Candidate.Changes,
 		Evidence: themeartifact.Evidence{CodeRole: wordpress.Digest(prepared.Candidate.Writer), ReviewRole: wordpress.Digest(prepared.Reviewer),
 			VisualRole: wordpress.Digest(ref), CodeReview: wordpress.Digest(prepared.Review), VisualReview: wordpress.Digest(visual),
 			StaticCheck: proof.StaticProof, NativeVersion: proof.WordPressVersion}}
+	if impact != "" {
+		a.Adapter, a.TemplateEvidence = themeartifact.ClassicDirectoryAdapter, impact
+	}
 	for _, route := range policy.Routes {
 		result := themeartifact.Check{Route: route}
 		for _, frame := range proof.Frames {

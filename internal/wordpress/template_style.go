@@ -17,11 +17,27 @@ const MaxTemplateStyleProbes = 64
 // TemplateStyleProbes selects the browser observations required by changes in a
 // stylesheet or static markup. The resulting values come from isolated preview.
 func TemplateStyleProbes(before, after string, stylesheet bool) ([]TemplateComputedStyle, error) {
+	return templateStyleProbes(before, after, stylesheet, false)
+}
+
+// TemplateRouteStyleProbes additionally identifies the corresponding selector
+// in the unmodified source when its location can be derived from the change.
+func TemplateRouteStyleProbes(before, after string, stylesheet bool) ([]TemplateComputedStyle, error) {
+	return templateStyleProbes(before, after, stylesheet, true)
+}
+
+func templateStyleProbes(before, after string, stylesheet, trackOriginal bool) ([]TemplateComputedStyle, error) {
 	if before == after {
 		return nil, nil
 	}
 	if stylesheet {
-		return stylesheetProbes(before, after)
+		probes, err := stylesheetProbes(before, after)
+		if trackOriginal {
+			for i := range probes {
+				probes[i].OriginalSelector = probes[i].Selector
+			}
+		}
+		return probes, err
 	}
 	if !slices.Equal(phpStyleExpressions(before), phpStyleExpressions(after)) {
 		return nil, ErrUnsupported
@@ -38,16 +54,25 @@ func TemplateStyleProbes(before, after string, stylesheet bool) ([]TemplateCompu
 	if err != nil {
 		return nil, err
 	}
+	if trackOriginal {
+		for i := range probes {
+			probes[i].OriginalSelector = probes[i].Selector
+		}
+	}
 	for key, old := range oldMarkup {
 		if _, ok := newMarkup[key]; !ok && old.hasStyle() {
 			// The existing render projection covers supported semantic nodes.
 			// A removed styled container also needs a public DOM absence check.
 			selector := old.selector(templateMarkupStyle{})
-			probes = append(probes, TemplateComputedStyle{Selector: selector, Property: "display", Missing: true})
+			probe := TemplateComputedStyle{Selector: selector, Property: "display", Missing: true}
+			if trackOriginal {
+				probe.OriginalSelector = selector
+			}
+			probes = append(probes, probe)
 		}
 	}
 	for key, desired := range newMarkup {
-		old := oldMarkup[key]
+		old, exists := oldMarkup[key]
 		if old.class == desired.class && old.style == desired.style && maps.Equal(old.block, desired.block) {
 			continue
 		}
@@ -87,7 +112,11 @@ func TemplateStyleProbes(before, after string, stylesheet bool) ([]TemplateCompu
 			properties["attribute-style"] = ""
 		}
 		for property, expected := range properties {
-			probes = append(probes, TemplateComputedStyle{Selector: selector, Property: property, Value: expected})
+			probe := TemplateComputedStyle{Selector: selector, Property: property, Value: expected}
+			if trackOriginal && exists {
+				probe.OriginalSelector = old.selector(templateMarkupStyle{})
+			}
+			probes = append(probes, probe)
 		}
 	}
 	return MergeTemplateStyleProbes(probes)
@@ -142,8 +171,17 @@ func MergeTemplateStyleProbes(probes []TemplateComputedStyle) ([]TemplateCompute
 		if !probe.ValidProbe() {
 			return nil, ErrUnsupported
 		}
+		if probe.OriginalSelector != "" && !templateStyleSelector.MatchString(probe.OriginalSelector) {
+			return nil, ErrUnsupported
+		}
 		k := key{probe.Selector, probe.Property}
 		existing, found := seen[k]
+		if found && existing.OriginalSelector != probe.OriginalSelector {
+			// Ambiguous provenance still requires the candidate selector to be
+			// present. It cannot establish a route where the probe is inapplicable.
+			existing.OriginalSelector, probe.OriginalSelector = "", ""
+			seen[k] = existing
+		}
 		if !found || existing.Value == "" && !existing.Missing {
 			seen[k] = probe
 		} else if (probe.Value != "" || probe.Missing) && existing != probe {

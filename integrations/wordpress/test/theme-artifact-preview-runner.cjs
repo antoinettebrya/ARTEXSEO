@@ -38,6 +38,7 @@ assert.ok(captures.every((capture) => capture.stylesheets.length === 1 &&
   capture.stylesheets[0].path === "style.css" && capture.stylesheets[0].sha256 === expected[1].sha256));
 process.stdout.write(JSON.stringify({
   contract_version: request.contract_version, candidate_sha256: request.candidate_sha256,
+  impact_manifest_sha256: request.impact_manifest_sha256,
   target_manifest_sha256: request.target_manifest_sha256, wordpress_version: "7.1.5",
   static_validation_sha256: hash(Buffer.concat([parsed, display])),
   checks: ["php_syntax", "php_display_scope", "native_template", "content", "navigation", "indexing"],

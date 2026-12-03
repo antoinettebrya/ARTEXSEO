@@ -52,12 +52,12 @@ func (s *Server) checkSEOTemplateRender(ctx context.Context, origin, theme, rout
 	if !sameSEOAssetPath(page.URL, origin, route) || !page.MainFound || page.NoIndex {
 		return seoTemplatePublicMismatch
 	}
-	var desktop bool
+	var desktop, mobile bool
 	for _, frame := range proof.Frames {
 		if frame.Route != route {
 			continue
 		}
-		if !proof.RequiredStylesObserved(frame.ComputedStyles) {
+		if !proof.RequiredFrameStylesObserved(frame) {
 			return seoTemplatePublicUnavailable
 		}
 		if frame.Width == 1440 {
@@ -68,8 +68,11 @@ func (s *Server) checkSEOTemplateRender(ctx context.Context, origin, theme, rout
 				return seoTemplatePublicMismatch
 			}
 		}
+		if frame.Width == 412 {
+			mobile = true
+		}
 	}
-	if !desktop {
+	if !desktop || proof.ImpactManifest != "" && !mobile {
 		return seoTemplatePublicUnavailable
 	}
 	return s.checkSEOTemplateComputedStyles(ctx, origin, route, proof.Frames, site...)
@@ -119,6 +122,46 @@ func (s *Server) captureSEOTemplateComputedStyles(ctx context.Context, origin, r
 		frames = append(frames, db.SEOTemplateFrameDigest{Route: route, Width: frame.Width, ComputedStyles: frame.Styles})
 	}
 	return frames, true
+}
+
+// Directory applicability is based on the current public document before
+// rendering a candidate. The isolated renderer supplies only proposed values.
+func (s *Server) captureSEOTemplateStyleBaseline(ctx context.Context, run *db.SEOTemplateImplementationRun,
+	probes []wordpress.TemplateComputedStyle) ([]db.SEOTemplateFrameDigest, error) {
+	if run.Impact == nil || len(probes) == 0 {
+		return nil, nil
+	}
+	tx, err := s.m.pg.BeginSEOBridge(ctx, run.Site, "")
+	if err != nil {
+		return nil, err
+	}
+	connection, err := tx.Connection(run.Connection)
+	tx.Close()
+	if err != nil || connection.Revision != run.ConnectionRevision || connection.Remote != run.Impact.Installation ||
+		connection.Status != "verified" {
+		return nil, db.ErrSEOTemplateStyleRelationship
+	}
+	originalProbes := make([]wordpress.TemplateComputedStyle, 0, len(probes))
+	for _, probe := range probes {
+		selector := probe.Selector
+		if probe.OriginalSelector != "" {
+			selector = probe.OriginalSelector
+		}
+		originalProbes = append(originalProbes, wordpress.TemplateComputedStyle{Selector: selector, Property: probe.Property})
+	}
+	var baseline []db.SEOTemplateFrameDigest
+	for _, route := range run.Policy.Routes {
+		proof := db.SEOTemplatePreviewProof{Frames: []db.SEOTemplateFrameDigest{
+			{Route: route, Width: 1440, ComputedStyles: originalProbes},
+			{Route: route, Width: 412, ComputedStyles: originalProbes},
+		}}
+		frames, ok := s.captureSEOTemplateComputedStyles(ctx, connection.Origin, route, proof, run.Site)
+		if !ok {
+			return nil, db.ErrSEOTemplateStyleRelationship
+		}
+		baseline = append(baseline, frames...)
+	}
+	return baseline, nil
 }
 
 func (s *Server) captureSEONativeBlockPublic(ctx context.Context, origin, route string) (db.SEONativeTemplatePublicProof, bool) {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/wordpress/themeartifact"
 )
 
 // Template dispatch has its own durable status, while execution continues to
@@ -86,18 +88,38 @@ func (d *DB) BeginSEOTemplateDispatch(ctx context.Context, shared, intent int64,
 	if _, err := prepareSEOTemplateImplementation(ctx, tx.q, run.SEOTemplateImplementationRequest); err != nil {
 		return false, err
 	}
+	impact := run.ImpactDigest()
+	if impact != "" {
+		var bound bool
+		err := tx.q.QueryRowContext(ctx, `SELECT EXISTS (
+SELECT 1 FROM seo.template_file_releases
+WHERE (site_id,task_id,operation_id)=($1,$2,$3)
+AND record#>>'{artifact,adapter_version}'=$6 AND record#>>'{artifact,source_evidence_sha256}'=$5
+UNION ALL
+SELECT 1 FROM seo.template_native_releases
+WHERE (site_id,task_id,operation_id,action)=($1,$2,$3,$4)
+AND record#>>'{evidence,impact_manifest_sha256}'=$5)`, task.site, task.task, op, action, impact, themeartifact.ClassicDirectoryAdapter).Scan(&bound)
+		if err != nil {
+			return false, err
+		}
+		if !bound {
+			return false, ErrSEOReleaseAuthority
+		}
+	}
 	var withinDeadline, profilesActive bool
 	err = tx.q.QueryRowContext(ctx, `SELECT COALESCE(task.deadline_at>clock_timestamp(),true),
 EXISTS(SELECT 1 FROM seo.template_candidates c JOIN seo.template_code_reviews review USING(site_id,task_id,revision)
 JOIN seo.template_visual_attempts vision ON (vision.site_id,vision.task_id,vision.candidate_sha256)=(c.site_id,c.task_id,c.candidate_sha256)
 JOIN seo.template_visual_results result ON (result.site_id,result.attempt_id)=(vision.site_id,vision.id)
 WHERE (c.site_id,c.task_id)=($2,$3) AND review.verdict='passed' AND result.record->>'status'='passed'
+AND COALESCE(c.record->>'impact_manifest_sha256','')=$4
+AND COALESCE(result.record->>'impact_manifest_sha256','')=$4
 AND c.revision=(SELECT max(revision) FROM seo.template_candidates WHERE (site_id,task_id)=($2,$3))
 AND 3=(SELECT count(*) FROM public.llm_profiles p WHERE p.seo_revoked_at IS NULL AND p.id IN (
  NULLIF(c.record#>>'{writer_profile,profile_id}','')::bigint,
  NULLIF(review.record#>>'{reviewer_profile,profile_id}','')::bigint,
  NULLIF(vision.profile->>'profile_id','')::bigint)))
-FROM public.tasks task WHERE task.id=$1`, shared, task.site, task.task).Scan(&withinDeadline, &profilesActive)
+FROM public.tasks task WHERE task.id=$1`, shared, task.site, task.task, impact).Scan(&withinDeadline, &profilesActive)
 	if err != nil {
 		return false, err
 	}
@@ -139,14 +161,22 @@ SELECT site_id,operation_id,action,state,attempts,reason FROM observed`, task.si
 	if err != nil {
 		return err
 	}
-	if state == "conflict" {
-		if _, err := tx.q.ExecContext(ctx, `UPDATE seo.template_route_states route SET next_at=LEAST(route.next_at,clock_timestamp())
-FROM seo.template_implementation_runs run WHERE (run.site_id,run.task_id)=($1,$2)
-AND route.site_id=run.site_id AND route.latest_version::text=run.record->'evidence_versions'->>route.route`, task.site, task.task); err != nil {
+	if state == "conflict" || state == "verified" {
+		if err := scheduleSEOTemplateImpactRecapture(tx, task, state == "conflict"); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+func scheduleSEOTemplateImpactRecapture(tx *SEOBridgeTx, task lockedSEOWorkflow, includeFixed bool) error {
+	// A verified directory write can alter the observed dependencies of another
+	// object. Make the affected route proofs due before admitting another task.
+	_, err := tx.q.ExecContext(tx.ctx, `UPDATE seo.template_route_states route SET next_at=LEAST(route.next_at,clock_timestamp())
+FROM seo.template_implementation_runs run WHERE (run.site_id,run.task_id)=($1,$2)
+AND ($3 OR run.record ? 'impact') AND route.site_id=run.site_id
+AND route.latest_version::text=run.record->'evidence_versions'->>route.route`, task.site, task.task, includeFixed)
+	return err
 }
 
 func templateRecoveryPending(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow) (bool, error) {
@@ -178,7 +208,10 @@ AND (action,operation_id) IN (('apply',$4::uuid),('restore',$5::uuid))
 AND state IN `+templateDispatchPending+` RETURNING *)
 INSERT INTO seo.template_dispatch_events(site_id,operation_id,action,state,attempt,reason)
 SELECT site_id,operation_id,action,state,attempts,reason FROM settled`, task.site, task.task, transport, parent, restore)
-	return err
+	if err != nil {
+		return err
+	}
+	return scheduleSEOTemplateImpactRecapture(tx, task, false)
 }
 
 func stopSEOTemplateDispatches(ctx context.Context, tx *sql.Tx, shared int64, reason string) error {

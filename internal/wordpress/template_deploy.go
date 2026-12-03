@@ -71,6 +71,7 @@ type TemplateDeploymentEvidence struct {
 	Checks         []string               `json:"checks"`
 	AffectedRoutes []string               `json:"affected_routes"`
 	Preview        []TemplatePreviewProof `json:"preview"`
+	ImpactManifest string                 `json:"impact_manifest_sha256,omitempty"`
 }
 
 type TemplatePreviewProof struct {
@@ -114,7 +115,8 @@ func validTemplateDeploymentAdapter(adapter string) bool {
 
 func (e TemplateDeploymentEvidence) valid() bool {
 	if !ValidID(e.CodeQA) || !ValidID(e.VisualQA) || e.CodeQA == e.VisualQA || len(e.Checks) < 1 || len(e.Checks) > 16 ||
-		len(e.AffectedRoutes) < 1 || len(e.AffectedRoutes) > 12 || len(e.Preview) != 2*len(e.AffectedRoutes) {
+		len(e.AffectedRoutes) < 1 || len(e.AffectedRoutes) > 12 || len(e.Preview) != 2*len(e.AffectedRoutes) ||
+		(e.ImpactManifest != "" && !ValidHash(e.ImpactManifest)) {
 		return false
 	}
 	for i, path := range e.AffectedRoutes {

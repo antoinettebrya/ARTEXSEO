@@ -18,39 +18,43 @@ type SEOTemplateVisualWork struct {
 }
 
 type SEOTemplateVisualResult struct {
-	Status       string `json:"status"`
-	Candidate    string `json:"candidate_sha256"`
-	Reason       string `json:"reason"`
-	RequestID    string `json:"request_id,omitempty"`
-	InputTokens  int    `json:"input_tokens"`
-	OutputTokens int    `json:"output_tokens"`
+	Status         string `json:"status"`
+	Candidate      string `json:"candidate_sha256"`
+	Reason         string `json:"reason"`
+	RequestID      string `json:"request_id,omitempty"`
+	InputTokens    int    `json:"input_tokens"`
+	OutputTokens   int    `json:"output_tokens"`
+	ImpactManifest string `json:"impact_manifest_sha256,omitempty"`
 }
 
 func (d *DB) BeginSEOTemplateVisual(ctx context.Context, shared, intent int64, token string,
-	model SEOModelCandidate, candidate string) (SEOTemplateVisualWork, error) {
+	model SEOModelCandidate, candidate, impact string) (SEOTemplateVisualWork, error) {
 	var work SEOTemplateVisualWork
 	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplateVisualStage)
 	if err != nil {
 		return work, err
 	}
 	defer tx.Close()
+	run, err := readSEOTemplateImplementationRun(ctx, tx.q, task.site, task.task)
+	if err != nil {
+		return work, err
+	}
+	if run.ImpactDigest() != impact {
+		return work, ErrSEOReleaseAuthority
+	}
 	var raw []byte
 	err = tx.q.QueryRowContext(ctx, `SELECT result.record FROM seo.template_visual_attempts a
 LEFT JOIN seo.template_visual_results result ON (result.site_id,result.attempt_id)=(a.site_id,a.id)
 WHERE (a.site_id,a.task_id,a.candidate_sha256)=($1,$2,$3)`, task.site, task.task, candidate).Scan(&raw)
 	if err == nil {
 		if len(raw) == 0 {
-			work.Result = &SEOTemplateVisualResult{Status: "unknown", Candidate: candidate, Reason: "template_visual_delivery_unknown"}
-		} else if json.Unmarshal(raw, &work.Result) != nil {
+			work.Result = &SEOTemplateVisualResult{Status: "unknown", Candidate: candidate, Reason: "template_visual_delivery_unknown", ImpactManifest: impact}
+		} else if json.Unmarshal(raw, &work.Result) != nil || work.Result == nil || work.Result.ImpactManifest != impact {
 			return work, ErrSEOTaskInput
 		}
 		return work, tx.Commit()
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return work, err
-	}
-	run, err := readSEOTemplateImplementationRun(ctx, tx.q, task.site, task.task)
-	if err != nil {
 		return work, err
 	}
 	if _, err := prepareSEOTemplateImplementation(ctx, tx.q, run.SEOTemplateImplementationRequest); err != nil {
@@ -74,8 +78,9 @@ WHERE profile.id=$1 AND profile.seo_revoked_at IS NULL AND EXISTS(
 	}
 	rows, err := tx.q.QueryContext(ctx, `SELECT f.route,f.width,f.image
 FROM seo.template_preview_frames f JOIN seo.template_preview_results v USING(site_id,task_id,revision)
-WHERE (v.site_id,v.task_id)=($1,$2) AND v.record->>'candidate_sha256'=$3 ORDER BY f.route,f.width DESC`,
-		task.site, task.task, candidate)
+WHERE (v.site_id,v.task_id)=($1,$2) AND v.record->>'candidate_sha256'=$3
+AND COALESCE(v.record->>'impact_manifest_sha256','')=$4 ORDER BY f.route,f.width DESC`,
+		task.site, task.task, candidate, impact)
 	if err != nil {
 		return work, err
 	}
@@ -114,6 +119,13 @@ func (d *DB) FinishSEOTemplateVisual(ctx context.Context, shared, intent int64, 
 		return err
 	}
 	defer tx.Close()
+	run, err := readSEOTemplateImplementationRun(ctx, tx.q, task.site, task.task)
+	if err != nil {
+		return err
+	}
+	if run.ImpactDigest() != result.ImpactManifest {
+		return ErrSEOReleaseAuthority
+	}
 	raw, err := json.Marshal(result)
 	if err != nil {
 		return err

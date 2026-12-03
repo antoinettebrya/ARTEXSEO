@@ -10,7 +10,7 @@ const origin = "https://wp.r4.test";
 async function main() {
   const request = JSON.parse(fs.readFileSync(0, "utf8"));
   if (request.contract_version === "WordPressThemePublicStyle@1") {
-    process.stdout.write(JSON.stringify(await readPublicStyles(request, process.env.ARTEX_WP_FIXTURE_ADDR, origin, ["/"], "wp-fixture")));
+    process.stdout.write(JSON.stringify(await readPublicStyles(request, process.env.ARTEX_WP_FIXTURE_ADDR, origin, ["/", "/impact-article/"], "wp-fixture")));
     return;
   }
   const block = request.native_block;
@@ -89,6 +89,7 @@ echo wp_json_encode(array('wordpress'=>get_bloginfo('version'),'validator'=>'nat
       await preview.close();
     }
     process.stdout.write(JSON.stringify({contract_version: request.contract_version,candidate_sha256:request.candidate_sha256,
+      impact_manifest_sha256:request.impact_manifest_sha256,
       target_manifest_sha256:request.target_manifest_sha256, wordpress_version:built.wordpress, static_validation_sha256:digest(build),
       checks:["block_schema","native_template","content","navigation","indexing"], captures}));
   } finally {

@@ -31,6 +31,11 @@ const (
 	maxFiles     = 2048
 )
 
+const (
+	ClassicAdapter          = "classic_theme_files@1"
+	ClassicDirectoryAdapter = "classic_theme_files@2"
+)
+
 var siteID = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 var slug = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
 var opaqueID = regexp.MustCompile(`^[a-zA-Z0-9_-]{8,96}$`)
@@ -149,14 +154,19 @@ func Manifest(files []File) (string, error) {
 func (a Artifact) Validate(p Policy, now time.Time) error {
 	if a.Version != Contract || !opaqueID.MatchString(a.ID) || !opaqueID.MatchString(a.Task) ||
 		!siteID.MatchString(a.Site) || !slug.MatchString(a.Theme) || a.Site != p.Site || a.Theme != p.Theme ||
-		a.PolicyRevision <= 0 || a.PolicyRevision != p.Revision || a.Adapter != "classic_theme_files@1" ||
+		a.PolicyRevision <= 0 || a.PolicyRevision != p.Revision || (a.Adapter != ClassicAdapter && a.Adapter != ClassicDirectoryAdapter) ||
 		!validDigest(a.Source) || !validDigest(a.Target) || a.Source == a.Target ||
 		!validDigest(a.TemplateEvidence) || a.Issued.IsZero() || a.Issued.After(now.Add(time.Second)) ||
 		!now.Before(a.Expires) || a.Expires.Sub(a.Issued) > 15*time.Minute || !a.Expires.After(a.Issued) {
 		return ErrIdentity
 	}
-	if len(a.Changes) == 0 || len(a.Changes) > maxChanges || len(p.Routes) == 0 || len(p.Routes) > 100 ||
-		len(a.Evidence.Checks) != len(p.Routes) {
+	routeCountOK := len(a.Evidence.Checks) == len(p.Routes)
+	if a.Adapter == ClassicDirectoryAdapter {
+		// The signed manifest digest scopes the exact affected routes. The
+		// worker still intersects every route and file with the operator ACL.
+		routeCountOK = len(a.Evidence.Checks) > 0 && len(a.Evidence.Checks) <= 12 && len(a.Evidence.Checks) <= len(p.Routes)
+	}
+	if len(a.Changes) == 0 || len(a.Changes) > maxChanges || len(p.Routes) == 0 || len(p.Routes) > 100 || !routeCountOK {
 		return ErrScope
 	}
 	previous, size := "", 0

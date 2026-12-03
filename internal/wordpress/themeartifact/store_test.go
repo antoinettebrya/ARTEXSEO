@@ -41,6 +41,28 @@ func TestStorePinsAuthorizedBytesAndReconcilesAtomicPointer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	siteACL := store.Policy
+	siteACL.Routes = []string{"/", "/other/"}
+	if _, err := artifact.Sign(siteACL, store.Key, now); !errors.Is(err, ErrScope) {
+		t.Fatalf("legacy artifact accepted a subset of the worker ACL: %v", err)
+	}
+	directory := artifact
+	directory.Adapter = ClassicDirectoryAdapter
+	directory.TemplateEvidence = Digest([]byte("immutable route manifest"))
+	directorySignature, err := directory.Sign(siteACL, store.Key, now)
+	if err != nil {
+		t.Fatalf("directory artifact rejected its signed subset: %v", err)
+	}
+	outside := directory
+	outside.Evidence.Checks = append([]Check(nil), directory.Evidence.Checks...)
+	outside.Evidence.Checks[0].Route = "/outside/"
+	if _, err := outside.Sign(siteACL, store.Key, now); err == nil {
+		t.Fatal("directory artifact expanded the worker route allowlist")
+	}
+	directory.TemplateEvidence = Digest([]byte("different route manifest"))
+	if err := directory.Authorize(siteACL, store.Key, now, directorySignature); !errors.Is(err, ErrIdentity) {
+		t.Fatalf("directory artifact accepted a replaced manifest: %v", err)
+	}
 	if _, err := store.Apply(artifact, Digest([]byte("wrong signature")), now); !errors.Is(err, ErrIdentity) {
 		t.Fatalf("unbound authorization was accepted: %v", err)
 	}

@@ -19,7 +19,9 @@ function artexseo_template_deployment_adapters(): array {
 }
 
 function artexseo_template_deployment_evidence(mixed $proof, string $check): bool {
-    if (!is_array($proof) || !artexseo_bridge_keys($proof, array('code_qa_id','visual_qa_id','checks','affected_routes','preview')) ||
+    if (!is_array($proof) || !artexseo_bridge_keys($proof, array('code_qa_id','visual_qa_id','checks','affected_routes','preview'),
+        array('impact_manifest_sha256')) ||
+        (array_key_exists('impact_manifest_sha256', $proof) && !artexseo_bridge_hash($proof['impact_manifest_sha256'])) ||
         !artexseo_bridge_uuid($proof['code_qa_id']) || !artexseo_bridge_uuid($proof['visual_qa_id']) || $proof['code_qa_id'] === $proof['visual_qa_id'] ||
         !is_array($proof['checks']) || !array_is_list($proof['checks']) || count($proof['checks']) > 16 || !in_array($check, $proof['checks'], true) ||
         !is_array($proof['affected_routes']) || !array_is_list($proof['affected_routes']) || !$proof['affected_routes'] ||
@@ -80,7 +82,7 @@ function artexseo_template_deployment_command(array $wire, string $operation, ar
 }
 
 function artexseo_template_deployment_result(array $stored, int $status = 200): WP_REST_Response {
-    unset($stored['private_restore'], $stored['theme'], $stored['theme_version'], $stored['policy_revision']);
+    unset($stored['private_restore'], $stored['theme'], $stored['theme_version'], $stored['policy_revision'], $stored['impact_manifest_sha256']);
     return artexseo_bridge_uncached($stored, $status);
 }
 
@@ -301,6 +303,7 @@ function artexseo_template_deployment_execute(WP_REST_Request $request): WP_REST
                 $parent['site_id'] !== $site || $parent['remote_site_identity'] !== $remote || $parent['adapter'] !== $adapter ||
                 $parent['task_id'] !== $wire['task_id'] || $parent['theme'] !== $wire['theme'] || $parent['theme_version'] !== $wire['theme_version'] ||
                 $parent['policy_revision'] !== $wire['policy_revision'] ||
+                ($parent['impact_manifest_sha256'] ?? '') !== ($wire['evidence']['impact_manifest_sha256'] ?? '') ||
                 $parent['after_version'] !== $wire['base_version'] || $parent['before_state_sha256'] !== $wire['target_version']) {
                 throw new DomainException('template_parent_changed');
             }
@@ -321,6 +324,9 @@ function artexseo_template_deployment_execute(WP_REST_Request $request): WP_REST
         }
         if ($parent_id !== '') {
             $stored['parent_operation_id'] = $parent_id;
+        }
+        if (isset($wire['evidence']['impact_manifest_sha256'])) {
+            $stored['impact_manifest_sha256'] = $wire['evidence']['impact_manifest_sha256'];
         }
         if ($adapter === 'elementor_document') {
             $stored['resource_state'] = 'pending';

@@ -87,6 +87,7 @@ async function main() {
     await page.frameLocator("#elementor-preview-iframe").locator('[data-id="caab002"]').getByText(heading, {exact: true}).waitFor({timeout: 20000});
     if (!request) return;
     process.stdout.write(JSON.stringify({contract_version: request.contract_version, candidate_sha256: request.candidate_sha256,
+      impact_manifest_sha256: request.impact_manifest_sha256,
       target_manifest_sha256: request.target_manifest_sha256, wordpress_version: native.core, static_validation_sha256: staticProof,
       checks: ["native_template", "content", "navigation", "indexing", "elementor_native_schema", "editor_reopen"], captures,
       native_target_sha256: native.target_hash}));

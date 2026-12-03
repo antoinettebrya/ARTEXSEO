@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/Autumn-27/artex/internal/wordpress"
 )
@@ -83,8 +84,11 @@ func (d *DB) PrepareSEONativeTemplateRelease(ctx context.Context, shared, intent
 	if _, err := prepareSEOTemplateImplementation(ctx, tx.q, run.SEOTemplateImplementationRequest); err != nil {
 		return err
 	}
+	impact := run.ImpactDigest()
 	if !run.Policy.AutoPublish || run.Block == nil && run.Elementor == nil || op.Site != task.site || op.Task != task.task ||
 		op.PolicyRevision != run.PolicyRevision || op.Theme != run.Policy.Theme ||
+		op.Evidence.ImpactManifest != impact || !slices.Equal(op.Evidence.AffectedRoutes, run.Policy.Routes) ||
+		(run.Impact != nil && op.Remote != run.Impact.Installation) ||
 		!wordpress.ValidID(op.OperationID) || tx.Site.Status != "active" {
 		return ErrSEOReleaseAuthority
 	}
@@ -109,13 +113,16 @@ JOIN seo.template_visual_attempts visual ON (visual.site_id,visual.task_id,visua
 JOIN seo.template_visual_results result ON (result.site_id,result.attempt_id)=(visual.site_id,visual.id)
 WHERE (c.site_id,c.task_id,c.candidate_sha256)=($1,$2,$3) AND review.verdict='passed'
 AND result.record->>'status'='passed'
+AND COALESCE(c.record->>'impact_manifest_sha256','')=$5
+AND COALESCE(preview.record->>'impact_manifest_sha256','')=$5
+AND COALESCE(result.record->>'impact_manifest_sha256','')=$5
 AND 3=(SELECT count(*) FROM public.llm_profiles p WHERE p.seo_revoked_at IS NULL AND p.id IN (
  NULLIF(c.record#>>'{writer_profile,profile_id}','')::bigint,
  NULLIF(review.record#>>'{reviewer_profile,profile_id}','')::bigint,
  NULLIF(visual.profile->>'profile_id','')::bigint))
 AND ($4 OR preview.created_at>clock_timestamp()-interval '20 minutes')
 AND c.revision=(SELECT max(x.revision) FROM seo.template_candidates x WHERE (x.site_id,x.task_id)=(c.site_id,c.task_id))`,
-		task.site, task.task, candidate, op.Parent != "").Scan(&revision, &expected, &previewNative)
+		task.site, task.task, candidate, op.Parent != "", impact).Scan(&revision, &expected, &previewNative)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSEOReleaseAuthority
 	}
@@ -152,7 +159,8 @@ AND event.event='readback_pending'`, task.site, task.task, op.Parent).Scan(&comm
 			before = run.Block.RawHash
 		}
 		if json.Unmarshal(command, &parent) != nil || json.Unmarshal(evidence, &receipt) != nil ||
-			!receipt.Matches(parent) || op.BaseVersion != receipt.AfterVersion || op.TargetVersion != before {
+			!receipt.Matches(parent) || parent.Evidence.ImpactManifest != impact ||
+			op.BaseVersion != receipt.AfterVersion || op.TargetVersion != before {
 			return ErrSEOReleaseAuthority
 		}
 	}

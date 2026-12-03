@@ -129,8 +129,15 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 		if block != nil {
 			for _, route := range run.Policy.Routes {
 				evidence, err := client.DiscoverActiveTemplate(ctx, identity, route)
-				source, found := db.FindSEOTemplateBlock(evidence, block.BlockID)
+				source, found := db.FindSEOTemplateBlock(evidence, block.BlockID, block.Kind)
 				if err != nil || !found || evidence.Status != "resolved" || !nativeBlockSourceMatches(source, *block) {
+					return out("template_source_changed", false, map[string]string{"route": route})
+				}
+				matches, err := s.matchesSEOTemplateImpactRoute(ctx, run, route, evidence)
+				if err != nil {
+					return db.SEOWorkflowOutput{}, err
+				}
+				if !matches {
 					return out("template_source_changed", false, map[string]string{"route": route})
 				}
 			}
@@ -433,7 +440,17 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 func (s *Server) nativeTemplateDispatchSource(ctx context.Context, client wordpress.Connector, identity wordpress.ReleaseIdentity,
 	run *db.SEOTemplateImplementationRun, op wordpress.TemplateDeployment, action string) (bool, error) {
 	if doc := run.Elementor; doc != nil {
-		live, err := client.ReadElementorDocument(ctx, identity, elementorTarget(*doc, run.Policy.Routes[0]))
+		route := run.Policy.Routes[0]
+		if run.Impact != nil && action == "apply" {
+			evidence, err := client.DiscoverActiveTemplate(ctx, identity, route)
+			if err != nil {
+				return false, err
+			}
+			if matches, err := s.matchesSEOTemplateImpactRoute(ctx, run, route, evidence); err != nil || !matches {
+				return false, err
+			}
+		}
+		live, err := client.ReadElementorDocument(ctx, identity, elementorTarget(*doc, route))
 		return err == nil && live.SourceHash == op.BaseVersion && live.AuthorID == doc.AuthorID && live.URL == doc.URL, err
 	}
 	if action == "restore" {
@@ -446,12 +463,31 @@ func (s *Server) nativeTemplateDispatchSource(ctx context.Context, client wordpr
 		if err != nil {
 			return false, err
 		}
-		source, found := db.FindSEOTemplateBlock(evidence, run.Block.BlockID)
+		source, found := db.FindSEOTemplateBlock(evidence, run.Block.BlockID, run.Block.Kind)
 		if !found || evidence.Status != "resolved" || !nativeBlockSourceMatches(source, *run.Block) {
 			return false, nil
 		}
+		if matches, err := s.matchesSEOTemplateImpactRoute(ctx, run, route, evidence); err != nil || !matches {
+			return false, err
+		}
 	}
 	return true, nil
+}
+
+func (s *Server) matchesSEOTemplateImpactRoute(ctx context.Context, run *db.SEOTemplateImplementationRun,
+	route string, observed wordpress.TemplateEvidence) (bool, error) {
+	if run.Impact == nil {
+		return true, nil
+	}
+	if observed.Status != "resolved" || observed.Path != route || observed.Theme != run.Impact.Theme ||
+		observed.ThemeVersion != run.Impact.ThemeVersion {
+		return false, nil
+	}
+	var digest string
+	err := s.m.pg.QueryRowContext(ctx, `SELECT digest FROM seo.template_source_versions
+WHERE (site_id,id,route,connection_id,connection_revision,policy_revision)=($1,$2,$3,$4,$5,$6) AND status='resolved'`,
+		run.Site, run.Evidence[route], route, run.Connection, run.ConnectionRevision, run.PolicyRevision).Scan(&digest)
+	return err == nil && digest == observed.Digest, err
 }
 
 func nativeBlockSourceMatches(source wordpress.TemplateSource, block wordpress.BlockTemplateSource) bool {
@@ -488,6 +524,9 @@ func (s *Server) seoBlockReleaseCommand(ctx context.Context, stage db.SEOClaimed
 
 func (s *Server) seoNativeTemplateQA(ctx context.Context, stage db.SEOClaimedWorkflowStage,
 	prepared db.SEOReviewedTemplateCandidate, proof db.SEOTemplatePreviewProof) (wordpress.TemplateDeploymentEvidence, error) {
+	if proof.ImpactManifest != prepared.Run.ImpactDigest() {
+		return wordpress.TemplateDeploymentEvidence{}, db.ErrSEOReleaseAuthority
+	}
 	var codeQA, visualQA string
 	err := s.m.pg.QueryRowContext(ctx, `SELECT code.id,visual.id FROM seo.task_stages code
 JOIN seo.task_stages visual ON (visual.site_id,visual.seo_task_id)=(code.site_id,code.seo_task_id)
@@ -499,7 +538,7 @@ AND code.output_snapshot#>>'{result,review,candidate_sha256}'=$4 AND visual.outp
 		return wordpress.TemplateDeploymentEvidence{}, err
 	}
 	evidence := wordpress.TemplateDeploymentEvidence{CodeQA: codeQA, VisualQA: visualQA,
-		Checks: proof.Checks, AffectedRoutes: prepared.Run.Policy.Routes}
+		Checks: proof.Checks, AffectedRoutes: prepared.Run.Policy.Routes, ImpactManifest: proof.ImpactManifest}
 	for _, frame := range proof.Frames {
 		evidence.Preview = append(evidence.Preview, wordpress.TemplatePreviewProof{Path: frame.Route, Width: frame.Width, Hash: frame.SHA})
 	}
@@ -518,6 +557,9 @@ func (s *Server) seoElementorReleaseCommand(ctx context.Context, stage db.SEOCla
 	observed, err := client.DiscoverActiveTemplate(ctx, identity, route)
 	if err != nil || observed.Status != "resolved" || observed.Theme != run.Policy.Theme || observed.Builder == nil ||
 		observed.Builder.Type != "elementor" || observed.ObjectID != doc.ObjectID {
+		return wordpress.TemplateDeployment{}, db.ErrSEOReleaseAuthority
+	}
+	if matches, err := s.matchesSEOTemplateImpactRoute(ctx, run, route, observed); err != nil || !matches {
 		return wordpress.TemplateDeployment{}, db.ErrSEOReleaseAuthority
 	}
 	target := elementorTarget(doc, route)
@@ -619,7 +661,7 @@ func (s *Server) checkSEONativeTemplateReadback(ctx context.Context, client word
 			}
 			return "unavailable", "public_template_discovery_unavailable"
 		}
-		source, found := db.FindSEOTemplateBlock(native, block.BlockID)
+		source, found := db.FindSEOTemplateBlock(native, block.BlockID, block.Kind)
 		if !found || native.Theme != block.Theme || source.Kind != block.Kind || source.Hash != op.TargetVersion ||
 			source.Revision != receipt.AfterVersion || source.PostID != postID || restoring && source.Origin != block.Origin {
 			return "conflict", "native_object_version_changed"

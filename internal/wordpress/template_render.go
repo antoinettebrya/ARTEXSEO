@@ -21,10 +21,11 @@ type TemplateStylesheetProof struct {
 }
 
 type TemplateComputedStyle struct {
-	Selector string `json:"selector"`
-	Property string `json:"property"`
-	Value    string `json:"value"`
-	Missing  bool   `json:"missing,omitempty"`
+	Selector         string `json:"selector"`
+	Property         string `json:"property"`
+	Value            string `json:"value"`
+	Missing          bool   `json:"missing,omitempty"`
+	OriginalSelector string `json:"-"`
 }
 
 type TemplatePublicRender struct {

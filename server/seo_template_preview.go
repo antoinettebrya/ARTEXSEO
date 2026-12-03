@@ -21,21 +21,22 @@ import (
 )
 
 type seoTemplatePreviewRequest struct {
-	Contract    string                            `json:"contract_version"`
-	Site        string                            `json:"site_id"`
-	Task        string                            `json:"task_id"`
-	Theme       string                            `json:"stylesheet"`
-	Source      string                            `json:"source_manifest_sha256"`
-	Target      string                            `json:"target_manifest_sha256"`
-	Candidate   string                            `json:"candidate_sha256"`
-	Generation  string                            `json:"candidate_directory"`
-	Routes      []string                          `json:"routes"`
-	Changes     []themeartifact.File              `json:"changed_files"`
-	Block       *wordpress.BlockTemplateSource    `json:"native_block,omitempty"`
-	NativePatch string                            `json:"native_patch,omitempty"`
-	Elementor   *wordpress.ElementorDocument      `json:"native_elementor,omitempty"`
-	Attachments []int64                           `json:"approved_attachment_ids,omitempty"`
-	StyleProbes []wordpress.TemplateComputedStyle `json:"style_probes,omitempty"`
+	Contract       string                            `json:"contract_version"`
+	Site           string                            `json:"site_id"`
+	Task           string                            `json:"task_id"`
+	Theme          string                            `json:"stylesheet"`
+	Source         string                            `json:"source_manifest_sha256"`
+	Target         string                            `json:"target_manifest_sha256"`
+	Candidate      string                            `json:"candidate_sha256"`
+	Generation     string                            `json:"candidate_directory"`
+	Routes         []string                          `json:"routes"`
+	Changes        []themeartifact.File              `json:"changed_files"`
+	Block          *wordpress.BlockTemplateSource    `json:"native_block,omitempty"`
+	NativePatch    string                            `json:"native_patch,omitempty"`
+	Elementor      *wordpress.ElementorDocument      `json:"native_elementor,omitempty"`
+	Attachments    []int64                           `json:"approved_attachment_ids,omitempty"`
+	StyleProbes    []wordpress.TemplateComputedStyle `json:"style_probes,omitempty"`
+	ImpactManifest string                            `json:"impact_manifest_sha256,omitempty"`
 }
 
 func executeSEOTemplatePreview(ctx context.Context, executable string, request seoTemplatePreviewRequest) (db.SEOTemplateRenderedPreview, error) {
@@ -71,7 +72,7 @@ func executeSEOTemplatePreview(ctx context.Context, executable string, request s
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&result) != nil || dec.Decode(new(json.RawMessage)) != io.EOF ||
-		result.Candidate != request.Candidate || result.Target != request.Target {
+		result.Candidate != request.Candidate || result.Target != request.Target || result.ImpactManifest != request.ImpactManifest {
 		return db.SEOTemplateRenderedPreview{}, db.ErrSEOTaskInput
 	}
 	if runErr != nil && len(result.Failures) == 0 || len(result.Failures) > 12 {
@@ -99,17 +100,25 @@ func (s *Server) runSEOTemplatePreview(ctx context.Context, stage db.SEOClaimedW
 	if err != nil {
 		return db.SEOWorkflowOutput{}, err
 	}
-	if !exists || proof.Candidate != prepared.Candidate.Hash {
+	if !exists || proof.Candidate != prepared.Candidate.Hash || proof.ImpactManifest != prepared.Run.ImpactDigest() {
 		config := seoMountedThemes()[stage.SiteID]
 		if config.Preview == "" {
 			return db.SEOWorkflowOutput{Error: "isolated_template_renderer_unavailable"}, nil
 		}
 		run, candidate := prepared.Run, prepared.Candidate
 		request := seoTemplatePreviewRequest{Contract: "WordPressThemePreview@1", Site: stage.SiteID, Task: stage.TaskID,
-			Theme: run.Policy.Theme, Source: run.SourceHash, Target: candidate.TargetHash, Candidate: candidate.Hash, Routes: run.Policy.Routes}
+			Theme: run.Policy.Theme, Source: run.SourceHash, Target: candidate.TargetHash, Candidate: candidate.Hash,
+			Routes: run.Policy.Routes, ImpactManifest: run.ImpactDigest()}
 		request.StyleProbes, err = run.StyleProbes(candidate.Changes)
 		if err != nil {
 			return db.SEOWorkflowOutput{Error: "template_preview_evidence_unverified"}, nil
+		}
+		styleBaseline, err := s.captureSEOTemplateStyleBaseline(ctx, run, request.StyleProbes)
+		if errors.Is(err, db.ErrSEOTemplateStyleRelationship) {
+			return db.SEOWorkflowOutput{Error: db.ErrSEOTemplateStyleRelationship.Error()}, nil
+		}
+		if err != nil {
+			return db.SEOWorkflowOutput{}, err
 		}
 		if run.Elementor != nil {
 			if len(candidate.Changes) != 1 || candidate.Changes[0].Path != "document.json" {
@@ -156,6 +165,7 @@ func (s *Server) runSEOTemplatePreview(ctx context.Context, stage db.SEOClaimedW
 			out, err := json.Marshal(map[string]any{"failures": packet.Failures})
 			return db.SEOWorkflowOutput{Result: out, Error: "template_preview_failed"}, err
 		}
+		packet.StyleBaseline = styleBaseline
 		if run.Elementor != nil && wordpress.ValidHash(packet.NativeTarget) {
 			hashes[packet.NativeTarget] = true
 		}
@@ -168,6 +178,9 @@ func (s *Server) runSEOTemplatePreview(ctx context.Context, stage db.SEOClaimedW
 			frame.Screenshot = asset.Data
 		}
 		proof, err = s.m.pg.RecordSEOTemplatePreview(ctx, stage.SharedTaskID, stage.Intent, token, packet)
+		if errors.Is(err, db.ErrSEOTemplateStyleRelationship) {
+			return db.SEOWorkflowOutput{Error: err.Error()}, nil
+		}
 		if errors.Is(err, db.ErrSEOTaskInput) || errors.Is(err, db.ErrSEOReleaseAuthority) {
 			return db.SEOWorkflowOutput{Error: "template_preview_evidence_unverified"}, nil
 		}
