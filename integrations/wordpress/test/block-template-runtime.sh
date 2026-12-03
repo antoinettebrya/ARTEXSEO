@@ -38,7 +38,7 @@ define('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_TARGETS', array(
   array('kind' => 'wp_template', 'block_id' => 'artex-runtime-block//front-page', 'create_override' => true)
 ));"
   if ARTEX_WP_FIXTURE_NATIVE_BLOCK_RUNTIME_REQUIRED=1 go test -json -race -p 1 -count=1 ./server \
-      -run '^TestWordPressNativeBlockSharedRuntime$' > "$fixture/shared-native-block-tests.json"; then
+      -run '^TestWordPress(NativeBlockSharedRuntime|TemplateResponsivePublicProof)$' > "$fixture/shared-native-block-tests.json"; then
     go_result=0
   else
     go_result=$?

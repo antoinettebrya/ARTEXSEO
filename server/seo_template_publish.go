@@ -121,7 +121,7 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 		if err != nil {
 			return state("template_artifact_unverified", false, nil)
 		}
-		if err := s.captureClassicTemplatePublicBaseline(ctx, connection, prepared.Run, op); err != nil {
+		if err := s.captureClassicTemplatePublicBaseline(ctx, connection, prepared.Run, proof, op); err != nil {
 			return state("template_source_recheck_pending", true, nil)
 		}
 		if err := ledger.AuthorizeSEOTemplateFileRelease(ctx, stage.SharedTaskID, stage.Intent, token, proof.Candidate, *op); err != nil {
@@ -332,9 +332,10 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 }
 
 func (s *Server) captureClassicTemplatePublicBaseline(ctx context.Context, connection db.SEOBridgeConnection,
-	run *db.SEOTemplateImplementationRun, op *db.SEOTemplateFileRelease) error {
+	run *db.SEOTemplateImplementationRun, proof db.SEOTemplatePreviewProof, op *db.SEOTemplateFileRelease) error {
 	op.OriginalPublic = make(map[string]string, len(run.Policy.Routes))
 	op.OriginalStyles = make(map[string][]wordpress.TemplateStylesheetProof)
+	op.OriginalComputed = make(map[string][]db.SEOTemplateFrameDigest)
 	changedStyles := make(map[string]string)
 	for _, change := range op.Artifact.Changes {
 		if strings.HasSuffix(change.Path, ".css") {
@@ -348,6 +349,13 @@ func (s *Server) captureClassicTemplatePublicBaseline(ctx context.Context, conne
 			return wordpress.ErrRemote
 		}
 		op.OriginalPublic[route] = before.Digest
+		styles, ok := s.captureSEOTemplateComputedStyles(ctx, connection.Origin, route, proof, run.Site)
+		if !ok {
+			return wordpress.ErrRemote
+		}
+		if len(styles) != 0 {
+			op.OriginalComputed[route] = styles
+		}
 		if len(changedStyles) == 0 {
 			continue
 		}
@@ -455,6 +463,9 @@ func (s *Server) verifySEORestoredTheme(ctx context.Context, connection db.SEOBr
 			return false
 		}
 		if !render.HasStylesheets(ctx, artifact.Theme, op.OriginalStyles[route.Route]) {
+			return false
+		}
+		if s.checkSEOTemplateComputedStyles(ctx, connection.Origin, route.Route, op.OriginalComputed[route.Route], site) != seoTemplatePublicMatched {
 			return false
 		}
 		native, err := client.DiscoverActiveTemplate(ctx, identity, route.Route)

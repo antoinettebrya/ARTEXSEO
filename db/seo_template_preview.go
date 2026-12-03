@@ -45,13 +45,14 @@ type SEOTemplatePreviewFailure struct {
 }
 
 type SEOTemplatePreviewProof struct {
-	Candidate        string                   `json:"candidate_sha256"`
-	Target           string                   `json:"target_manifest_sha256"`
-	WordPressVersion string                   `json:"wordpress_version"`
-	StaticProof      string                   `json:"static_validation_sha256"`
-	Checks           []string                 `json:"checks"`
-	Frames           []SEOTemplateFrameDigest `json:"frames"`
-	NativeTarget     string                   `json:"native_target_sha256,omitempty"`
+	Candidate        string                            `json:"candidate_sha256"`
+	Target           string                            `json:"target_manifest_sha256"`
+	WordPressVersion string                            `json:"wordpress_version"`
+	StaticProof      string                            `json:"static_validation_sha256"`
+	Checks           []string                          `json:"checks"`
+	Frames           []SEOTemplateFrameDigest          `json:"frames"`
+	NativeTarget     string                            `json:"native_target_sha256,omitempty"`
+	StyleProbes      []wordpress.TemplateComputedStyle `json:"style_probes,omitempty"`
 }
 
 type SEOTemplateFrameDigest struct {
@@ -63,6 +64,50 @@ type SEOTemplateFrameDigest struct {
 	PublicRenderHash string                              `json:"public_render_sha256,omitempty"`
 	Stylesheets      []wordpress.TemplateStylesheetProof `json:"stylesheets,omitempty"`
 	ComputedStyles   []wordpress.TemplateComputedStyle   `json:"computed_styles,omitempty"`
+}
+
+func (run SEOTemplateImplementationRun) StyleProbes(changes []themeartifact.Change) ([]wordpress.TemplateComputedStyle, error) {
+	var result []wordpress.TemplateComputedStyle
+	for _, change := range changes {
+		if run.Elementor != nil {
+			var edits wordpress.ElementorEdits
+			if change.Path != "document.json" || json.Unmarshal(change.Data, &edits) != nil {
+				return nil, ErrSEOTaskInput
+			}
+			return wordpress.ElementorStyleProbes(run.Elementor.ObjectID, edits)
+		}
+		var before string
+		if run.Block != nil && change.Path == "template.html" {
+			before = run.Block.Value
+		} else {
+			index := slices.IndexFunc(run.Files, func(file SEOTemplateSourceFile) bool { return file.Path == change.Path })
+			if index < 0 {
+				return nil, ErrSEOTaskInput
+			}
+			before = run.Files[index].Text
+		}
+		switch {
+		case strings.HasSuffix(change.Path, ".php"), strings.HasSuffix(change.Path, ".html"), strings.HasSuffix(change.Path, ".css"):
+			probes, err := wordpress.TemplateStyleProbes(before, string(change.Data), strings.HasSuffix(change.Path, ".css"))
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, probes...)
+		}
+	}
+	return wordpress.MergeTemplateStyleProbes(result)
+}
+
+func (proof SEOTemplatePreviewProof) RequiredStylesObserved(styles []wordpress.TemplateComputedStyle) bool {
+	for _, probe := range proof.StyleProbes {
+		if !slices.ContainsFunc(styles, func(style wordpress.TemplateComputedStyle) bool {
+			return style.Selector == probe.Selector && style.Property == probe.Property && style.Missing == probe.Missing &&
+				(probe.Value == "" || style.Value == probe.Value) && style.Valid()
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 func (d *DB) RecordSEOTemplatePreview(ctx context.Context, shared, intent int64, token string,
@@ -114,6 +159,10 @@ ORDER BY c.revision DESC LIMIT 1`, task.site, task.task).Scan(&revision, &approv
 	if err := json.Unmarshal(changeRaw, &changes); err != nil {
 		return proof, err
 	}
+	proof.StyleProbes, err = run.StyleProbes(changes)
+	if err != nil {
+		return proof, ErrSEOTaskInput
+	}
 	requiredStyles := make(map[string]string)
 	for _, change := range changes {
 		if strings.HasSuffix(change.Path, ".css") {
@@ -134,7 +183,9 @@ ORDER BY c.revision DESC LIMIT 1`, task.site, task.task).Scan(&revision, &approv
 		}
 		renderHash, bodyHash := wordpress.TemplateRenderDigests(frame.PublicHTML, tx.Site.Origin, frame.Route)
 		if run.Policy.AutoPublish && !wordpress.ValidHash(renderHash) || len(frame.Stylesheets) > 16 ||
-			len(frame.ComputedStyles) > 16 || len(frame.Stylesheets) != 0 && len(frame.ComputedStyles) == 0 ||
+			len(frame.ComputedStyles) > wordpress.MaxTemplateStyleProbes || len(frame.Stylesheets) != 0 && len(frame.ComputedStyles) == 0 ||
+			!proof.RequiredStylesObserved(frame.ComputedStyles) ||
+			!wordpress.MatchTemplateStyleClasses(frame.PublicHTML, frame.ComputedStyles) ||
 			bodyHash != "" && frame.PublicBodyHash != "" && frame.PublicBodyHash != bodyHash {
 			return proof, ErrSEOTaskInput
 		}

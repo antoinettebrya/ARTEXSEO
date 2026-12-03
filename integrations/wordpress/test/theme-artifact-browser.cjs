@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const { chromium } = require("playwright");
+const { readPublicStyles, readStyles } = require("./template-public-style.cjs");
 
 async function main() {
   const [mode, label, expectBackground, ...expectedSheets] = process.argv.slice(2);
@@ -10,45 +11,21 @@ async function main() {
   assert.match(address || "", /^127\.0\.0\.1:\d+$/);
   assert.ok(["preview", "preview-frames", "active", "active-styles"].includes(mode));
   const captureFrames = mode === "preview-frames";
+  const routes = ["/", "/artex-theme-article/"];
+  if (mode === "active-styles") {
+    const request = JSON.parse(fs.readFileSync(0, "utf8"));
+    process.stdout.write(JSON.stringify(await readPublicStyles(request, address, origin, routes, "wp-fixture")));
+    return;
+  }
+  const probes = captureFrames ? JSON.parse(fs.readFileSync(0, "utf8") || "[]") : [];
   const browser = await chromium.launch({
     executablePath: process.env.ARTEX_WP_CHROMIUM || undefined,
     args: ["--no-sandbox", "--disable-background-networking", "--proxy-server=direct://",
       "--host-resolver-rules=MAP wp.r4.test " + address],
   });
   try {
-    if (mode === "active-styles") {
-      const request = JSON.parse(fs.readFileSync(0, "utf8"));
-      assert.equal(request.contract_version, "WordPressThemePublicStyle@1");
-      assert.equal(request.site_id, "wp-fixture");
-      assert.equal(request.origin, origin);
-      assert.ok(["/", "/artex-theme-article/"].includes(request.route));
-      assert.equal(request.frames.length, 2);
-      for (const frame of request.frames) {
-        assert.ok([1440, 412].includes(frame.width));
-        const context = await browser.newContext({
-          viewport: { width: frame.width, height: 920 }, deviceScaleFactor: 1, ignoreHTTPSErrors: true,
-        });
-        try {
-          await context.route("**/*", (request) => new URL(request.request().url()).origin === origin ?
-            request.continue() : request.abort("blockedbyclient"));
-          const page = await context.newPage();
-          const response = await page.goto(origin + request.route, { waitUntil: "load" });
-          assert.equal(response?.status(), 200);
-          assert.equal(page.url(), origin + request.route);
-          for (const style of frame.computed_styles) {
-            const node = page.locator(style.selector);
-            assert.equal(await node.count(), 1);
-            style.value = await node.evaluate((element, property) => getComputedStyle(element).getPropertyValue(property).trim(), style.property);
-          }
-        } finally {
-          await context.close();
-        }
-      }
-      process.stdout.write(JSON.stringify(request));
-      return;
-    }
     const evidence = [];
-    for (const route of ["/", "/artex-theme-article/"]) {
+    for (const route of routes) {
       const result = { route };
       for (const width of [1440, 412]) {
         const context = await browser.newContext({
@@ -103,12 +80,11 @@ async function main() {
             }
             const publicHTML = (await response.body()).toString("utf8").replaceAll(
               "/wp-content/themes/artex-preview/", "/wp-content/themes/artex-managed/");
+            const computedStyles = await readStyles(page, probes.length ? probes : expectBackground ?
+              [{ selector: "body", property: "background-color" }] : []);
             evidence.push({ route, width, template_sha256: source, screenshot: screenshot.toString("base64"),
               public_body_sha256: createHash("sha256").update(publicBody).digest("hex"),
-              public_html: publicHTML, stylesheets, ...(expectBackground ? {computed_styles: [{
-                selector: "body", property: "background-color",
-                value: await page.locator("body").evaluate((el) => getComputedStyle(el).backgroundColor),
-              }]} : {}) });
+              public_html: publicHTML, stylesheets, computed_styles: computedStyles });
           }
           result[width === 1440 ? "desktop_render_sha256" : "mobile_render_sha256"] =
             createHash("sha256").update(screenshot).digest("hex");

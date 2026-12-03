@@ -114,7 +114,7 @@ if len(sys.argv) > 4 and sys.argv[4] == "theme-artifact":
     required = {"TestWordPressThemeArtifactLifecycle", "TestWordPressThemeArtifactLifecycle/SharedRuntimePreviewVisualAndPublish"}
 
 if len(sys.argv) > 4 and sys.argv[4] == "shared-native-block-runtime":
-    required = {"TestWordPressNativeBlockSharedRuntime"}
+    required = {"TestWordPressNativeBlockSharedRuntime", "TestWordPressTemplateResponsivePublicProof"}
 
 if len(sys.argv) > 4 and sys.argv[4] == "elementor-runtime":
     required = {"TestSEOElementorSharedRecovery"}

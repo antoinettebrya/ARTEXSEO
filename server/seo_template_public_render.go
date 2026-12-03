@@ -7,13 +7,20 @@ import (
 	"io"
 	"net/http"
 	"os/exec"
-	"slices"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/wordpress"
 )
 
 const templatePublicStyleContract = "WordPressThemePublicStyle@1"
+
+type seoTemplatePublicResult uint8
+
+const (
+	seoTemplatePublicUnavailable seoTemplatePublicResult = iota
+	seoTemplatePublicMismatch
+	seoTemplatePublicMatched
+)
 
 type seoTemplatePublicStyleFrame struct {
 	Width  int                               `json:"width"`
@@ -29,37 +36,88 @@ type seoTemplatePublicStyleRequest struct {
 }
 
 func (s *Server) verifySEOTemplateRender(ctx context.Context, origin, theme, route string, proof db.SEOTemplatePreviewProof, site ...string) bool {
+	return s.checkSEOTemplateRender(ctx, origin, theme, route, proof, site...) == seoTemplatePublicMatched
+}
+
+func (s *Server) checkSEOTemplateRender(ctx context.Context, origin, theme, route string, proof db.SEOTemplatePreviewProof, site ...string) seoTemplatePublicResult {
 	render, err := wordpress.ProbeTemplateRender(ctx, origin, route, s.seoWordPressTransport)
 	page := render.Page
-	if err != nil || page.Status != http.StatusOK || !sameSEOAssetPath(page.URL, origin, route) || !page.MainFound || page.NoIndex {
-		return false
+	if err == nil && page.Status == http.StatusInternalServerError && sameSEOAssetPath(page.URL, origin, route) {
+		return seoTemplatePublicMismatch
 	}
-	var computed []seoTemplatePublicStyleFrame
+	if err != nil || page.Status != http.StatusOK {
+		return seoTemplatePublicUnavailable
+	}
+	if !sameSEOAssetPath(page.URL, origin, route) || !page.MainFound || page.NoIndex {
+		return seoTemplatePublicMismatch
+	}
 	var desktop bool
 	for _, frame := range proof.Frames {
 		if frame.Route != route {
 			continue
 		}
+		if !proof.RequiredStylesObserved(frame.ComputedStyles) {
+			return seoTemplatePublicUnavailable
+		}
 		if frame.Width == 1440 {
 			desktop = true
 			if frame.PublicRenderHash != "" && frame.PublicRenderHash != render.Digest ||
-				frame.PublicBodyHash != page.BodyHash || !render.HasStylesheets(ctx, theme, frame.Stylesheets) {
-				return false
+				frame.PublicBodyHash != page.BodyHash || !render.MatchesStyleClasses(frame.ComputedStyles) ||
+				!render.HasStylesheets(ctx, theme, frame.Stylesheets) {
+				return seoTemplatePublicMismatch
 			}
 		}
-		if len(frame.ComputedStyles) != 0 {
-			computed = append(computed, seoTemplatePublicStyleFrame{frame.Width, frame.ComputedStyles})
+	}
+	if !desktop {
+		return seoTemplatePublicUnavailable
+	}
+	return s.checkSEOTemplateComputedStyles(ctx, origin, route, proof.Frames, site...)
+}
+
+func seoTemplateStyleRequest(origin, route, site string, frames []db.SEOTemplateFrameDigest) seoTemplatePublicStyleRequest {
+	request := seoTemplatePublicStyleRequest{Contract: templatePublicStyleContract, Site: site, Origin: origin, Route: route}
+	for _, frame := range frames {
+		if frame.Route == route && len(frame.ComputedStyles) != 0 {
+			request.Frames = append(request.Frames, seoTemplatePublicStyleFrame{frame.Width, frame.ComputedStyles})
 		}
 	}
-	if !desktop || len(computed) == 0 {
-		return desktop
+	return request
+}
+
+func (s *Server) checkSEOTemplateComputedStyles(ctx context.Context, origin, route string, frames []db.SEOTemplateFrameDigest,
+	site ...string) seoTemplatePublicResult {
+	request := seoTemplateStyleRequest(origin, route, "", frames)
+	if len(request.Frames) == 0 {
+		return seoTemplatePublicMatched
 	}
-	if len(site) != 1 || len(computed) != 2 {
-		return false
+	if len(site) != 1 {
+		return seoTemplatePublicUnavailable
 	}
-	return verifyPublishedStyles(ctx, seoMountedThemes()[site[0]].Preview, seoTemplatePublicStyleRequest{
-		Contract: templatePublicStyleContract, Site: site[0], Origin: origin, Route: route, Frames: computed,
-	})
+	request.Site = site[0]
+	return checkPublishedStyles(ctx, seoMountedThemes()[site[0]].Preview, request)
+}
+
+// Capture the original public browser values before dispatch. For changed
+// classes the candidate selector may legitimately be absent in the original.
+func (s *Server) captureSEOTemplateComputedStyles(ctx context.Context, origin, route string, proof db.SEOTemplatePreviewProof,
+	site ...string) ([]db.SEOTemplateFrameDigest, bool) {
+	request := seoTemplateStyleRequest(origin, route, "", proof.Frames)
+	if len(request.Frames) == 0 {
+		return nil, true
+	}
+	if len(site) != 1 {
+		return nil, false
+	}
+	request.Site = site[0]
+	result, ok := readPublishedStyles(ctx, seoMountedThemes()[site[0]].Preview, request)
+	if !ok {
+		return nil, false
+	}
+	frames := make([]db.SEOTemplateFrameDigest, 0, len(result))
+	for _, frame := range result {
+		frames = append(frames, db.SEOTemplateFrameDigest{Route: route, Width: frame.Width, ComputedStyles: frame.Styles})
+	}
+	return frames, true
 }
 
 func (s *Server) captureSEONativeBlockPublic(ctx context.Context, origin, route string) (db.SEONativeTemplatePublicProof, bool) {
@@ -82,13 +140,50 @@ func (s *Server) verifyRestoredSEONativeBlockPublic(ctx context.Context, origin,
 }
 
 func verifyPublishedStyles(ctx context.Context, executable string, request seoTemplatePublicStyleRequest) bool {
-	if executable == "" {
-		return false
+	return checkPublishedStyles(ctx, executable, request) == seoTemplatePublicMatched
+}
+
+func checkPublishedStyles(ctx context.Context, executable string, request seoTemplatePublicStyleRequest) seoTemplatePublicResult {
+	result, ok := readPublishedStyles(ctx, executable, request)
+	if !ok {
+		return seoTemplatePublicUnavailable
+	}
+	for i, frame := range result {
+		for j, actual := range frame.Styles {
+			if actual != request.Frames[i].Styles[j] {
+				return seoTemplatePublicMismatch
+			}
+		}
+	}
+	return seoTemplatePublicMatched
+}
+
+func readPublishedStyles(ctx context.Context, executable string, request seoTemplatePublicStyleRequest) ([]seoTemplatePublicStyleFrame, bool) {
+	if executable == "" || len(request.Frames) != 2 ||
+		request.Frames[0].Width+request.Frames[1].Width != 1440+412 ||
+		request.Frames[0].Width != 1440 && request.Frames[0].Width != 412 {
+		return nil, false
+	}
+	probe := request
+	probe.Frames = make([]seoTemplatePublicStyleFrame, len(request.Frames))
+	for i, frame := range request.Frames {
+		if len(frame.Styles) == 0 || len(frame.Styles) > wordpress.MaxTemplateStyleProbes {
+			return nil, false
+		}
+		probe.Frames[i].Width = frame.Width
+		for _, style := range frame.Styles {
+			if !style.ValidProbe() {
+				return nil, false
+			}
+			probe.Frames[i].Styles = append(probe.Frames[i].Styles, wordpress.TemplateComputedStyle{
+				Selector: style.Selector, Property: style.Property,
+			})
+		}
 	}
 	var result seoTemplatePublicStyleRequest
-	raw, err := json.Marshal(request)
+	raw, err := json.Marshal(probe)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	// The same configured trusted preview executable can read the live public
 	// route for viewport-dependent style checks. No model chooses the executable.
@@ -97,22 +192,29 @@ func verifyPublishedStyles(ctx context.Context, executable string, request seoTe
 	cmd.Stdin = bytes.NewReader(raw)
 	out, err := cmd.StdoutPipe()
 	if err != nil || cmd.Start() != nil {
-		return false
+		return nil, false
 	}
-	response, readErr := io.ReadAll(io.LimitReader(out, 24<<10+1))
-	if readErr != nil || len(response) > 24<<10 {
+	const limit = 64 << 10
+	response, readErr := io.ReadAll(io.LimitReader(out, limit+1))
+	if readErr != nil || len(response) > limit {
 		_ = cmd.Process.Kill()
 	}
-	if cmd.Wait() != nil || readErr != nil || len(response) > 24<<10 || json.Unmarshal(response, &result) != nil ||
+	if cmd.Wait() != nil || readErr != nil || len(response) > limit || json.Unmarshal(response, &result) != nil ||
 		result.Contract != request.Contract || result.Site != request.Site || result.Route != request.Route || result.Origin != request.Origin ||
 		len(result.Frames) != len(request.Frames) {
-		return false
+		return nil, false
 	}
 	for i, rendered := range result.Frames {
 		frame := request.Frames[i]
-		if rendered.Width != frame.Width || !slices.Equal(rendered.Styles, frame.Styles) {
-			return false
+		if rendered.Width != frame.Width || len(rendered.Styles) != len(frame.Styles) {
+			return nil, false
+		}
+		for j, actual := range rendered.Styles {
+			style := frame.Styles[j]
+			if actual.Selector != style.Selector || actual.Property != style.Property || !actual.Valid() {
+				return nil, false
+			}
 		}
 	}
-	return true
+	return result.Frames, true
 }

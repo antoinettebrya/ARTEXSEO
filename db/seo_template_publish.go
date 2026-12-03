@@ -20,6 +20,7 @@ type SEOTemplateFileRelease struct {
 	ConnectionRevision int                                            `json:"connection_revision"`
 	OriginalPublic     map[string]string                              `json:"original_public_projection,omitempty"`
 	OriginalStyles     map[string][]wordpress.TemplateStylesheetProof `json:"original_styles,omitempty"`
+	OriginalComputed   map[string][]SEOTemplateFrameDigest            `json:"original_computed_frames,omitempty"`
 }
 
 func (d *DB) SEOTemplateVisualEvidence(ctx context.Context, site, task, candidate string) (SEOProfileRef, SEOTemplateVisualResult, error) {

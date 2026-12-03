@@ -24,6 +24,7 @@ type TemplateComputedStyle struct {
 	Selector string `json:"selector"`
 	Property string `json:"property"`
 	Value    string `json:"value"`
+	Missing  bool   `json:"missing,omitempty"`
 }
 
 type TemplatePublicRender struct {
@@ -32,9 +33,12 @@ type TemplatePublicRender struct {
 	Styles []*url.URL
 	origin string
 	client *http.Client
+	doc    *html.Node
 }
 
-var templateStyleSelector = regexp.MustCompile(`^(?:[a-z][a-z0-9-]*)?(?:[.#][a-zA-Z_][a-zA-Z0-9_-]*){0,2}(?: [a-z][a-z0-9-]*(?:[.#][a-zA-Z_][a-zA-Z0-9_-]*){0,2}){0,3}$`)
+const templateStyleSelectorAtom = `(?:[a-z][a-z0-9-]*(?:[.#][a-zA-Z_][a-zA-Z0-9_-]*){0,2}|(?:[.#][a-zA-Z_][a-zA-Z0-9_-]*){1,2})`
+
+var templateStyleSelector = regexp.MustCompile(`^` + templateStyleSelectorAtom + `(?:(?: | > )` + templateStyleSelectorAtom + `){0,3}$`)
 var templateStyleProperty = regexp.MustCompile(`^[a-z][a-z-]{0,47}$`)
 var templateStylePath = regexp.MustCompile(`^(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.css$`)
 var templateStyleComment = regexp.MustCompile(`(?s)/\*.*?\*/`)
@@ -45,9 +49,13 @@ func (p TemplateStylesheetProof) Valid() bool {
 }
 
 func (s TemplateComputedStyle) Valid() bool {
-	return s.Selector != "" && len(s.Selector) <= 120 && templateStyleSelector.MatchString(s.Selector) &&
-		templateStyleProperty.MatchString(s.Property) && s.Value != "" && len(s.Value) <= 200 &&
+	return s.ValidProbe() && ((s.Value == "" && s.Missing) || !s.Missing &&
+		(s.Value != "" || s.Property == "attribute-class" || s.Property == "attribute-style")) && len(s.Value) <= 240 &&
 		!strings.ContainsFunc(s.Value, unicode.IsControl)
+}
+
+func (s TemplateComputedStyle) ValidProbe() bool {
+	return len(s.Selector) <= 120 && templateStyleSelector.MatchString(s.Selector) && templateStyleProperty.MatchString(s.Property)
 }
 
 // ProbeTemplateRender reads the final public HTML from the approved origin.
@@ -78,7 +86,70 @@ func ProbeTemplateRender(ctx context.Context, origin, route string, transport ht
 	c.releaseHTML(doc, response.Request.URL, &render.Page)
 	render.Digest, render.Styles = projectTemplateRender(doc, response.Request.URL)
 	render.origin, render.client = origin, c.client
+	render.doc = doc
 	return render, nil
+}
+
+// MatchesStyleClasses verifies the targeted server-rendered class attributes
+// independently of the computed values collected by the browser.
+func (r TemplatePublicRender) MatchesStyleClasses(styles []TemplateComputedStyle) bool {
+	return matchesTemplateStyleClasses(r.doc, styles)
+}
+
+func MatchTemplateStyleClasses(raw string, styles []TemplateComputedStyle) bool {
+	if !slices.ContainsFunc(styles, func(style TemplateComputedStyle) bool { return style.Property == "attribute-class" }) {
+		return true
+	}
+	var doc *html.Node
+	if len(raw) != 0 && len(raw) <= 384<<10 {
+		doc, _ = html.Parse(strings.NewReader(raw))
+	}
+	return matchesTemplateStyleClasses(doc, styles)
+}
+
+var templateStyleClassSelector = regexp.MustCompile(`^([a-z][a-z0-9-]*)((?:[.#][a-zA-Z_][a-zA-Z0-9_-]*){0,2})$`)
+var templateStyleClassQualifier = regexp.MustCompile(`[.#][a-zA-Z_][a-zA-Z0-9_-]*`)
+
+func matchesTemplateStyleClasses(doc *html.Node, styles []TemplateComputedStyle) bool {
+	for _, style := range styles {
+		if style.Property != "attribute-class" {
+			continue
+		}
+		selector := templateStyleClassSelector.FindStringSubmatch(style.Selector)
+		if doc == nil || len(selector) == 0 {
+			return false
+		}
+		qualifiers := templateStyleClassQualifier.FindAllString(selector[2], 2)
+		node := uniqueElementorElement(doc, func(node *html.Node) bool {
+			if node.Data != selector[1] {
+				return false
+			}
+			for _, qualifier := range qualifiers {
+				if qualifier[0] == '#' && releaseAttr(node, "id") != qualifier[1:] ||
+					qualifier[0] == '.' && !slices.Contains(strings.Fields(releaseAttr(node, "class")), qualifier[1:]) {
+					return false
+				}
+			}
+			return true
+		})
+		if node == nil {
+			if !style.Missing {
+				return false
+			}
+			continue
+		}
+		if style.Missing {
+			return false
+		}
+		classes := slices.DeleteFunc(strings.Fields(releaseAttr(node, "class")), func(token string) bool {
+			return strings.HasPrefix(token, "wp-container-")
+		})
+		slices.Sort(classes)
+		if strings.Join(slices.Compact(classes), " ") != style.Value {
+			return false
+		}
+	}
+	return true
 }
 
 // TemplateRenderDigest generates a public projection from the isolated

@@ -8,7 +8,7 @@ const [staging, store, driver, lint, browser] = process.argv.slice(2);
 const request = JSON.parse(fs.readFileSync(0, "utf8"));
 if (request.contract_version === "WordPressThemePublicStyle@1") {
   process.stdout.write(execFileSync(process.execPath, [browser, "active-styles"], {
-    input: JSON.stringify(request), maxBuffer: 24 << 10,
+    input: JSON.stringify(request), maxBuffer: 64 << 10,
   }));
   process.exit(0);
 }
@@ -31,7 +31,7 @@ const parsed = execFileSync(lint);
 const display = execFileSync(lint, ["display"]);
 assert.equal(JSON.parse(display).status, "pass");
 const captures = JSON.parse(execFileSync(process.execPath, [browser, "preview-frames", "共享流程已发布", "rgb(175, 195, 214)", "style.css"],
-  { maxBuffer: 6 << 20 }));
+  { maxBuffer: 6 << 20, input: JSON.stringify(request.style_probes || []) }));
 assert.equal(captures.length, 4);
 assert.ok(captures.every((capture) => capture.template_sha256 === expected[0].sha256));
 assert.ok(captures.every((capture) => capture.stylesheets.length === 1 &&

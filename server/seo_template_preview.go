@@ -21,20 +21,21 @@ import (
 )
 
 type seoTemplatePreviewRequest struct {
-	Contract    string                         `json:"contract_version"`
-	Site        string                         `json:"site_id"`
-	Task        string                         `json:"task_id"`
-	Theme       string                         `json:"stylesheet"`
-	Source      string                         `json:"source_manifest_sha256"`
-	Target      string                         `json:"target_manifest_sha256"`
-	Candidate   string                         `json:"candidate_sha256"`
-	Generation  string                         `json:"candidate_directory"`
-	Routes      []string                       `json:"routes"`
-	Changes     []themeartifact.File           `json:"changed_files"`
-	Block       *wordpress.BlockTemplateSource `json:"native_block,omitempty"`
-	NativePatch string                         `json:"native_patch,omitempty"`
-	Elementor   *wordpress.ElementorDocument   `json:"native_elementor,omitempty"`
-	Attachments []int64                        `json:"approved_attachment_ids,omitempty"`
+	Contract    string                            `json:"contract_version"`
+	Site        string                            `json:"site_id"`
+	Task        string                            `json:"task_id"`
+	Theme       string                            `json:"stylesheet"`
+	Source      string                            `json:"source_manifest_sha256"`
+	Target      string                            `json:"target_manifest_sha256"`
+	Candidate   string                            `json:"candidate_sha256"`
+	Generation  string                            `json:"candidate_directory"`
+	Routes      []string                          `json:"routes"`
+	Changes     []themeartifact.File              `json:"changed_files"`
+	Block       *wordpress.BlockTemplateSource    `json:"native_block,omitempty"`
+	NativePatch string                            `json:"native_patch,omitempty"`
+	Elementor   *wordpress.ElementorDocument      `json:"native_elementor,omitempty"`
+	Attachments []int64                           `json:"approved_attachment_ids,omitempty"`
+	StyleProbes []wordpress.TemplateComputedStyle `json:"style_probes,omitempty"`
 }
 
 func executeSEOTemplatePreview(ctx context.Context, executable string, request seoTemplatePreviewRequest) (db.SEOTemplateRenderedPreview, error) {
@@ -106,6 +107,10 @@ func (s *Server) runSEOTemplatePreview(ctx context.Context, stage db.SEOClaimedW
 		run, candidate := prepared.Run, prepared.Candidate
 		request := seoTemplatePreviewRequest{Contract: "WordPressThemePreview@1", Site: stage.SiteID, Task: stage.TaskID,
 			Theme: run.Policy.Theme, Source: run.SourceHash, Target: candidate.TargetHash, Candidate: candidate.Hash, Routes: run.Policy.Routes}
+		request.StyleProbes, err = run.StyleProbes(candidate.Changes)
+		if err != nil {
+			return db.SEOWorkflowOutput{Error: "template_preview_evidence_unverified"}, nil
+		}
 		if run.Elementor != nil {
 			if len(candidate.Changes) != 1 || candidate.Changes[0].Path != "document.json" {
 				return db.SEOWorkflowOutput{Error: "template_native_patch_unverified"}, nil

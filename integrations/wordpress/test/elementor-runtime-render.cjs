@@ -3,6 +3,7 @@ const { createHash } = require("node:crypto");
 const { execFileSync } = require("node:child_process");
 const { readFileSync } = require("node:fs");
 const { chromium } = require("playwright");
+const { readPublicStyles, readStyles } = require("./template-public-style.cjs");
 
 const origin = "https://wp.r4.test";
 const route = "/native-elementor/";
@@ -17,6 +18,10 @@ async function main() {
   assert.match(object, /^[1-9][0-9]*$/);
   assert.match(fixtureAddress, /^127\.0\.0\.1:\d+$/);
   const request = mode === "preview" ? JSON.parse(readFileSync(0, "utf8")) : null;
+  if (request?.contract_version === "WordPressThemePublicStyle@1") {
+    process.stdout.write(JSON.stringify(await readPublicStyles(request, fixtureAddress, origin, [route], "wp-fixture")));
+    return;
+  }
   if (request) {
     assert.equal(request.contract_version, "WordPressThemePreview@1");
     assert.deepEqual(request.routes, [route]);
@@ -64,7 +69,8 @@ async function main() {
         const screenshot = await page.screenshot({animations: "disabled", type: "png"});
         assert.ok(screenshot.length > 5000);
         captures.push({route, width, template_sha256: native.target_hash,
-          screenshot: screenshot.toString("base64"), public_html: await response.text()});
+          screenshot: screenshot.toString("base64"), public_html: await response.text(),
+          computed_styles: await readStyles(page, request.style_probes)});
       }
     }
     await page.setViewportSize({width: 1440, height: 900});
