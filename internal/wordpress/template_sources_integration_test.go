@@ -375,22 +375,16 @@ $candidate = base64_decode('`+base64.StdEncoding.EncodeToString([]byte(candidate
 $base = get_theme_root() . '/artex-source-block';
 $theme = 'artex-block-preview';
 $preview = get_theme_root() . '/' . $theme;
-if (!is_dir($preview)) { mkdir($preview); mkdir($preview . '/templates'); mkdir($preview . '/parts'); }
-foreach (array('style.css','theme.json','templates/index.html','templates/front-page.html',
-    'parts/header.html','parts/footer.html','parts/nested.html') as $file) { copy($base . '/' . $file, $preview . '/' . $file); }
-$mu = WP_CONTENT_DIR . '/mu-plugins';
-if (!is_dir($mu)) { mkdir($mu); }
-file_put_contents($mu . '/artex-block-preview.php', <<<'PHP'
-<?php
-if (($_SERVER['HTTP_X_ARTEX_FIXTURE_BLOCK_PREVIEW'] ?? '') === 'isolated-block-preview') {
-    add_filter('pre_option_stylesheet', static fn(): string => 'artex-block-preview');
-    add_filter('pre_option_template', static fn(): string => 'artex-block-preview');
-    add_action('wp_before_include_template', static function (): void {
-        global $_wp_current_template_id;
-        header('X-Artex-Fixture-Block-Source: ' . $_wp_current_template_id);
-    });
+if (!is_readable(WP_CONTENT_DIR . '/mu-plugins/artex-block-preview.php')) {
+    WP_CLI::error('Isolated block preview plugin is missing or unreadable');
 }
-PHP);
+foreach (array($preview, $preview . '/templates', $preview . '/parts') as $directory) {
+    if (!is_dir($directory) && !mkdir($directory)) { WP_CLI::error('Could not create isolated preview directory'); }
+}
+foreach (array('style.css','theme.json','templates/index.html','templates/front-page.html',
+    'parts/header.html','parts/footer.html','parts/nested.html') as $file) {
+    if (!copy($base . '/' . $file, $preview . '/' . $file)) { WP_CLI::error('Could not copy isolated preview template'); }
+}
 foreach (array('wp_template'=>'front-page','wp_template_part'=>'header') as $kind=>$slug) {
     $live = get_block_template('artex-source-block//' . $slug, $kind);
     $raw = $live->wp_id ? get_post_field('post_content', $live->wp_id, 'raw') : file_get_contents($base . '/' .

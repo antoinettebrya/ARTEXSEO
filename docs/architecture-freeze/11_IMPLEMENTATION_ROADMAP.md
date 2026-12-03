@@ -37,4 +37,4 @@ R6-01.1 兼容 WordPress 核心排版规则，将重规划候选的提案额度�
 
 R6-02 接续实现已发布文章的结构化正文更新，保留存量列表、图片和分隔线，并支持固定目录与可识别正文模板。 [R6-02 结构化正文](R6_02_STRUCTURED_WORDPRESS_BODY.md)
 
-R6-04B 按页面与主页、模板来源基础、自建 PHP 与区块主题、构建器与整体验收交付。B1 的目录、按页复核、准入和原 Bridge 更新行为见 [R6-04B 页面运营](R6_04B_PAGE_OPERATIONS.md)。
+R6-04B 分批交付页面目录与准入、实际模板来源、受管 PHP 和区块主题发布，以及 Elementor 普通文档适配。公共构建器模板的观察范围与写入资格分别记录。 [页面运营](R6_04B_PAGE_OPERATIONS.md) · [模板来源及区块部署](R6_04B_TEMPLATE_SOURCES.md) · [主题工作流](R6_04B_CLASSIC_AUTOMATION.md) · [Elementor 参考适配](R6_04B_ELEMENTOR_ADAPTER.md)

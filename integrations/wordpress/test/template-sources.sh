@@ -1,5 +1,8 @@
 # shellcheck shell=bash
 # Runs after the regular Bridge fixture cases. Themes are changed only here.
+docker exec "$prefix-wp" mkdir -p /var/www/html/wp-content/mu-plugins
+docker cp integrations/wordpress/test/block-template-preview.php "$prefix-wp:/var/www/html/wp-content/mu-plugins/artex-block-preview.php"
+check PHP_block_template_preview_fixture docker exec --user 33:33 "$prefix-wp" php -l /var/www/html/wp-content/mu-plugins/artex-block-preview.php
 wp cap add artexseo-release artexseo_discover_templates artexseo_deploy_block_templates
 set_bridge_config "define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');
 define('ARTEXSEO_PILOT_USER_ID', $release_user);

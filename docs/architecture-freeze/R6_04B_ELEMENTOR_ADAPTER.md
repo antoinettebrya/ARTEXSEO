@@ -26,12 +26,10 @@ bash integrations/wordpress/test/elementor-isolated.sh
 
 独立 Elementor 夹具为 17 PASS、0 FAIL、0 SKIPPED。真实 HTTPS、受限应用密码和已签名 Bridge 请求贯穿部署及恢复。签名原生读取拒绝错配路径，应用密码不足以读取已授权的编辑槽位。签名预检拒绝过期来源，并以零次原生保存算出后续发布使用的目标。首次成功响应丢失且原生 CSS 暂时失败后，原回执 GET 自动补齐资源，原生文档保存计数保持为 1。条件恢复后总计 2 次 Bridge 原生文档保存。部署前后均确认该应用密码不能通过常规 WordPress REST 修改已发布页面。生产 WordPress 写入为 0。外部站点和其他 Elementor 版本资格按实际样本站验收。
 
-当前交付覆盖通过原 Bridge 的 Elementor 文档执行、回读及恢复。Elementor 从原 Scheduler 自动发现优化需求、生成结构化提案和通过独立 QA 后启动该适配器的完整工作流，尚未形成端到端验收。
+原 Scheduler 可为已授权的普通 Elementor 文档创建共享候选任务。该任务使用原模型池生成结构化提案，经过独立审核、签名预检、同一候选的隔离预览和视觉 QA，再由机器授权派发给原 Bridge。独立适配器验收和共享工作流端到端验收分别记录。
 
 ## 共享库来源
 
 Elementor Core 4.4.2 的库插入流程将元素复制到目标文档。已授权站点的 PHP 集成也可以直接调用 Elementor 提供的公开渲染接口，在多个页面实时嵌入同一个库文档。原匿名签名探测只在 Elementor 渲染该库对象并将其原生文档标记输出到当前公开响应时，记录 `elementor_library` 的对象 ID、版本摘要和 `observe_only` 能力。 [Core 库读取与复制](https://plugins.svn.wordpress.org/elementor/tags/4.4.2/includes/template-library/sources/local.php) · [Core 原生渲染接口](https://plugins.svn.wordpress.org/elementor/tags/4.4.2/includes/frontend.php)
 
 隔离站的两个实际嵌入页追踪到同一原生来源，且随隔离管理员调用 Elementor 原生保存和恢复一起变化。原生导入产生的副本保留原内容，渲染结果被丢弃的路径也未出现活跃来源。共享库对象的 Bridge 签名写入被拒绝。对给定 URL 的实际来源观察无法枚举任意主题、插件、动态条件和缓存下的完整影响范围。Pro Template Widget 和 Atomic 共享组件的写入资格仍待双方授权的实样验收。 [Pro Template Widget](https://elementor.com/help/template-widget-pro/) · [共享组件权限](https://elementor.com/help/components-2/)
-
-共享 Runtime 的受管 Elementor 路径已接入签名读取、零写入预检、相同候选的视觉证据和原 Bridge 执行。独立原生验收已验证签名执行、资源续接和恢复。共享 Runtime 端到端发布仍以专门隔离运行证据为准。

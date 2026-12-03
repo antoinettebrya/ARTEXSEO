@@ -163,7 +163,8 @@ func (s *Server) runSEONativeTemplatePublish(ctx context.Context, stage db.SEOCl
 	}
 	if active && pilot.matches(connection) && s.nativeBlockPublicFailure(ctx, connection.Origin, operation.Evidence.AffectedRoutes) {
 		_, identity, err := s.releaseClient(ctx, connection)
-		if err != nil || identity.Revision != pilot.Capability || identity.TemplateDeployRevision != apply.Capability {
+		if err != nil || identity.Revision != pilot.Capability || identity.Revision != apply.Capability ||
+			!wordpress.ValidHash(identity.TemplateDeployRevision) {
 			return out("template_restore_readback_pending", true, receipt)
 		}
 		var target struct {
@@ -229,7 +230,7 @@ func (s *Server) seoBlockReleaseCommand(ctx context.Context, stage db.SEOClaimed
 		}
 	}
 	return wordpress.TemplateDeployment{Contract: wordpress.TemplateDeploymentContract, Adapter: wordpress.TemplateBlockAdapter,
-		OperationID: uuid.NewString(), Site: stage.SiteID, Remote: connection.Remote, Capability: identity.TemplateDeployRevision, Task: stage.TaskID,
+		OperationID: uuid.NewString(), Site: stage.SiteID, Remote: connection.Remote, Capability: identity.Revision, Task: stage.TaskID,
 		PolicyRevision: prepared.Run.PolicyRevision, Theme: block.Theme, ThemeVersion: block.ThemeVersion, BaseVersion: block.Version,
 		TargetVersion: proposed.After, Patch: string(body), PatchHash: wordpress.Hash(body), Evidence: evidence,
 		Deadline: time.Now().UTC().Add(90 * time.Second)}, nil
@@ -294,7 +295,7 @@ func (s *Server) seoElementorReleaseCommand(ctx context.Context, stage db.SEOCla
 		return wordpress.TemplateDeployment{}, err
 	}
 	return wordpress.TemplateDeployment{Contract: wordpress.TemplateDeploymentContract, Adapter: wordpress.TemplateElementorAdapter,
-		OperationID: uuid.NewString(), Site: stage.SiteID, Remote: connection.Remote, Capability: identity.TemplateDeployRevision, Task: stage.TaskID,
+		OperationID: uuid.NewString(), Site: stage.SiteID, Remote: connection.Remote, Capability: identity.Revision, Task: stage.TaskID,
 		PolicyRevision: run.PolicyRevision, Theme: observed.Theme, ThemeVersion: observed.ThemeVersion,
 		BaseVersion: plan.SourceHash, TargetVersion: plan.TargetHash, Patch: plan.Patch, PatchHash: plan.PatchHash,
 		Evidence: evidence, Deadline: time.Now().UTC().Add(90 * time.Second)}, nil
@@ -303,7 +304,7 @@ func (s *Server) seoElementorReleaseCommand(ctx context.Context, stage db.SEOCla
 func (s *Server) verifySEONativeElementorReadback(ctx context.Context, client wordpress.Connector, connection db.SEOBridgeConnection,
 	doc wordpress.ElementorDocument, op wordpress.TemplateDeployment, proof db.SEOTemplatePreviewProof, restoring bool) bool {
 	id, err := client.GetReleaseIdentity(ctx, connection.Profile.Identity)
-	if err != nil || id.TemplateDeployRevision != op.Capability || len(op.Evidence.AffectedRoutes) != 1 {
+	if err != nil || id.Revision != op.Capability || !wordpress.ValidHash(id.TemplateDeployRevision) || len(op.Evidence.AffectedRoutes) != 1 {
 		return false
 	}
 	path := op.Evidence.AffectedRoutes[0]
@@ -329,7 +330,7 @@ func (s *Server) verifySEONativeElementorReadback(ctx context.Context, client wo
 func (s *Server) verifySEONativeBlockReadback(ctx context.Context, client wordpress.Connector, connection db.SEOBridgeConnection,
 	block wordpress.BlockTemplateSource, expected string, op wordpress.TemplateDeployment, proof db.SEOTemplatePreviewProof, restoring bool) bool {
 	identity, err := client.GetReleaseIdentity(ctx, connection.Profile.Identity)
-	if err != nil || identity.TemplateDeployRevision != op.Capability {
+	if err != nil || identity.Revision != op.Capability || !wordpress.ValidHash(identity.TemplateDeployRevision) {
 		return false
 	}
 	for _, route := range op.Evidence.AffectedRoutes {
