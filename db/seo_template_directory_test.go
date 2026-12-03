@@ -163,6 +163,12 @@ func TestSEOTemplateDirectoryCoverageFairnessAndNoOp(t *testing.T) {
 	if large.State != "waiting_impact_limit" || len(large.Impact.Routes) != 13 || large.Impact.Coverage != "complete" || !large.Impact.Valid() {
 		t.Fatalf("oversize shared object lost its full influence: %s %s %d", large.State, large.Impact.Coverage, len(large.Impact.Routes))
 	}
+	var reviewCadence bool
+	if err := f.d.QueryRowContext(ctx, `SELECT bool_and(r.next_at-v.observed_at BETWEEN interval '24 hours' AND interval '24 hours 1 minute')
+FROM seo.template_route_states r JOIN seo.template_source_versions v ON (r.site_id,r.latest_version)=(v.site_id,v.id)
+WHERE r.site_id=$1`, f.site).Scan(&reviewCadence); err != nil || !reviewCadence {
+		t.Fatalf("catalog recapture was not scheduled for the shorter review interval: %t %v", reviewCadence, err)
+	}
 	choices := due()
 	if len(choices) != 2 {
 		t.Fatalf("oversize targets blocked the independent objects: %d choices", len(choices))

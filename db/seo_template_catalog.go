@@ -252,7 +252,11 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,NULLIF($10,''),$11)`,
 	if err != nil {
 		return err
 	}
-	delay := time.Duration(policy.Settings.IntervalHours) * time.Hour
+	hours := policy.Settings.IntervalHours
+	if directory := policy.Settings.Directory; directory != nil && directory.AutoImplement {
+		hours = min(hours, directory.ReviewHours)
+	}
+	delay := time.Duration(hours) * time.Hour
 	if observation.Evidence == nil {
 		delay = time.Hour
 	}
