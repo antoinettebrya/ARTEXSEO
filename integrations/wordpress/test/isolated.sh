@@ -349,3 +349,10 @@ if ($wpdb->last_error || min(array_diff_key($counts, array("v3_elementor_deploym
 }
 WP_CLI::log("Isolated WordPress writes: " . wp_json_encode($counts));
 '
+
+if [ "${ARTEX_WP_FIXTURE_REQUIRE_BROWSER:-0}" = 1 ] || node -e 'require.resolve("playwright")' >/dev/null 2>&1; then
+  check Elementor_isolated_suite bash integrations/wordpress/test/elementor-isolated.sh
+else
+  record SKIPPED Elementor_isolated_suite
+  printf '%s\n' 'Elementor checks: PASS=0 FAIL=0 SKIPPED=1'
+fi

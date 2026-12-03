@@ -1,0 +1,136 @@
+<?php
+// WP-CLI fixture commands intentionally use the same native Elementor save
+// and the same Bridge adapter as production.
+require_once WP_PLUGIN_DIR . '/artexseo-bridge/release-elementor.php';
+if (!defined('ARTEXSEO_BRIDGE_ELEMENTOR_DEPLOYMENTS')) {
+    define('ARTEXSEO_BRIDGE_ELEMENTOR_DEPLOYMENTS', true);
+}
+if (!defined('ARTEXSEO_BRIDGE_RELEASE_ENABLED')) {
+    define('ARTEXSEO_BRIDGE_RELEASE_ENABLED', true);
+}
+if (!defined('ARTEXSEO_BRIDGE_MANAGED_UPDATE_RULES')) {
+    define('ARTEXSEO_BRIDGE_MANAGED_UPDATE_RULES', array(array('object_type' => 'page', 'prefix' => '/', 'fields' => array('content'))));
+}
+
+function fixture_elementor_assert(bool $passed, string $message): void {
+    if (!$passed) {
+        throw new RuntimeException($message);
+    }
+}
+
+function fixture_elementor_widget(string $id, string $kind, array $settings): array {
+    return array('id' => $id, 'elType' => 'widget', 'widgetType' => $kind, 'settings' => $settings, 'elements' => array());
+}
+
+function fixture_elementor_image(string $name, string $alt): array {
+    $binary = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2eQAAAAASUVORK5CYII=');
+    $upload = wp_upload_bits($name . '.png', null, $binary);
+    fixture_elementor_assert(!$upload['error'], 'fixture media upload failed');
+    $id = wp_insert_attachment(array('post_title' => $name, 'post_mime_type' => 'image/png', 'post_status' => 'inherit'),
+        $upload['file'], 0, true);
+    fixture_elementor_assert(is_int($id) && $id > 0, 'fixture media registration failed');
+    update_post_meta($id, '_wp_attachment_image_alt', $alt);
+    return array('id' => $id, 'url' => $upload['url']);
+}
+
+function fixture_elementor_seed(): void {
+    $id = wp_insert_post(array('post_type' => 'page', 'post_status' => 'publish', 'post_name' => 'native-elementor',
+        'post_title' => 'Native Elementor fixture', 'post_author' => 1), true);
+    fixture_elementor_assert(is_int($id) && $id > 0, 'page creation failed');
+    $old_image = fixture_elementor_image('native-elementor-before', 'Original visual evidence');
+    fixture_elementor_image('native-elementor-after', 'Updated visual evidence');
+    $document = \Elementor\Plugin::$instance->documents->get($id, false);
+    $document->set_is_built_with_elementor(true);
+    $elements = array(array(
+        'id' => 'caab001', 'elType' => 'container',
+        'settings' => array('flex_direction' => 'column'),
+        'elements' => array(
+            fixture_elementor_widget('caab002', 'heading', array('title' => 'Original Heading')),
+            fixture_elementor_widget('caab003', 'text-editor', array('editor' => '<p>Original text with <strong>meaning</strong>.</p>')),
+            fixture_elementor_widget('caab004', 'button', array('text' => 'Original Button', 'link' => array('url' => '/'))),
+            fixture_elementor_widget('caab005', 'image', array('image' => $old_image, 'caption_source' => 'custom', 'caption' => 'Original caption')),
+            fixture_elementor_widget('caab006', 'html', array('html' => '<div class="artex-protected">Protected widget output</div>')),
+        ),
+    ));
+    fixture_elementor_assert($document->save(array('elements' => $elements)) && $document->is_built_with_elementor(), 'native document save failed');
+    $snapshot = artexseo_elementor_snapshot($id);
+    fixture_elementor_assert(count($snapshot['snapshot']['slots']) === 7, 'native document slot projection changed');
+    echo $id . PHP_EOL;
+}
+
+function fixture_elementor_preview(int $id): void {
+    global $wpdb;
+    $current = artexseo_elementor_snapshot($id);
+    $snapshot = $current['snapshot'];
+    $image = get_posts(array('post_type' => 'attachment', 'post_status' => 'inherit', 'name' => 'native-elementor-after',
+        'numberposts' => 1, 'fields' => 'ids'))[0] ?? 0;
+    fixture_elementor_assert((int) $image > 0, 'approved fixture media missing');
+    $patch = array('contract_version' => ARTEXSEO_ELEMENTOR_EDITS, 'source_hash' => $snapshot['source_hash'], 'changes' => array(
+        array('node_id' => 'caab001', 'field' => 'flex_direction', 'value' => 'row'),
+        array('node_id' => 'caab002', 'field' => 'title', 'value' => 'Updated Native Heading'),
+        array('node_id' => 'caab003', 'field' => 'editor', 'value' => '<p>Updated text with <strong>native meaning</strong>.</p>'),
+        array('node_id' => 'caab004', 'field' => 'text', 'value' => 'Updated Native Button'),
+        array('node_id' => 'caab004', 'field' => 'link', 'value' => '/link-target/'),
+        array('node_id' => 'caab005', 'field' => 'image', 'value' => (int) $image),
+        array('node_id' => 'caab005', 'field' => 'caption', 'value' => 'Updated native caption'),
+    ));
+    foreach (array(
+        array('node_id' => 'caab006', 'field' => 'html', 'value' => '<div>Unapproved</div>'),
+        array('node_id' => 'caab004', 'field' => 'link', 'value' => 'https://outside.invalid/'),
+        array('node_id' => 'caab003', 'field' => 'editor', 'value' => '<p onclick="ignored()">Unsafe change</p>'),
+    ) as $edit) {
+        $invalid = $patch;
+        $invalid['changes'] = array($edit);
+        try {
+            artexseo_elementor_plan($current, $invalid);
+            throw new RuntimeException('unsafe fixture change produced a plan');
+        } catch (DomainException $expected) {
+            fixture_elementor_assert($expected->getMessage() !== '', 'rejected patch omitted cause');
+        }
+    }
+    $plan = artexseo_elementor_plan($current, $patch);
+    fixture_elementor_assert(artexseo_elementor_snapshot($id)['snapshot']['source_hash'] === $snapshot['source_hash'],
+        'preflight changed the native document');
+    $connection = $wpdb->dbh;
+    $unexpected_hook = static function (array $data): array {
+        $data['elements'][0]['elements'][4]['settings']['html'] = '<div>Unexpected hook side effect</div>';
+        return $data;
+    };
+    add_filter('elementor/document/save/data', $unexpected_hook);
+    $connection->begin_transaction();
+    try {
+        artexseo_elementor_save_locked($connection, $id, $patch, $plan['target_hash']);
+        throw new RuntimeException('unexpected native hook change was accepted');
+    } catch (DomainException $expected) {
+        fixture_elementor_assert($expected->getMessage() === 'elementor_native_roundtrip_changed', 'wrong cause for unexpected native data');
+    } finally {
+        $connection->rollback();
+        remove_filter('elementor/document/save/data', $unexpected_hook);
+        clean_post_cache($id);
+        wp_cache_delete($id, 'post_meta');
+    }
+    fixture_elementor_assert(artexseo_elementor_snapshot($id)['snapshot']['source_hash'] === $snapshot['source_hash'],
+        'rollback retained an unapproved native hook change');
+
+    $target = array('object_id' => $id, 'object_type' => 'page', 'document_type' => 'wp-page', 'path' => '/native-elementor/');
+    $forward = $target + array('edits' => $patch, 'approved_attachment_ids' => array((int) $image));
+    $theme = wp_get_theme();
+    echo wp_json_encode(array('theme' => $theme->get_stylesheet(), 'theme_version' => $theme->get('Version'),
+        'document' => $snapshot, 'patch' => $forward, 'target_version' => $plan['target_hash'])) . PHP_EOL;
+}
+
+wp_set_current_user(1);
+wp_get_current_user()->add_cap('artexseo_update_managed_objects');
+switch ($args[0] ?? '') {
+case 'seed':
+    fixture_elementor_seed();
+    break;
+case 'plan':
+    fixture_elementor_preview((int) ($args[1] ?? 0));
+    break;
+case 'unlock':
+    delete_post_meta((int) ($args[1] ?? 0), '_edit_lock');
+    break;
+default:
+    throw new RuntimeException('unknown Elementor fixture action');
+}
