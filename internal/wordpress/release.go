@@ -36,16 +36,19 @@ func ValidReleasePath(path string) bool {
 }
 
 type ReleaseIdentity struct {
-	Site        string       `json:"site_id"`
-	Origin      string       `json:"origin"`
-	Remote      string       `json:"remote_site_identity"`
-	User        int64        `json:"user_id"`
-	Revision    string       `json:"capability_version"`
-	Actions     []string     `json:"actions"`
-	Body        string       `json:"body_contract,omitempty"`
-	Media       string       `json:"media_contract,omitempty"`
-	Permalink   string       `json:"create_permalink,omitempty"`
-	CreateRules []CreateRule `json:"create_rules,omitempty"`
+	Site          string              `json:"site_id"`
+	Origin        string              `json:"origin"`
+	Remote        string              `json:"remote_site_identity"`
+	User          int64               `json:"user_id"`
+	Revision      string              `json:"capability_version"`
+	Actions       []string            `json:"actions"`
+	Body          string              `json:"body_contract,omitempty"`
+	Media         string              `json:"media_contract,omitempty"`
+	Permalink     string              `json:"create_permalink,omitempty"`
+	CreateRules   []CreateRule        `json:"create_rules,omitempty"`
+	Inventory     string              `json:"inventory_contract,omitempty"`
+	ManagedUpdate string              `json:"managed_update_contract,omitempty"`
+	ManagedRules  []ManagedUpdateRule `json:"managed_update_rules,omitempty"`
 }
 
 func (c Connector) GetReleaseIdentity(ctx context.Context, enrolled Identity) (ReleaseIdentity, error) {
@@ -69,6 +72,11 @@ func (c Connector) GetReleaseIdentity(ctx context.Context, enrolled Identity) (R
 		return ReleaseIdentity{}, ErrIdentity
 	}
 	fields = append(fields, createProof...)
+	managedProof, ok := id.managedProof()
+	if !ok {
+		return ReleaseIdentity{}, ErrIdentity
+	}
+	fields = append(fields, managedProof...)
 	expected := signature(c.key, fields...)
 	if id.Site != c.site || id.Origin != c.origin || id.Remote != enrolled.RemoteID || id.User != enrolled.UserID ||
 		!ValidHash(id.Revision) || !hmac.Equal([]byte(expected), []byte(proof.Proof)) {
@@ -85,6 +93,7 @@ type Grant struct {
 	Site               string     `json:"site_id"`
 	Task               string     `json:"task_id"`
 	Admission          string     `json:"topic_admission_id,omitempty"`
+	PageAdmission      string     `json:"page_update_admission_id,omitempty"`
 	Proposal           string     `json:"proposal_id"`
 	ProposalRevision   int        `json:"proposal_revision"`
 	Policy             string     `json:"policy_id"`
@@ -165,6 +174,8 @@ type ReleaseReceipt struct {
 	PostProcessing string `json:"post_processing,omitempty"`
 	Manifest       string `json:"manifest_sha256,omitempty"`
 	Admission      string `json:"topic_admission_id,omitempty"`
+	PageAdmission  string `json:"page_update_admission_id,omitempty"`
+	ObjectType     string `json:"remote_object_type,omitempty"`
 	Path           string `json:"path,omitempty"`
 }
 
@@ -172,7 +183,9 @@ func (r ReleaseReceipt) Matches(command ReleaseCommand, payload []byte) bool {
 	g := command.Grant
 	return r.ID == g.ID && r.Contract == command.Contract && r.PayloadHash == Hash(payload) &&
 		r.Site == g.Site && r.Remote == g.Remote && r.Action == g.Action && r.Parent == command.Parent &&
-		r.Admission == g.Admission && (g.Admission == "" && r.Path == "" || g.Admission != "" && r.Path == command.Path) &&
+		r.Admission == g.Admission && r.PageAdmission == g.PageAdmission &&
+		(g.Admission == "" && g.PageAdmission == "" && r.Path == "" || (g.Admission != "" || g.PageAdmission != "") && r.Path == command.Path) &&
+		(g.PageAdmission == "" && r.ObjectType == "" || g.PageAdmission != "" && r.ObjectType == g.ObjectType) &&
 		r.Before == g.Before && r.After == g.After && ValidHash(r.Version) && r.ObjectID > 0 &&
 		(g.Action == StageDraft && r.RevisionID == 0 || g.Action != StageDraft && r.ObjectID == g.ObjectID && r.RevisionID > 0) &&
 		(command.Media == nil && r.Manifest == "" || command.Media != nil && r.Manifest == command.Media.Manifest) &&
@@ -206,8 +219,12 @@ func (c Connector) SendRelease(ctx context.Context, command ReleaseCommand, raw 
 		MAC     string `json:"signature"`
 	}{g.ID, fence, start, end, digest, string(raw), signature(c.key, PublishContract, g.ID, g.Site, g.Remote, fence,
 		strconv.FormatInt(start, 10), strconv.FormatInt(end, 10), digest)})
+	managed := command.Contract == ManagedPublishContract
 	if err != nil || g.Site != c.site || g.Revoked != nil || !ValidReleasePath(command.Path) || command.Fields.Hash() != g.After ||
-		g.Admission != "" && (!ValidID(g.Admission) || g.Action != StageDraft && g.Action != PublishDraft) {
+		g.Admission != "" && (!ValidID(g.Admission) || g.Action != StageDraft && g.Action != PublishDraft) ||
+		managed != (g.PageAdmission != "") || managed && (!ValidID(g.PageAdmission) || !validManagedKind(g.ObjectType) ||
+		g.Admission != "" || g.Action != UpdateReleased && g.Action != RestoreRelease || command.Fields.FeaturedMedia == nil ||
+		command.Body == nil || command.Body.Contract != ManagedBodyContract || !ValidHash(command.Body.Source) || command.Media != nil) {
 		return ErrInvalid
 	}
 	var ignored ReleaseReceipt

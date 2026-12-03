@@ -279,6 +279,24 @@ func (p *PublicPage) VerifyMediaBody(expected string) {
 	}
 }
 
+// VerifyManagedBody checks typed rich-body changes, including link targets,
+// list items, captions and in-article Alt. Classic plain text uses the native
+// paragraph and line-break projection. Unknown templates remain unverifiable.
+func (p *PublicPage) VerifyManagedBody(expected string) {
+	if managedPlain(expected) {
+		expected = strings.ReplaceAll(strings.ReplaceAll(expected, "\r\n", "\n"), "\r", "\n")
+		var blocks []string
+		for _, value := range strings.Split(strings.TrimSpace(expected), "\n\n") {
+			if text := strings.TrimSpace(value); text != "" {
+				blocks = append(blocks, "<p>"+strings.ReplaceAll(text, "\n", "<br />\n")+"</p>")
+			}
+		}
+		expected = strings.Join(blocks, "\n\n")
+	}
+	p.VerifyMediaBody(expected)
+	p.BodyComparison = "wordpress-managed-v1"
+}
+
 func releaseHidden(node *html.Node) bool {
 	for _, attr := range node.Attr {
 		if attr.Key == "hidden" || attr.Key == "aria-hidden" && attr.Val == "true" {

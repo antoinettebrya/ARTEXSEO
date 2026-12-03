@@ -11,7 +11,8 @@ function artexseo_release_media_contract(string $contract): bool {
 }
 
 function artexseo_release_contracts(): array {
-    return array(ARTEXSEO_PUBLISH_CONTRACT, ARTEXSEO_DRAFT_CONTRACT, ARTEXSEO_MEDIA_PUBLISH_CONTRACT, ARTEXSEO_MEDIA_DRAFT_CONTRACT);
+    return array(ARTEXSEO_PUBLISH_CONTRACT, ARTEXSEO_DRAFT_CONTRACT, ARTEXSEO_MEDIA_PUBLISH_CONTRACT, ARTEXSEO_MEDIA_DRAFT_CONTRACT,
+        ARTEXSEO_MANAGED_PUBLISH_CONTRACT);
 }
 
 function artexseo_release_featured(mysqli $db, int $post, bool $lock): array {

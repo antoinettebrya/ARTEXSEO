@@ -118,7 +118,7 @@ function artexseo_release_finish_effects(string $id): void {
         artexseo_release_refresh_caches($post_id, $revision_id);
         $raw = $wpdb->get_row($wpdb->prepare("SELECT * FROM $wpdb->posts WHERE ID=%d", $post_id), ARRAY_A);
         $revision = artexseo_release_revision($wpdb->dbh, $post_id, false);
-        $featured = artexseo_release_media_contract($receipt['contract_version']) ?
+        $featured = artexseo_release_media_contract($receipt['contract_version']) || $receipt['contract_version'] === ARTEXSEO_MANAGED_PUBLISH_CONTRACT ?
             artexseo_release_featured($wpdb->dbh, $post_id, false)[1] : null;
         if ((int) $pending['state'] === 1) {
             $state = 3;
@@ -168,6 +168,7 @@ function artexseo_release_refresh_caches(int $post_id, int $revision_id): void {
         }
     }
     wp_cache_delete(_count_posts_cache_key('post'), 'counts');
+    wp_cache_delete(_count_posts_cache_key('page'), 'counts');
 }
 
 function artexseo_release_notify_hooks(WP_Post $post, ?WP_Post $before): void {
@@ -180,12 +181,12 @@ function artexseo_release_notify_hooks(WP_Post $post, ?WP_Post $before): void {
     try {
         wp_transition_post_status($post->post_status, $before?->post_status ?? 'new', $post);
         if ($before !== null) {
-            do_action('edit_post_post', $id, $post);
+            do_action('edit_post_' . $post->post_type, $id, $post);
             do_action('edit_post', $id, $post);
             do_action('post_updated', $id, $post, $before);
         }
         $update = $before !== null;
-        do_action('save_post_post', $id, $post, $update);
+        do_action('save_post_' . $post->post_type, $id, $post, $update);
         do_action('save_post', $id, $post, $update);
         do_action('wp_insert_post', $id, $post, $update);
         wp_after_insert_post($post, $update, $before);

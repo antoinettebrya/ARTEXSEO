@@ -71,3 +71,21 @@ R6-01 通过已持久化的发送证据和原 Intent 追加重试阶段。Bridge
 R6-01.1 的公网比较保留原摘要，并记录 `wordpress-texturize-v1`，以兼容 WordPress 默认的有限排版转换。监控重规划的每日额度等待按 UTC 重置，过期证据在原任务运行器内只读复查。 [R6-01.1 排版与额度合同](R6_01_1_RENDERING_AND_DAILY_QUOTA.md)
 
 R6-02 增加 `WordPressBody@1`、存量静态块保留、固定目录的精确路径控制及可审计的正文模板识别。 [R6-02 正文与目录合同](R6_02_STRUCTURED_WORDPRESS_BODY.md)
+
+## R6-04B 页面目录与受管对象更新
+
+`WordPressInventory@1` 通过签名的只读 `GET /wp-json/artexseo/v3/inventory` 枚举站点内已发布且无密码保护的标准 `post` 和 `page`。分页使用递增对象 ID、扫描 ID 上界和修改时间上界。下一次增量扫描从上一轮时间边界开始。完整扫描仍需要独立核实缺失对象，避免将并发编辑或链接调整误判为删除。返回对象类型、实际固定链接、修改时间、当前作者、版本和能力状态。页面构建器、不能验证的固定链接和不兼容的正文保留在资产目录，并标明原因。
+
+在专用 Bridge 账户授予 `artexseo_inventory_pages` 能力后，可启用只读目录。受管写入另需 `artexseo_update_managed_objects`、发布总开关，以及站点和 Bridge 各自授权的对象类型、目录和字段。以下示例将页面 `/services/` 下的标准子页面限定为标题及正文更新。既有 `ARTEXSEO_BRIDGE_RELEASE_PATHS` 精确路径和创建目录规则沿用原合同。
+
+```php
+define('ARTEXSEO_BRIDGE_INVENTORY_ENABLED', true);
+define('ARTEXSEO_BRIDGE_RELEASE_ENABLED', true);
+define('ARTEXSEO_BRIDGE_MANAGED_UPDATE_RULES', [
+    ['object_type' => 'page', 'prefix' => '/services/', 'fields' => ['title', 'content']],
+]);
+```
+
+`WordPressPublish@3` 授权绑定安装身份、能力指纹、页面准入、对象类型和 ID、准确路径、版本、允许动作和字段摘要。`WordPressBody@3` 绑定冻结原始正文的 SHA-256。正文合同允许更新兼容的段落、标题、同站链接、强调、固定结构的列表以及已有正文图片的 Alt 和图注。受保护块、图片地址、附件引用和其余固定内容按原字节保留。特色图片、发布状态、作者、路径和对象身份进入校验边界。写入提交后使用带类型的 Bridge 对象读回、WordPress 原生 REST 和独立公开页面比较。条件恢复沿用原操作和回执证据，按现有 `ARTEXSEO_BRIDGE_RELEASE_RESTORE` 开关重新授权。
+
+隔离 `TestWordPressR604ManagedBridge` 覆盖分批完整扫描、增量扫描、两轮 `post` 更新、两轮 `page` 更新和一次 `page` 条件恢复。两类对象均由另一账号创建。测试核对原作者、真实附件、特色图、版本、正文及公开页面，并验证未知响应后可读取原回执。受限标题修改、替换图片地址与过期正文哈希被拒绝。该专项使用隔离 WordPress 7.1.5、PHP 8.3.37、MariaDB 11.4.13 和 HTTPS，执行五次受管写入，外部写入为零。WRT-30 继续沿用外部试点授权条件。
