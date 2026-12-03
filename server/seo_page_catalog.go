@@ -18,6 +18,8 @@ const seoPageCatalogRoute = "/api/seo/v1/sites/{site}/page-catalog"
 
 func (s *Server) registerSEOPageCatalog(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+seoPageCatalogRoute, s.getSEOPageCatalog)
+	mux.HandleFunc("GET "+seoTemplateCatalogRoute, s.getSEOTemplateCatalog)
+	mux.HandleFunc("PUT "+seoTemplateCatalogRoute+"/policy", s.saveSEOTemplatePolicy)
 	mux.HandleFunc("PUT "+seoPageCatalogRoute+"/policy", s.saveSEOPagePolicy)
 }
 
@@ -76,6 +78,9 @@ func (s *Server) runSEOPageCatalog(ctx context.Context, stage db.SEOClaimedWorkf
 	if len(work.Result) > 0 {
 		output.Result = work.Result
 		return output, nil
+	}
+	if work.Plan.Kind == "template" {
+		return s.runSEOTemplateCatalog(ctx, stage, token, work)
 	}
 	var page wordpress.InventoryPage
 	var checks []db.SEOPageCheckResult
@@ -188,7 +193,7 @@ func checkSEOPage(ctx context.Context, client wordpress.Connector, identity word
 func sameSEOAssetPath(raw, origin, path string) bool {
 	u, err := url.Parse(raw)
 	return err == nil && u.User == nil && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" &&
-		u.Scheme+"://"+u.Host == origin && u.Path == path
+		u.Scheme+"://"+u.Host == origin && (u.Path == path || path == "/" && u.Path == "")
 }
 
 func seoPageContentIssues(body string) []string {

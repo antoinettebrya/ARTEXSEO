@@ -21,12 +21,14 @@ type SEOPageCatalogRequest struct {
 }
 
 type SEOPageCatalogPlan struct {
-	Kind     string                    `json:"kind"`
-	Cycle    int64                     `json:"cycle"`
-	Cursor   wordpress.InventoryCursor `json:"cursor"`
-	Limit    int                       `json:"limit"`
-	Assets   []SEOPageAsset            `json:"assets,omitempty"`
-	Settings SEOPageOperationSettings  `json:"settings"`
+	Kind           string                      `json:"kind"`
+	Cycle          int64                       `json:"cycle"`
+	Cursor         wordpress.InventoryCursor   `json:"cursor"`
+	Limit          int                         `json:"limit"`
+	Assets         []SEOPageAsset              `json:"assets,omitempty"`
+	Settings       SEOPageOperationSettings    `json:"settings"`
+	TemplatePolicy *SEOTemplateDiscoveryPolicy `json:"template_policy,omitempty"`
+	TemplateRoutes []string                    `json:"template_routes,omitempty"`
 }
 
 type SEOPageCatalogWork struct {
@@ -67,7 +69,7 @@ func (d *DB) DueSEOPageCatalog(ctx context.Context) ([]SEOPageCatalogRequest, er
 SELECT due.site, CASE WHEN due.inventory_due<=clock_timestamp() AND
 (due.check_due IS NULL OR due.check_due>clock_timestamp() OR last.kind IS DISTINCT FROM 'inventory') THEN 'inventory' ELSE 'check' END
 FROM due LEFT JOIN LATERAL (
- SELECT kind FROM seo.page_catalog_runs WHERE site_id=due.site ORDER BY created_at DESC LIMIT 1
+ SELECT kind FROM seo.page_catalog_runs WHERE site_id=due.site AND kind<>'template' ORDER BY created_at DESC LIMIT 1
 ) last ON true
 WHERE inventory_due<=clock_timestamp() OR check_due<=clock_timestamp()
 ORDER BY LEAST(inventory_due,check_due),due.site LIMIT 12`)
@@ -87,7 +89,7 @@ ORDER BY LEAST(inventory_due,check_due),due.site LIMIT 12`)
 }
 
 func (d *DB) CreateSEOPageCatalogTask(ctx context.Context, request SEOPageCatalogRequest) (*Task, error) {
-	if request.Kind != "inventory" && request.Kind != "check" {
+	if request.Kind != "inventory" && request.Kind != "check" && request.Kind != "template" {
 		return nil, ErrSEOTaskInput
 	}
 	task := SEOTaskRequest{SiteID: request.Site, Kind: SEOWorkflowKind, Goal: "按站点策略采集页面资产和更新证据", Paths: []string{"/"}}
@@ -97,6 +99,9 @@ func (d *DB) CreateSEOPageCatalogTask(ctx context.Context, request SEOPageCatalo
 
 func (x *SEOBridgeTx) prepareSEOPageCatalog(req *SEOPageCatalogRequest) (SEOPageCatalogWork, int, error) {
 	var work SEOPageCatalogWork
+	if req.Kind == "template" {
+		return x.prepareSEOTemplateCatalog()
+	}
 	p, err := readSEOPagePolicy(x.ctx, x.q, x.Site.ID)
 	if err != nil {
 		return work, 0, err
@@ -183,8 +188,9 @@ func (x *SEOBridgeTx) saveSEOPageCatalogRun(task string, work SEOPageCatalogWork
 		return err
 	}
 	_, err = x.q.ExecContext(x.ctx, `INSERT INTO seo.page_catalog_runs
-(site_id,task_id,connection_id,connection_revision,policy_revision,kind,plan)
-VALUES ($1,$2,$3,$4,$5,$6,$7)`, x.Site.ID, task, work.Connection.ID, work.Connection.Revision, revision, work.Plan.Kind, raw)
+(site_id,task_id,connection_id,connection_revision,policy_revision,kind,plan,template_policy_revision)
+VALUES ($1,$2,$3,$4,CASE WHEN $6='template' THEN NULL ELSE $5::integer END,$6,$7,CASE WHEN $6='template' THEN $5::integer ELSE NULL END)`,
+		x.Site.ID, task, work.Connection.ID, work.Connection.Revision, revision, work.Plan.Kind, raw)
 	return err
 }
 
@@ -193,7 +199,7 @@ func (x *SEOBridgeTx) readSEOPageCatalogWork(task string) (SEOPageCatalogWork, e
 	var raw, result []byte
 	var connection string
 	var revision, policy int
-	err := x.q.QueryRowContext(x.ctx, `SELECT connection_id,connection_revision,policy_revision,plan,result
+	err := x.q.QueryRowContext(x.ctx, `SELECT connection_id,connection_revision,COALESCE(policy_revision,template_policy_revision),plan,result
 FROM seo.page_catalog_runs WHERE (site_id,task_id)=($1,$2) FOR UPDATE`, x.Site.ID, task).
 		Scan(&connection, &revision, &policy, &raw, &result)
 	if err != nil {
@@ -206,14 +212,7 @@ FROM seo.page_catalog_runs WHERE (site_id,task_id)=($1,$2) FOR UPDATE`, x.Site.I
 	if err := json.Unmarshal(raw, &work.Plan); err != nil {
 		return work, err
 	}
-	p, err := readSEOPagePolicy(x.ctx, x.q, x.Site.ID)
-	if err != nil {
-		return work, err
-	}
-	if p == nil || p.Revision != policy {
-		return work, ErrSEOReleaseAuthority
-	}
-	if err := requireSEOPagePolicyOwner(x.ctx, x.q, p); err != nil {
+	if err := x.requireSEOPageCatalogPolicy(work.Plan.Kind, policy); err != nil {
 		return work, err
 	}
 	c, err := x.Connection("")
@@ -226,6 +225,27 @@ FROM seo.page_catalog_runs WHERE (site_id,task_id)=($1,$2) FOR UPDATE`, x.Site.I
 	}
 	work.Connection = c
 	return work, nil
+}
+
+func (x *SEOBridgeTx) requireSEOPageCatalogPolicy(kind string, revision int) error {
+	if kind == "template" {
+		p, err := readSEOTemplatePolicy(x.ctx, x.q, x.Site.ID)
+		if err != nil {
+			return err
+		}
+		if p == nil || p.Revision != revision {
+			return ErrSEOReleaseAuthority
+		}
+		return requireSEOTemplatePolicyOwner(x.ctx, x.q, p)
+	}
+	p, err := readSEOPagePolicy(x.ctx, x.q, x.Site.ID)
+	if err != nil {
+		return err
+	}
+	if p == nil || p.Revision != revision {
+		return ErrSEOReleaseAuthority
+	}
+	return requireSEOPagePolicyOwner(x.ctx, x.q, p)
 }
 
 func (d *DB) BeginSEOPageCatalog(ctx context.Context, shared, intent int64, token string) (SEOPageCatalogWork, error) {
@@ -243,6 +263,16 @@ func (d *DB) BeginSEOPageCatalog(ctx context.Context, shared, intent int64, toke
 
 func (d *DB) FinishSEOPageCatalog(ctx context.Context, shared, intent int64, token string,
 	page wordpress.InventoryPage, checks []SEOPageCheckResult, failure string) (json.RawMessage, error) {
+	return d.finishSEOPageCatalog(ctx, shared, intent, token, page, checks, nil, failure)
+}
+
+func (d *DB) FinishSEOTemplateCatalog(ctx context.Context, shared, intent int64, token string,
+	observations []SEOTemplateObservation) (json.RawMessage, error) {
+	return d.finishSEOPageCatalog(ctx, shared, intent, token, wordpress.InventoryPage{}, nil, observations, "")
+}
+
+func (d *DB) finishSEOPageCatalog(ctx context.Context, shared, intent int64, token string,
+	page wordpress.InventoryPage, checks []SEOPageCheckResult, observations []SEOTemplateObservation, failure string) (json.RawMessage, error) {
 	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOPageCatalogStage)
 	if err != nil {
 		return nil, err
@@ -293,6 +323,12 @@ func (d *DB) FinishSEOPageCatalog(ctx context.Context, shared, intent int64, tok
 			paths = append(paths, map[string]string{"path": result.Asset.Path, "status": result.Status, "reason": result.Reason})
 		}
 		summary["checked_pages"] = paths
+	case "template":
+		if err := tx.finishSEOTemplateCatalog(task.task, work, observations); err != nil {
+			return nil, err
+		}
+		summary["count"] = len(observations)
+		summary["templates"] = observations
 	}
 	raw, err := json.Marshal(summary)
 	if err != nil {

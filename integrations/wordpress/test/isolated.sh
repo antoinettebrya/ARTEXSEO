@@ -107,6 +107,8 @@ check PHP_release_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-conten
 check PHP_create_routes_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-create-routes.php
 check PHP_managed_routes_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-managed.php
 check PHP_managed_body_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-managed-body.php
+check PHP_template_sources_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-template-sources.php
+check PHP_template_probe_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-template-probe.php
 check PHP_release_body_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-body.php
 check PHP_media_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-media.php
 check PHP_rich_body_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-rich-body.php
@@ -163,7 +165,7 @@ verify_legacy_rest
 export ARTEX_WP_FIXTURE_COMMAND="$fixture/command.json"
 export ARTEX_WP_FIXTURE_REQUIRED=1
 export ARTEX_TEST_REQUIRE_POSTGRES=1
-if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(R504|R603(Media|ImageWorkflow)|R604(CreateRoutes|TopicWorkflow|Managed(Bridge|Workflow)))$' > "$fixture/go-tests.json"; then
+if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(R504|R603(Media|ImageWorkflow)|R604(CreateRoutes|TopicWorkflow|Managed(Bridge|Workflow)|TemplateSources))$' > "$fixture/go-tests.json"; then
   go_result=0
 else
   go_result=$?
@@ -331,3 +333,6 @@ if ($wpdb->last_error || min($counts) < 1) {
 }
 WP_CLI::log("Isolated WordPress writes: " . wp_json_encode($counts));
 '
+
+# shellcheck source=integrations/wordpress/test/template-sources.sh
+source integrations/wordpress/test/template-sources.sh

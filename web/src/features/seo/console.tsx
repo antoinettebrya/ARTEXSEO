@@ -19,6 +19,7 @@ import { SEODataSync } from "./search-sources";
 import { useSEO, useSEORequest, sitePath } from "./session";
 import { GoalForm, SEOSitesPanel, SEOTasksPanel } from "./tasks";
 import { SEOGrowthPolicy, SEOTopicFindings } from "./topics";
+import { SEOTemplateSources } from "./template-sources";
 import { WordPressApprovals, WordPressAssetsSlot, WordPressExecutions } from "./wordpress";
 
 const siteCollections: Record<string, string> = {
@@ -56,7 +57,7 @@ export function SEOPage({ children }: { children: ReactNode }) {
     if (data.member && operatorOnly) return <Notice>{t("This page requires the workspace operator.")}</Notice>;
     if (id === "agents" || id === "skills" || id === "tools") return <RegistryPanel view={id} />;
     if (id === "settings") return <WorkspaceSettings runtimeEnabled={data.shared_tasks_enabled} />;
-    if (id === "assets") return <><SEOSitesPanel /><WordPressAssetsSlot />{site && <SEOPageCatalog key={site.id} site={site.id} mode="assets" />}</>;
+    if (id === "assets") return <><SEOSitesPanel /><WordPressAssetsSlot />{site && <><SEOPageCatalog key={site.id} site={site.id} mode="assets" /><SEOTemplateSources key={site.id + "-templates"} site={site.id} /></>}</>;
     if (id === "notify") return <Notice>{t("SEO event subscriptions are awaiting integration.")}</Notice>;
     if (id === "chat-bridge") return <Notice>{t("SEO conversation channels are awaiting integration.")}</Notice>;
     if (!site) {
@@ -76,7 +77,7 @@ export function SEOPage({ children }: { children: ReactNode }) {
       return <GoalForm key={site.id} site={site} enabled={data.shared_tasks_enabled} member={data.member} />;
     if (id === "tasks") return <SEOTasksPanel key={site.id} site={site} detail={root !== path} />;
     if (id === "mcp") return <MCPPanel key={site.id} site={site} />;
-    if (id === "intercept") return <><SitePolicy /><SEOGrowthPolicy key={site.id} site={site} /><SEOPageCatalog key={site.id + "-policy"} site={site.id} mode="policy" /></>;
+    if (id === "intercept") return <><SitePolicy /><SEOGrowthPolicy key={site.id} site={site} /><SEOPageCatalog key={site.id + "-policy"} site={site.id} mode="policy" /><SEOTemplateSources key={site.id + "-template-policy"} site={site.id} settings /></>;
     if (id === "sync") return <><SEODataSync key={site.id} site={site} /><SEOPageCatalog key={site.id + "-sync"} site={site.id} mode="sync" /></>;
     if (id === "findings") return <><SEOTopicFindings key={site.id} site={site} /><SEOPageCatalog key={site.id + "-findings"} site={site.id} mode="findings" /><SEOCollection kind="findings" /></>;
     if (id === "workspace") return <><AutonomousContent key={site.id} site={site} /><AutonomousRelease key={site.id} site={site} /><SEOPageCatalog key={site.id + "-workspace"} site={site.id} mode="workspace" /><SEOCollection kind="workspace" /><WordPressApprovals key={site.id} site={site.id} /></>;

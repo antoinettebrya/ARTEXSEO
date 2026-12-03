@@ -97,6 +97,12 @@ if len(sys.argv) > 4 and sys.argv[4] == "v3-managed":
         "NestedPageTwoUpdatesAndUnchanged", "OrdinaryPage", "StaticHomepage",
     ))
 
+if len(sys.argv) > 4 and sys.argv[4] == "template-sources":
+    required = {"TestWordPressR604TemplateSources"}
+    required.update(f"TestWordPressR604TemplateSources/{case}" for case in (
+        "RealClassicThemeResolution", "BlockDatabasePrecedenceAndNavigation",
+    ))
+
 with report.open("a") as dest:
     def record(status, name):
         print(f"{status} {name}")

@@ -4,6 +4,8 @@ import (
 	"context"
 	"slices"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 type seoRoutineCandidate struct {
@@ -18,13 +20,13 @@ func (s *Server) scheduleSEORoutines(ctx context.Context) {
 	pages, _ := s.m.pg.DueSEOPageCatalog(query)
 	for _, req := range pages {
 		candidates = append(candidates, seoRoutineCandidate{req.Site, "catalog", func(ctx context.Context) bool {
-			s.concMu.Lock()
-			task, err := s.m.pg.CreateSEOPageCatalogTask(ctx, req)
-			if err == nil && task != nil {
-				s.m.registerTask(task)
-			}
-			s.concMu.Unlock()
-			return err == nil && task != nil
+			return s.startSEOPageCatalog(ctx, req)
+		}})
+	}
+	templates, _ := s.m.pg.DueSEOTemplateCatalog(query)
+	for _, req := range templates {
+		candidates = append(candidates, seoRoutineCandidate{req.Site, "template", func(ctx context.Context) bool {
+			return s.startSEOPageCatalog(ctx, req)
 		}})
 	}
 	sources, _ := s.m.pg.DueSEOSearchSites(query)
@@ -78,4 +80,15 @@ func (s *Server) scheduleSEORoutines(ctx context.Context) {
 			go s.reconcileConcurrency()
 		}
 	}
+}
+
+func (s *Server) startSEOPageCatalog(ctx context.Context, req db.SEOPageCatalogRequest) bool {
+	s.concMu.Lock()
+	defer s.concMu.Unlock()
+	task, err := s.m.pg.CreateSEOPageCatalogTask(ctx, req)
+	if err != nil || task == nil {
+		return false
+	}
+	s.m.registerTask(task)
+	return true
 }

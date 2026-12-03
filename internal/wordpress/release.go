@@ -36,19 +36,21 @@ func ValidReleasePath(path string) bool {
 }
 
 type ReleaseIdentity struct {
-	Site          string              `json:"site_id"`
-	Origin        string              `json:"origin"`
-	Remote        string              `json:"remote_site_identity"`
-	User          int64               `json:"user_id"`
-	Revision      string              `json:"capability_version"`
-	Actions       []string            `json:"actions"`
-	Body          string              `json:"body_contract,omitempty"`
-	Media         string              `json:"media_contract,omitempty"`
-	Permalink     string              `json:"create_permalink,omitempty"`
-	CreateRules   []CreateRule        `json:"create_rules,omitempty"`
-	Inventory     string              `json:"inventory_contract,omitempty"`
-	ManagedUpdate string              `json:"managed_update_contract,omitempty"`
-	ManagedRules  []ManagedUpdateRule `json:"managed_update_rules,omitempty"`
+	Site              string              `json:"site_id"`
+	Origin            string              `json:"origin"`
+	Remote            string              `json:"remote_site_identity"`
+	User              int64               `json:"user_id"`
+	Revision          string              `json:"capability_version"`
+	Actions           []string            `json:"actions"`
+	Body              string              `json:"body_contract,omitempty"`
+	Media             string              `json:"media_contract,omitempty"`
+	Permalink         string              `json:"create_permalink,omitempty"`
+	CreateRules       []CreateRule        `json:"create_rules,omitempty"`
+	Inventory         string              `json:"inventory_contract,omitempty"`
+	ManagedUpdate     string              `json:"managed_update_contract,omitempty"`
+	ManagedRules      []ManagedUpdateRule `json:"managed_update_rules,omitempty"`
+	TemplateDiscovery string              `json:"template_discovery_contract,omitempty"`
+	TemplateRevision  string              `json:"template_capability_version,omitempty"`
 }
 
 func (c Connector) GetReleaseIdentity(ctx context.Context, enrolled Identity) (ReleaseIdentity, error) {
@@ -77,6 +79,11 @@ func (c Connector) GetReleaseIdentity(ctx context.Context, enrolled Identity) (R
 		return ReleaseIdentity{}, ErrIdentity
 	}
 	fields = append(fields, managedProof...)
+	templateProof, ok := id.templateProof()
+	if !ok {
+		return ReleaseIdentity{}, ErrIdentity
+	}
+	fields = append(fields, templateProof...)
 	expected := signature(c.key, fields...)
 	if id.Site != c.site || id.Origin != c.origin || id.Remote != enrolled.RemoteID || id.User != enrolled.UserID ||
 		!ValidHash(id.Revision) || !hmac.Equal([]byte(expected), []byte(proof.Proof)) {

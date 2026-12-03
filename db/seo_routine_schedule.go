@@ -10,7 +10,7 @@ import (
 // attempt on a site. This survives process restarts and does not reserve a lease.
 func (d *DB) SEORoutineLastRun(ctx context.Context, sites []string) (map[string]map[string]time.Time, error) {
 	rows, err := d.QueryContext(ctx, `SELECT site_id,kind,max(started) FROM (
- SELECT site_id,'catalog' AS kind,created_at AS started FROM seo.page_catalog_runs WHERE site_id=ANY($1::text[])
+ SELECT site_id,CASE WHEN kind='template' THEN 'template' ELSE 'catalog' END AS kind,created_at AS started FROM seo.page_catalog_runs WHERE site_id=ANY($1::text[])
  UNION ALL SELECT site_id,'update',created_at FROM seo.page_update_admissions WHERE site_id=ANY($1::text[])
  UNION ALL SELECT site_id,'topic',created_at FROM seo.topic_admissions WHERE site_id=ANY($1::text[])
  UNION ALL SELECT site_id,'discover',created_at FROM seo.topic_research_runs WHERE site_id=ANY($1::text[])

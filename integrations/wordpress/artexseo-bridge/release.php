@@ -9,6 +9,8 @@ require_once __DIR__ . '/release-rich-body.php';
 require_once __DIR__ . '/release-create-routes.php';
 require_once __DIR__ . '/release-managed.php';
 require_once __DIR__ . '/release-managed-body.php';
+require_once __DIR__ . '/release-template-sources.php';
+require_once __DIR__ . '/release-template-probe.php';
 
 const ARTEXSEO_PUBLISH_CONTRACT = 'WordPressPublish@1';
 const ARTEXSEO_DRAFT_CONTRACT = 'WordPressDraft@1';
@@ -98,6 +100,11 @@ function artexseo_release_identity_record(): array {
             $record['actions'][] = 'restore_release_update';
         }
     }
+    $template = artexseo_template_discovery_capability();
+    if ($template !== '' && current_user_can('artexseo_discover_templates')) {
+        $record['template_discovery_contract'] = ARTEXSEO_TEMPLATE_DISCOVERY_CONTRACT;
+        $record['template_capability_version'] = $template;
+    }
     $record['capability_version'] = hash('sha256', wp_json_encode(array($record, get_bloginfo('version'),
         get_option('permalink_structure'), defined('ARTEXSEO_BRIDGE_RELEASE_PATHS') ? ARTEXSEO_BRIDGE_RELEASE_PATHS : array(), 3)));
     return $record;
@@ -118,7 +125,7 @@ function artexseo_release_identity(WP_REST_Request $request): WP_REST_Response|W
     if (isset($identity['media_contract'])) {
         $proof[] = $identity['media_contract'];
     }
-    $proof = array_merge($proof, artexseo_release_route_proof($identity), artexseo_release_managed_proof($identity));
+    $proof = array_merge($proof, artexseo_release_route_proof($identity), artexseo_release_managed_proof($identity), artexseo_template_proof($identity));
     $identity['proof'] = hash_hmac('sha256', implode("\n", $proof), $secret);
     return artexseo_bridge_uncached($identity);
 }
