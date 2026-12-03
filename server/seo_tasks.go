@@ -39,7 +39,15 @@ func (s *Server) registerSEOSharedTaskRoutes(mux *http.ServeMux, product bool) {
 }
 
 func decodeSEORequest(w http.ResponseWriter, r *http.Request, dst any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	return decodeSEOJSON(w, r, dst, 16<<10)
+}
+
+// A site or policy may contain 512 paths, each up to 256 UTF-8 bytes.
+// Allow for JSON escaping while preserving the smaller limit on task inputs.
+const seoSiteRequestLimit = 1 << 20
+
+func decodeSEOJSON(w http.ResponseWriter, r *http.Request, dst any, limit int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(dst); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
@@ -51,7 +59,7 @@ func decodeSEORequest(w http.ResponseWriter, r *http.Request, dst any) bool {
 
 func (s *Server) registerSEOSite(w http.ResponseWriter, r *http.Request) {
 	var site db.SEOSite
-	if !decodeSEORequest(w, r, &site) {
+	if !decodeSEOJSON(w, r, &site, seoSiteRequestLimit) {
 		return
 	}
 	profile, err := s.m.pg.RegisterSEOSite(r.Context(), site)

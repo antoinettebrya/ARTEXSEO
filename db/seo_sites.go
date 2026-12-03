@@ -57,14 +57,23 @@ func validateSEOSite(site SEOSite) (SEOSite, error) {
 	if len(site.Pages) == 0 {
 		site.Pages = []string{"/"}
 	}
-	if !validSEOPathList(site.Pages, 512) || !slices.Contains(site.Pages, "/") {
+	if !validSEOSitePaths(site.Pages) || !slices.Contains(site.Pages, "/") {
 		return SEOSite{}, ErrSEOTaskInput
 	}
 	return site, nil
 }
 
+const (
+	seoMaxSitePaths = 512
+	seoMaxTaskPaths = 12
+)
+
+func validSEOSitePaths(paths []string) bool {
+	return validSEOPathList(paths, seoMaxSitePaths)
+}
+
 func validSEOPaths(paths []string) bool {
-	return validSEOPathList(paths, 12)
+	return validSEOPathList(paths, seoMaxTaskPaths)
 }
 
 func validSEOPathList(paths []string, limit int) bool {

@@ -117,7 +117,7 @@ export function GoalForm({
               onChange={(e) => setPath(e.target.value)}
               className="block h-9 max-w-full rounded-md border bg-background px-2 text-sm"
             >
-              <option value="">{t("All approved paths")}</option>
+              <option value="">{site.paths.length > 12 ? "默认任务范围（最多 12 个路径）" : t("All approved paths")}</option>
               {site.paths.map((item) => (
                 <option value={item} key={item}>
                   {item}
@@ -320,16 +320,21 @@ export function SEOSitesPanel() {
     setWorking(true);
     try {
       const id = String(entries.get("id") ?? "").trim();
+      const pages = String(entries.get("paths") ?? "")
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean);
+      if (pages.length > 512) {
+        setError("手工登记最多支持 512 个站点路径");
+        return;
+      }
       await http(seoPath + "/sites", {
         method: "POST",
         body: JSON.stringify({
           id,
           name: String(entries.get("name") ?? "").trim(),
           origin: String(entries.get("origin") ?? "").trim(),
-          pages: String(entries.get("paths") ?? "")
-            .split("\n")
-            .map((line) => line.trim())
-            .filter(Boolean),
+          pages,
         }),
       });
       form.reset();
@@ -383,7 +388,7 @@ export function SEOSitesPanel() {
               </label>
               <label className="space-y-2 text-sm sm:col-span-2">
                 {t("Approved paths, one per line")}
-                <Textarea name="paths" defaultValue="/" maxLength={3200} />
+                <Textarea name="paths" defaultValue="/" maxLength={512 * 257} />
               </label>
               {error && (
                 <p className="text-destructive text-sm sm:col-span-2" role="alert">

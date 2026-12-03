@@ -30,7 +30,7 @@ func (s *Server) getReleaseWorkspace(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) saveReleasePolicy(w http.ResponseWriter, r *http.Request) {
 	var request db.SEOReleasePolicyChange
-	if !decodeSEORequest(w, r, &request) {
+	if !decodeSEOJSON(w, r, &request, seoSiteRequestLimit) {
 		return
 	}
 	tx := s.wpTransaction(w, r)

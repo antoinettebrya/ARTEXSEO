@@ -89,7 +89,7 @@ func (x *SEOBridgeTx) AutonomousPolicy() (*SEOAutonomousPolicy, error) {
 
 func validAutonomousSettings(s SEOAutonomousSettings, scope []string) bool {
 	if len(s.AllowedContentTypes) != 1 || s.AllowedContentTypes[0] != "article" ||
-		len(s.AllowedPaths) == 0 || !validSEOPaths(s.AllowedPaths) ||
+		len(s.AllowedPaths) == 0 || !validSEOSitePaths(s.AllowedPaths) ||
 		len(s.AllowedActions) < 1 || len(s.AllowedActions) > 2 ||
 		len(s.AllowedLanguages) < 1 || len(s.AllowedLanguages) > 12 ||
 		s.MaxDailyProposals < 1 || s.MaxDailyRepairs < 0 || s.MaxDailyOperations < 1 ||

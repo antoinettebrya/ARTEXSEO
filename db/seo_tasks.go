@@ -253,6 +253,7 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 			return "", nil, err
 		}
 		search.TopicSeeds, search.RequiredEvidence = growth.Settings.Seeds, growth.Settings.RequiredEvidence
+		search.TopicEvidenceMaxAgeHours = growth.Settings.EvidenceMaxAgeHours
 	}
 	if request.Kind == SEOWorkflowKind {
 		searchItems, err = buildSEOSearchItems(ctx, tx, site, paths, search, monitor)

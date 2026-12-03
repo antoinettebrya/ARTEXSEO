@@ -53,7 +53,8 @@ func (s *Server) scheduleSEOTopicAdmissions(ctx context.Context) {
 			_ = s.m.pg.DeferSEOTopic(query, candidate, reason, nil)
 			continue
 		case errors.Is(err, db.ErrSEOTopicEvidence):
-			reason, delay = err.Error(), time.Hour
+			_ = s.m.pg.DeferSEOTopic(query, candidate, err.Error(), nil)
+			continue
 		case errors.Is(err, db.ErrSEOTopicScope) || errors.Is(err, db.ErrSEOAutonomousPolicy):
 			reason, delay = "topic_creation_scope_changed", time.Hour
 		}

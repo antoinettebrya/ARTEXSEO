@@ -126,7 +126,7 @@ func validSEOReleaseSettings(s SEOReleaseSettings, paths []string) bool {
 	blocksCost := s.BlocksAICost()
 	if (s.AICostMode != "" && s.AICostMode != SEOAIQualityCompletion && s.AICostMode != SEOAIEnforceBudget) ||
 		!s.Images.valid(blocksCost) || !s.FinalQA || !s.IndependentModels || !s.Readback || !slices.Equal(s.Types, []string{"post"}) ||
-		!slices.Equal(s.Statuses, []string{"publish"}) || len(s.Paths)+len(s.CreateRules) == 0 || !validSEOPaths(s.Paths) ||
+		!slices.Equal(s.Statuses, []string{"publish"}) || len(s.Paths)+len(s.CreateRules) == 0 || !validSEOSitePaths(s.Paths) ||
 		len(s.Actions) < 1 || len(s.Actions) > 2 || s.DailyOperations < 1 || s.DailyOperations > 120 ||
 		s.DailyPublishes < 0 || s.DailyPublishes > s.DailyOperations ||
 		s.DailyUpdates < 0 || s.DailyUpdates > s.DailyOperations ||

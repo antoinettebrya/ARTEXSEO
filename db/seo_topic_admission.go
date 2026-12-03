@@ -13,9 +13,16 @@ import (
 )
 
 var (
-	ErrSEOTopicScope = errors.New("topic_creation_scope_changed")
-	ErrSEOTopicPath  = errors.New("topic_target_already_exists")
+	ErrSEOTopicScope                 = errors.New("topic_creation_scope_changed")
+	ErrSEOTopicPath                  = errors.New("topic_target_already_exists")
+	errSEOTopicEvidenceExpired       = seoTopicEvidenceError("topic_evidence_expired")
+	errSEOTopicEvidenceSourceChanged = seoTopicEvidenceError("topic_evidence_source_changed")
 )
+
+type seoTopicEvidenceError string
+
+func (e seoTopicEvidenceError) Error() string        { return string(e) }
+func (e seoTopicEvidenceError) Is(target error) bool { return target == ErrSEOTopicEvidence }
 
 type SEOTopicAdmissionRequest struct {
 	Site       string
@@ -34,27 +41,79 @@ type seoTopicAdmission struct {
 	Version, Growth                     int
 }
 
+// Bind these lateral checks to one immutable topic version v and its policy p.
+const seoTopicEvidenceStatusSQL = `
+LEFT JOIN LATERAL (
+ SELECT CASE
+ WHEN bool_or(EXISTS (SELECT 1 FROM seo.search_source_versions c
+      WHERE (c.site_id,c.source)=(a.site_id,a.source) AND c.revision>a.revision))
+      THEN 'topic_evidence_source_changed'
+ WHEN bool_or(a.captured_at<statement_timestamp()-make_interval(hours=>(p.settings->>'evidence_max_age_hours')::int)
+      OR a.captured_at>statement_timestamp()) THEN 'topic_evidence_expired'
+ WHEN count(*) FILTER (WHERE a.status='ready')=0
+      OR NOT COALESCE(array_agg(a.kind) FILTER (WHERE a.status='ready'),'{}'::text[]) @>
+         ARRAY(SELECT jsonb_array_elements_text(COALESCE(NULLIF(p.settings->'required_evidence','null'::jsonb),'[]'::jsonb)))
+      THEN 'topic_evidence_not_ready'
+ ELSE '' END AS reason
+ FROM seo.topic_version_evidence e JOIN seo.search_archive_versions a ON (a.site_id,a.id)=(e.site_id,e.archive_id)
+ WHERE (e.site_id,e.topic_id,e.topic_revision)=(v.site_id,v.topic_id,v.revision)
+) evidence ON true`
+
+const seoTopicBacklogSQL = `
+ FROM seo.optimization_opportunities o
+ JOIN seo.topic_versions v ON (v.site_id,v.topic_id,v.revision)=(o.site_id,o.id,o.revision)
+ LEFT JOIN seo.topic_admission_deferrals d ON (d.site_id,d.topic_id,d.topic_revision)=(v.site_id,v.topic_id,v.revision)
+ ` + seoTopicEvidenceStatusSQL + `
+ WHERE o.site_id=p.site_id AND o.rule='topic' AND o.state='new'
+   AND v.policy_revision=p.revision AND v.qa_outcome='approved' AND v.recommendation='create_new'
+   AND (d.site_id IS NULL OR d.next_at IS NOT NULL) AND evidence.reason=''`
+
+func (d *DB) expireSEOTopicAdmissions(ctx context.Context) error {
+	_, err := d.ExecContext(ctx, `WITH policy AS (
+ SELECT DISTINCT ON(site_id) site_id,revision,settings FROM seo.topic_growth_versions ORDER BY site_id,revision DESC
+)
+INSERT INTO seo.topic_admission_deferrals AS d (site_id,topic_id,topic_revision,reason,next_at)
+SELECT v.site_id,v.topic_id,v.revision,evidence.reason,NULL
+FROM seo.optimization_opportunities o
+JOIN seo.topic_versions v ON (v.site_id,v.topic_id,v.revision)=(o.site_id,o.id,o.revision)
+JOIN policy p ON (p.site_id,p.revision)=(v.site_id,v.policy_revision)
+LEFT JOIN seo.topic_admission_deferrals previous ON (previous.site_id,previous.topic_id,previous.topic_revision)=(v.site_id,v.topic_id,v.revision)
+`+seoTopicEvidenceStatusSQL+`
+WHERE o.rule='topic' AND o.state='new' AND v.qa_outcome='approved' AND v.recommendation='create_new'
+ AND evidence.reason<>'' AND (previous.site_id IS NULL OR previous.next_at IS NOT NULL)
+ORDER BY v.created_at,v.site_id,v.topic_id LIMIT 48
+ON CONFLICT (site_id,topic_id,topic_revision) DO UPDATE
+SET reason=excluded.reason,next_at=NULL,checked_at=clock_timestamp()
+WHERE d.next_at IS NOT NULL`)
+	return err
+}
+
 func (d *DB) DueSEOTopicAdmissions(ctx context.Context) ([]SEOTopicAdmissionRequest, error) {
+	if err := d.expireSEOTopicAdmissions(ctx); err != nil {
+		return nil, err
+	}
 	rows, err := d.QueryContext(ctx, `WITH latest AS (
  SELECT DISTINCT ON(site_id,topic_id) site_id,topic_id,revision,policy_revision,recommendation,qa_outcome,record,created_at
  FROM seo.topic_versions ORDER BY site_id,topic_id,revision DESC
 ), growth AS (
- SELECT DISTINCT ON(site_id) site_id,revision,auto_admit FROM seo.topic_growth_versions ORDER BY site_id,revision DESC
+ SELECT DISTINCT ON(site_id) site_id,revision,auto_admit,settings FROM seo.topic_growth_versions ORDER BY site_id,revision DESC
 ), release AS (
  SELECT DISTINCT ON(site_id) site_id,id,revision,settings FROM seo.release_policy_versions ORDER BY site_id,revision DESC
 )
-SELECT l.site_id,l.topic_id,l.revision,l.record#>>'{candidate,suggested_path}',l.record#>>'{candidate,title}',
- l.record->>'language',r.settings->>'create_permalink',r.id,r.revision
-FROM latest l JOIN growth g ON (g.site_id,g.revision)=(l.site_id,l.policy_revision) AND g.auto_admit
-JOIN release r ON r.site_id=l.site_id AND r.settings->>'auto_publish_enabled'='true' AND r.settings?'create_permalink'
-JOIN seo.sites s ON s.id=l.site_id AND s.status='active'
-JOIN seo.optimization_opportunities o ON (o.site_id,o.id)=(l.site_id,l.topic_id) AND o.state='new'
-LEFT JOIN seo.topic_admission_deferrals d ON (d.site_id,d.topic_id,d.topic_revision)=(l.site_id,l.topic_id,l.revision)
-WHERE l.recommendation='create_new' AND l.qa_outcome='approved' AND l.record#>>'{qa,duplicate_topic_id}'=''
+SELECT v.site_id,v.topic_id,v.revision,v.record#>>'{candidate,suggested_path}',v.record#>>'{candidate,title}',
+ v.record->>'language',r.settings->>'create_permalink',r.id,r.revision
+FROM latest v JOIN growth p ON (p.site_id,p.revision)=(v.site_id,v.policy_revision) AND p.auto_admit
+JOIN release r ON r.site_id=v.site_id AND r.settings->>'auto_publish_enabled'='true' AND r.settings?'create_permalink'
+JOIN seo.sites s ON s.id=v.site_id AND s.status='active'
+JOIN seo.optimization_opportunities o ON (o.site_id,o.id)=(v.site_id,v.topic_id) AND o.state='new'
+LEFT JOIN seo.topic_admission_deferrals d ON (d.site_id,d.topic_id,d.topic_revision)=(v.site_id,v.topic_id,v.revision)
+`+seoTopicEvidenceStatusSQL+`
+WHERE v.recommendation='create_new' AND v.qa_outcome='approved' AND v.record#>>'{qa,duplicate_topic_id}'=''
+ AND evidence.reason=''
  AND (d.site_id IS NULL OR d.next_at<=clock_timestamp())
- AND NOT EXISTS (SELECT 1 FROM seo.topic_admissions a WHERE (a.site_id,a.topic_id)=(l.site_id,l.topic_id))
- AND NOT EXISTS (SELECT 1 FROM seo.tasks t WHERE t.site_id=l.site_id AND t.state IN ('queued','running'))
-ORDER BY COALESCE(d.next_at,l.created_at),l.site_id,l.topic_id LIMIT 12`)
+ AND NOT EXISTS (SELECT 1 FROM seo.topic_admissions a WHERE (a.site_id,a.topic_id)=(v.site_id,v.topic_id))
+ AND NOT EXISTS (SELECT 1 FROM seo.tasks t WHERE t.site_id=v.site_id AND t.state IN ('queued','running'))
+ORDER BY COALESCE(d.next_at,v.created_at),v.site_id,v.topic_id LIMIT 12`)
 	if err != nil {
 		return nil, err
 	}
@@ -72,9 +131,10 @@ ORDER BY COALESCE(d.next_at,l.created_at),l.site_id,l.topic_id LIMIT 12`)
 }
 
 func (d *DB) DeferSEOTopic(ctx context.Context, req SEOTopicAdmissionRequest, reason string, next *time.Time) error {
-	_, err := d.ExecContext(ctx, `INSERT INTO seo.topic_admission_deferrals(site_id,topic_id,topic_revision,reason,next_at)
+	_, err := d.ExecContext(ctx, `INSERT INTO seo.topic_admission_deferrals AS d (site_id,topic_id,topic_revision,reason,next_at)
 VALUES($1,$2,$3,$4,$5) ON CONFLICT (site_id,topic_id,topic_revision)
-DO UPDATE SET reason=excluded.reason,next_at=excluded.next_at,checked_at=clock_timestamp()`,
+DO UPDATE SET reason=excluded.reason,next_at=excluded.next_at,checked_at=clock_timestamp()
+WHERE d.next_at IS NOT NULL`,
 		req.Site, req.Topic, req.Version, reason, next)
 	return err
 }
@@ -143,7 +203,7 @@ WHERE (site_id,id)=($1,$2) AND rule='topic' FOR UPDATE`, req.Site, req.Topic).Sc
 	if err := release.currentOwner(ctx, tx); err != nil {
 		return nil, err
 	}
-	if err := requireTopicEvidenceFresh(ctx, tx, req.Site, req.Topic, req.Version, growth.Settings); err != nil {
+	if err := requireTopicEvidenceFresh(ctx, tx, req.Site, req.Topic, req.Version); err != nil {
 		return nil, err
 	}
 	var conflict bool
@@ -204,38 +264,28 @@ WHERE (m.site_id,m.account_id,m.revision)=($1,$2,$3) AND m.role='site_owner' AND
 	return nil
 }
 
-func requireTopicEvidenceFresh(ctx context.Context, tx *sql.Tx, site, topic string, version int, policy SEOTopicGrowthSettings) error {
-	rows, err := tx.QueryContext(ctx, `SELECT a.kind,a.status,a.captured_at,
- NOT EXISTS(SELECT 1 FROM seo.search_source_versions c
- WHERE (c.site_id,c.source)=(a.site_id,a.source) AND c.revision>a.revision)
-FROM seo.topic_version_evidence e JOIN seo.search_archive_versions a ON (a.site_id,a.id)=(e.site_id,e.archive_id)
-WHERE (e.site_id,e.topic_id,e.topic_revision)=($1,$2,$3)`, site, topic, version)
+func requireTopicEvidenceFresh(ctx context.Context, tx *sql.Tx, site, topic string, version int) error {
+	var reason string
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(CASE WHEN d.next_at IS NULL THEN d.reason END,evidence.reason)
+FROM seo.topic_versions v JOIN seo.topic_growth_versions p ON (p.site_id,p.revision)=(v.site_id,v.policy_revision)
+LEFT JOIN seo.topic_admission_deferrals d ON (d.site_id,d.topic_id,d.topic_revision)=(v.site_id,v.topic_id,v.revision)
+`+seoTopicEvidenceStatusSQL+`
+WHERE (v.site_id,v.topic_id,v.revision)=($1,$2,$3)`, site, topic, version).Scan(&reason)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	found := map[string]bool{}
-	for rows.Next() {
-		var kind, state string
-		var at time.Time
-		var current bool
-		if err := rows.Scan(&kind, &state, &at, &current); err != nil {
-			return err
-		}
-		if !current || time.Since(at) > time.Duration(policy.EvidenceMaxAgeHours)*time.Hour {
-			return ErrSEOTopicEvidence
-		}
-		if state == "ready" {
-			found[kind] = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if len(found) == 0 || slices.ContainsFunc(policy.RequiredEvidence, func(kind string) bool { return !found[kind] }) {
+	switch reason {
+	case "":
+		return nil
+	case "topic_evidence_expired":
+		return errSEOTopicEvidenceExpired
+	case "topic_evidence_source_changed":
+		return errSEOTopicEvidenceSourceChanged
+	case "topic_target_already_exists":
+		return ErrSEOTopicPath
+	default:
 		return ErrSEOTopicEvidence
 	}
-	return nil
 }
 
 // Every post-admission writer, reviewer and publisher shares this authority

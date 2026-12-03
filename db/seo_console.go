@@ -35,7 +35,7 @@ func scanSEOConsoleSite(row seoRowScanner) (SEOConsoleSite, error) {
 	if err := row.Scan(&site.ID, &site.Name, &site.Origin, &site.Status, &site.ProfileVersion, &paths); err != nil {
 		return site, err
 	}
-	if json.Unmarshal(paths, &site.Paths) != nil || !validSEOPaths(site.Paths) || len(site.Paths) == 0 {
+	if json.Unmarshal(paths, &site.Paths) != nil || !validSEOSitePaths(site.Paths) || len(site.Paths) == 0 {
 		site.Paths = []string{}
 	}
 	return site, nil

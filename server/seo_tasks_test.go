@@ -199,6 +199,20 @@ func testSEOSharedWorkerThroughAuthenticatedQueueAndRestart(t *testing.T, produc
 		body := fmt.Sprintf(`{"id":%q,"name":%q,"origin":"https://%s.example","pages":["/","/news"]}`, site, site, site)
 		request(handler, http.MethodPost, sitesRoute, body, "", true, http.StatusCreated)
 	}
+	large := db.SEOSite{ID: "catalog", Name: "Catalog", Origin: "https://catalog.example", Pages: []string{"/"}}
+	for i := 1; i < 512; i++ {
+		large.Pages = append(large.Pages, fmt.Sprintf("/%03d-%s", i, strings.Repeat("x", 156)))
+	}
+	largeJSON, err := json.Marshal(large)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request(handler, http.MethodPost, sitesRoute, string(largeJSON), "", true, http.StatusCreated)
+	tooManyPaths, err := json.Marshal(db.SEOTaskRequest{SiteID: large.ID, Goal: "Check catalog", Paths: large.Pages[:13]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request(handler, http.MethodPost, taskRoute, string(tooManyPaths), "catalog-task-scope", true, http.StatusBadRequest)
 	decodeTask := func(response *httptest.ResponseRecorder) db.SEOSharedTask {
 		t.Helper()
 		var task db.SEOSharedTask

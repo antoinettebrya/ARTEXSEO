@@ -94,7 +94,7 @@ func (s *Server) getAutonomousWorkspace(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) saveAutonomousPolicy(w http.ResponseWriter, r *http.Request) {
 	var request db.SEOAutonomousPolicyChange
-	if !decodeSEORequest(w, r, &request) {
+	if !decodeSEOJSON(w, r, &request, seoSiteRequestLimit) {
 		return
 	}
 	tx := s.wpTransaction(w, r)

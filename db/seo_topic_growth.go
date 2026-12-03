@@ -185,9 +185,10 @@ FOR SHARE OF m,a`, p.Site, p.Owner, p.MembershipRevision).Scan(&account)
 }
 
 type SEOTopicPage struct {
-	Path  string `json:"path"`
-	Title string `json:"title,omitempty"`
-	State string `json:"state"`
+	Path    string `json:"path"`
+	Title   string `json:"title,omitempty"`
+	Context string `json:"context,omitempty"`
+	State   string `json:"state"`
 }
 
 type SEOTopicNeighbor struct {
@@ -196,6 +197,14 @@ type SEOTopicNeighbor struct {
 	LongTails []string `json:"long_tail_cluster"`
 	Path      string   `json:"path,omitempty"`
 	State     string   `json:"state"`
+	Intent    string   `json:"intent,omitempty"`
+}
+
+type SEOTopicRecheck struct {
+	ID      string `json:"topic_id"`
+	Keyword string `json:"keyword"`
+	Path    string `json:"previous_path"`
+	Reason  string `json:"reason"`
 }
 
 type SEOTopicCandidate struct {
@@ -227,6 +236,7 @@ type SEOTopicInput struct {
 	Neighbors  []SEOTopicNeighbor     `json:"existing_topics"`
 	Evidence   []SEOSearchArchive     `json:"evidence"`
 	Candidates []SEOTopicCandidate    `json:"candidates,omitempty"`
+	Recheck    []SEOTopicRecheck      `json:"recheck_topics,omitempty"`
 }
 
 type SEOTopicVersion struct {
@@ -304,6 +314,10 @@ func saveSEOTopicResearchRun(ctx context.Context, tx *sql.Tx, site, task string,
 	if err != nil {
 		return err
 	}
+	catalog.Recheck, err = buildSEOTopicRechecks(ctx, tx, site, policy.Revision)
+	if err != nil {
+		return err
+	}
 	catalog.Growth = policy.Settings
 	body, err := json.Marshal(catalog)
 	if err != nil {
@@ -312,6 +326,44 @@ func saveSEOTopicResearchRun(ctx context.Context, tx *sql.Tx, site, task string,
 	_, err = tx.ExecContext(ctx, `INSERT INTO seo.topic_research_runs(site_id,task_id,policy_revision,context)
 VALUES($1,$2,$3,$4)`, site, task, policy.Revision, body)
 	return err
+}
+
+func seoTopicNeedsRecheck(reason string) bool {
+	switch reason {
+	case "topic_evidence_expired", "topic_evidence_source_changed", "topic_evidence_not_ready", "topic_target_already_exists":
+		return true
+	}
+	return false
+}
+
+func buildSEOTopicRechecks(ctx context.Context, tx *sql.Tx, site string, revision int) ([]SEOTopicRecheck, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT v.topic_id,v.record#>>'{candidate,keyword}',v.record#>>'{candidate,suggested_path}',
+ COALESCE(CASE WHEN d.next_at IS NULL THEN d.reason END,v.record#>>'{admission_decision,reason}',evidence.reason)
+FROM seo.optimization_opportunities o
+JOIN seo.topic_versions v ON (v.site_id,v.topic_id,v.revision)=(o.site_id,o.id,o.revision)
+JOIN seo.topic_growth_versions p ON (p.site_id,p.revision)=(v.site_id,v.policy_revision)
+LEFT JOIN seo.topic_admission_deferrals d ON (d.site_id,d.topic_id,d.topic_revision)=(v.site_id,v.topic_id,v.revision)
+`+seoTopicEvidenceStatusSQL+`
+WHERE v.site_id=$1 AND v.policy_revision=$2 AND o.rule='topic' AND o.state='new'
+ AND NOT EXISTS (SELECT 1 FROM seo.topic_admissions a WHERE (a.site_id,a.topic_id)=(v.site_id,v.topic_id))
+ AND (d.site_id IS NOT NULL AND d.next_at IS NULL OR v.record#>>'{admission_decision,reason}'='topic_evidence_not_ready'
+  OR v.recommendation='create_new' AND evidence.reason<>'')
+ORDER BY v.created_at,v.topic_id LIMIT 4`, site, revision)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SEOTopicRecheck
+	for rows.Next() {
+		var topic SEOTopicRecheck
+		if err := rows.Scan(&topic.ID, &topic.Keyword, &topic.Path, &topic.Reason); err != nil {
+			return nil, err
+		}
+		if seoTopicNeedsRecheck(topic.Reason) {
+			out = append(out, topic)
+		}
+	}
+	return out, rows.Err()
 }
 
 func buildSEOTopicCatalog(ctx context.Context, tx *sql.Tx, site, language, market string) (SEOTopicInput, error) {
@@ -406,19 +458,25 @@ func (d *DB) DueSEOTopicDiscoverySites(ctx context.Context) ([]SEOSearchDueSite,
 	rows, err := d.QueryContext(ctx, `WITH policy AS (
  SELECT DISTINCT ON (site_id) * FROM seo.topic_growth_versions ORDER BY site_id,revision DESC
 )
-SELECT p.site_id,'topic-discovery-'||p.revision||'-'||floor(extract(epoch FROM clock_timestamp())/3600)::bigint
+SELECT p.site_id,'topic-discovery-'||p.revision||'-'||COALESCE(recovery.key,floor(extract(epoch FROM clock_timestamp())/3600)::bigint::text)
 FROM policy p JOIN seo.sites s ON s.id=p.site_id AND s.status='active'
 JOIN seo.accounts a ON a.id=p.owner_id AND a.status='active'
 JOIN seo.site_memberships m ON m.account_id=a.id AND m.site_id=s.id AND m.role='site_owner'
   AND m.revision=p.membership_revision AND m.revoked_at IS NULL
 LEFT JOIN LATERAL (SELECT created_at FROM seo.topic_research_runs r
  WHERE (r.site_id,r.policy_revision)=(p.site_id,p.revision) ORDER BY created_at DESC LIMIT 1) last ON true
+LEFT JOIN LATERAL (
+ SELECT 'recheck-'||v.topic_id||'-'||v.revision AS key
+ FROM seo.topic_admission_deferrals d
+ JOIN seo.optimization_opportunities o ON (o.site_id,o.id,o.revision)=(d.site_id,d.topic_id,d.topic_revision)
+ JOIN seo.topic_versions v ON (v.site_id,v.topic_id,v.revision)=(d.site_id,d.topic_id,d.topic_revision)
+ WHERE (v.site_id,v.policy_revision)=(p.site_id,p.revision) AND o.state='new'
+   AND d.next_at IS NULL AND d.checked_at>COALESCE(last.created_at,p.created_at)
+ ORDER BY d.checked_at DESC,v.topic_id LIMIT 1
+) recovery ON true
 WHERE p.auto_discover AND NOT EXISTS(SELECT 1 FROM seo.tasks t WHERE t.site_id=p.site_id AND t.state IN ('queued','running'))
- AND COALESCE(last.created_at+make_interval(hours=>(p.settings->>'interval_hours')::int),p.created_at)<=clock_timestamp()
- AND (NOT p.auto_admit OR (SELECT count(*) FROM seo.optimization_opportunities o
-   JOIN seo.topic_versions v ON (v.site_id,v.topic_id,v.revision)=(o.site_id,o.id,o.revision)
-   WHERE o.site_id=p.site_id AND o.rule='topic' AND o.state='new'
-     AND v.policy_revision=p.revision AND v.qa_outcome='approved' AND v.recommendation='create_new')
+ AND (recovery.key IS NOT NULL OR COALESCE(last.created_at+make_interval(hours=>(p.settings->>'interval_hours')::int),p.created_at)<=clock_timestamp())
+ AND (NOT p.auto_admit OR (SELECT count(*) `+seoTopicBacklogSQL+`)
    < (p.settings->>'backlog_limit')::int)
 ORDER BY COALESCE(last.created_at,p.created_at),p.site_id LIMIT 12`)
 	if err != nil {
@@ -597,38 +655,38 @@ func persistSEOTopicReviews(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow
 		research.Dispatch.ProfileID == stage.Dispatch.ProfileID || strings.EqualFold(research.Dispatch.Model, stage.Dispatch.Model) {
 		return ErrSEOTopicEvidence
 	}
-	var topic SEOTopicInput
 	var policyRevision int
-	var catalog, selection []byte
-	err = tx.QueryRowContext(ctx, `SELECT r.context,r.policy_revision,e.selection FROM seo.topic_research_runs r
+	var frozenResearch, frozenQA []byte
+	err = tx.QueryRowContext(ctx, `SELECT r.policy_revision,a.input_snapshot,b.input_snapshot FROM seo.topic_research_runs r
 JOIN seo.search_evidence_sets e ON (e.site_id,e.task_id)=(r.site_id,r.task_id)
-WHERE (r.site_id,r.task_id)=($1,$2)`, w.site, w.task).Scan(&catalog, &policyRevision, &selection)
+JOIN seo.task_stages a ON (a.site_id,a.seo_task_id,a.id)=(r.site_id,r.task_id,$3)
+JOIN seo.task_stages b ON (b.site_id,b.seo_task_id,b.id)=(r.site_id,r.task_id,$4)
+WHERE (r.site_id,r.task_id)=($1,$2)`, w.site, w.task, research.ID, stage.ID).Scan(&policyRevision, &frozenResearch, &frozenQA)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSEOTopicEvidence
 	}
 	if err != nil {
 		return err
 	}
-	if json.Unmarshal(catalog, &topic) != nil || json.Unmarshal(selection, &topic.Evidence) != nil {
+	var researchInput, qaInput SEOWorkflowInput
+	if json.Unmarshal(frozenResearch, &researchInput) != nil || json.Unmarshal(frozenQA, &qaInput) != nil || qaInput.Topic == nil {
 		return ErrSEOTopicEvidence
 	}
+	topic := qaInput.Topic
 	var candidates SEOTopicResearchResult
 	var reviews SEOTopicQAResult
-	if json.Unmarshal(research.Output.Result, &candidates) != nil || !ValidSEOTopicResearch(candidates, &topic) {
+	if json.Unmarshal(research.Output.Result, &candidates) != nil || !ValidSEOTopicResearch(candidates, researchInput.Topic) {
 		return ErrSEOTopicEvidence
 	}
 	topic.Candidates = candidates.Candidates
-	if json.Unmarshal(raw, &reviews) != nil || !ValidSEOTopicQA(reviews, &topic) {
+	if json.Unmarshal(raw, &reviews) != nil || !ValidSEOTopicQA(reviews, topic) {
 		return ErrSEOTopicEvidence
 	}
 	var backlog []string
 	if topic.Growth.AutoAdmit {
 		var rawBacklog []byte
-		err = tx.QueryRowContext(ctx, `SELECT COALESCE(jsonb_agg(o.id),'[]'::jsonb)
-FROM seo.optimization_opportunities o JOIN seo.topic_versions v
-ON (v.site_id,v.topic_id,v.revision)=(o.site_id,o.id,o.revision)
-WHERE o.site_id=$1 AND o.rule='topic' AND o.state='new' AND v.policy_revision=$2
-AND v.qa_outcome='approved' AND v.recommendation='create_new'`, w.site, policyRevision).Scan(&rawBacklog)
+		err = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT jsonb_agg(o.id) `+seoTopicBacklogSQL+`),'[]'::jsonb)
+FROM seo.topic_growth_versions p WHERE (p.site_id,p.revision)=($1,$2)`, w.site, policyRevision).Scan(&rawBacklog)
 		if err != nil {
 			return err
 		}
@@ -652,7 +710,12 @@ AND v.qa_outcome='approved' AND v.recommendation='create_new'`, w.site, policyRe
 			continue
 		}
 		seen[id] = true
-		decision := validateSEOTopicAdmissionEvidence(candidate, qa, &topic, now)
+		decision := validateSEOTopicAdmissionEvidence(candidate, qa, topic, now)
+		if decision.Recommendation == "create_new" && slices.ContainsFunc(topic.Recheck, func(old SEOTopicRecheck) bool {
+			return old.ID == id && old.Reason == ErrSEOTopicPath.Error() && old.Path == candidate.Path
+		}) {
+			decision.Outcome, decision.Recommendation, decision.Reason = "deferred", "defer", ErrSEOTopicPath.Error()
+		}
 		if topic.Growth.AutoAdmit {
 			eligible := decision.Outcome == "approved" && decision.Recommendation == "create_new"
 			switch {

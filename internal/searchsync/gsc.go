@@ -256,9 +256,6 @@ func (c *GSCClient) siteURL(property string) string {
 // set of reported queries. Query rows can be suppressed and never stand in for
 // the page totals. Return with an error means the result cannot be published.
 func (c *GSCClient) Search(ctx context.Context, request GSCRequest) (GSCResult, error) {
-	if err := ValidateGSCProperty(request.Property, request.Origin); err != nil {
-		return GSCResult{}, err
-	}
 	start, errStart := time.Parse(time.DateOnly, request.StartDate)
 	end, errEnd := time.Parse(time.DateOnly, request.EndDate)
 	if errStart != nil || errEnd != nil || end.Before(start) || end.Sub(start) >= GSCMaxWindowDays*24*time.Hour {
@@ -349,30 +346,59 @@ type gscPageScope struct {
 	expression string
 }
 
-func newGSCPageScope(request GSCRequest) (gscPageScope, error) {
-	origin, _ := gscPageURL(request.Origin)
-	scope := gscPageScope{origin: origin, paths: make(map[string]bool, len(request.Paths))}
-	base := origin.Scheme + "://" + origin.Host
+const GSCNoPathCoverage = "gsc_scope_no_intersection"
+
+// ScopeGSCPaths selects the exact requested paths covered by a verified
+// property. A disjoint request never widens to a property-wide query.
+func ScopeGSCPaths(property, siteOrigin string, paths []string) ([]string, error) {
+	if err := ValidateGSCProperty(property, siteOrigin); err != nil {
+		return nil, err
+	}
 	var propertyPrefix string
-	if prefix, ok := gscPageURL(request.Property); ok {
+	if prefix, ok := gscPageURL(property); ok {
 		if p := gscPath(prefix); p != "/" {
 			propertyPrefix = p
 		}
 	}
-	if len(request.Paths) == 0 {
+	if len(paths) == 0 {
 		if propertyPrefix != "" {
-			return gscPageScope{}, &ProviderError{Code: "gsc_property_requires_paths"}
+			return nil, &ProviderError{Code: "gsc_property_requires_paths"}
 		}
+		return nil, nil
+	}
+	origin, _ := gscPageURL(siteOrigin)
+	base := origin.Scheme + "://" + origin.Host
+	covered := make([]string, 0, len(paths))
+	for _, p := range paths {
+		parsed, ok := gscPageURL(base + p)
+		if !ok || !strings.HasPrefix(p, "/") || !sameGSCOrigin(origin, parsed) {
+			return nil, &ProviderError{Code: "gsc_path_out_of_scope"}
+		}
+		if inGSCPrefix(gscPath(parsed), propertyPrefix) {
+			covered = append(covered, p)
+		}
+	}
+	if len(covered) == 0 {
+		return nil, &ProviderError{Code: GSCNoPathCoverage}
+	}
+	return covered, nil
+}
+
+func newGSCPageScope(request GSCRequest) (gscPageScope, error) {
+	paths, err := ScopeGSCPaths(request.Property, request.Origin, request.Paths)
+	if err != nil {
+		return gscPageScope{}, err
+	}
+	origin, _ := gscPageURL(request.Origin)
+	scope := gscPageScope{origin: origin, paths: make(map[string]bool, len(paths))}
+	base := origin.Scheme + "://" + origin.Host
+	if len(paths) == 0 {
 		scope.expression = "^" + regexp.QuoteMeta(base) + "(/|$)"
 		return scope, nil
 	}
-	terms := make([]string, 0, len(request.Paths))
-	for _, p := range request.Paths {
-		parsed, ok := gscPageURL(base + p)
-		if !ok || !strings.HasPrefix(p, "/") || !sameGSCOrigin(origin, parsed) ||
-			!inGSCPrefix(gscPath(parsed), propertyPrefix) {
-			return gscPageScope{}, &ProviderError{Code: "gsc_path_out_of_scope"}
-		}
+	terms := make([]string, 0, len(paths))
+	for _, p := range paths {
+		parsed, _ := gscPageURL(base + p)
 		if scope.paths[gscPath(parsed)] {
 			continue
 		}

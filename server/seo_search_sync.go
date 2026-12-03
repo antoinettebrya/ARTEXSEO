@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -162,6 +163,18 @@ func (s *Server) collectSEOSearch(ctx context.Context, work db.SEOSearchCall) db
 	input, c := work.Item, work.Credentials
 	switch input.Source {
 	case "gsc":
+		if input.ScopeReason != "" {
+			return db.SEOSearchResult{Status: "failed", Reason: input.ScopeReason}
+		}
+		paths, err := searchsync.ScopeGSCPaths(work.Settings.Property, input.Origin, input.Paths)
+		if err != nil {
+			return searchFailure(err, nil)
+		}
+		if !slices.Equal(paths, input.Paths) {
+			// Older frozen plans cannot publish coverage for paths they
+			// requested outside the configured property.
+			return db.SEOSearchResult{Status: "failed", Reason: "gsc_path_out_of_scope"}
+		}
 		client, err := searchsync.NewGSC(searchsync.GSCCredentials{
 			ClientID: c.ClientID, ClientSecret: c.ClientSecret, RefreshToken: c.RefreshToken,
 		}, s.seoSearchClients.GSC)

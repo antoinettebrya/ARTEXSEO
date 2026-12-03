@@ -14,13 +14,14 @@ import (
 )
 
 type SEOSearchTrigger struct {
-	Source           string   `json:"source,omitempty"`
-	StartDate        string   `json:"start_date,omitempty"`
-	EndDate          string   `json:"end_date,omitempty"`
-	Automatic        bool     `json:"-"`
-	TopicDiscovery   bool     `json:"-"`
-	TopicSeeds       []string `json:"-"`
-	RequiredEvidence []string `json:"-"`
+	Source                   string   `json:"source,omitempty"`
+	StartDate                string   `json:"start_date,omitempty"`
+	EndDate                  string   `json:"end_date,omitempty"`
+	Automatic                bool     `json:"-"`
+	TopicDiscovery           bool     `json:"-"`
+	TopicSeeds               []string `json:"-"`
+	TopicEvidenceMaxAgeHours int      `json:"-"`
+	RequiredEvidence         []string `json:"-"`
 }
 
 type SEOSearchItem struct {
@@ -31,6 +32,7 @@ type SEOSearchItem struct {
 	StartDate   string   `json:"start_date,omitempty"`
 	EndDate     string   `json:"end_date,omitempty"`
 	Paths       []string `json:"paths,omitempty"`
+	ScopeReason string   `json:"scope_reason,omitempty"`
 	Terms       []string `json:"terms,omitempty"`
 	Fingerprint string   `json:"fingerprint"`
 	Required    bool     `json:"required,omitempty"`
@@ -128,6 +130,9 @@ func buildSEOSearchItems(ctx context.Context, tx *sql.Tx, site SEOSite, paths []
 		}
 		base := SEOSearchItem{Source: key, Revision: source.Revision, Origin: site.Origin,
 			Required: source.Settings.Required, FreshHours: source.IntervalHours}
+		if trigger != nil && trigger.TopicDiscovery && trigger.TopicEvidenceMaxAgeHours > 0 {
+			base.FreshHours = min(base.FreshHours, trigger.TopicEvidenceMaxAgeHours)
+		}
 		if trigger != nil && !trigger.Automatic {
 			base.Required = true
 		}
@@ -157,7 +162,26 @@ func buildSEOSearchItems(ctx context.Context, tx *sql.Tx, site SEOSite, paths []
 		}
 		switch key {
 		case "gsc":
-			base.Kind, base.Paths = "search_analytics", slices.Clone(paths)
+			requestedPaths := paths
+			if monitor != nil && monitor.Hours >= 168 {
+				requestedPaths = []string{monitor.Path}
+			}
+			base.Kind = "search_analytics"
+			base.Paths, err = searchsync.ScopeGSCPaths(source.Settings.Property, site.Origin, requestedPaths)
+			if err != nil {
+				var scopeErr *searchsync.ProviderError
+				if !errors.As(err, &scopeErr) {
+					return nil, err
+				}
+				if scheduled && scopeErr.Code == searchsync.GSCNoPathCoverage {
+					// A pages-only batch must not delay GSC for covered paths
+					// that are eligible for a subsequent batch.
+					if covered, _ := searchsync.ScopeGSCPaths(source.Settings.Property, site.Origin, site.Pages); len(covered) != 0 {
+						continue
+					}
+				}
+				base.ScopeReason = scopeErr.Code
+			}
 			slices.Sort(base.Paths)
 			if monitor != nil && monitor.Hours >= 168 {
 				base.Required = false
@@ -167,7 +191,6 @@ WHERE (site_id,operation_id,hours_after)=($1,$2,$3)`, site.ID, monitor.Operation
 					return nil, err
 				}
 				published := searchPacificDay(due.Add(-time.Duration(monitor.Hours) * time.Hour))
-				base.Paths = []string{monitor.Path}
 				// Freeze comparable seven-day periods whose first day follows publication.
 				windowCount := min(monitor.Hours/168, 4)
 				for offset := 0; offset < windowCount; offset++ {
@@ -242,6 +265,14 @@ func saveSEOSearchPlan(ctx context.Context, tx *sql.Tx, site, task string, stand
 // Include failed dispatches in the rotation so an unavailable page cannot
 // keep occupying the first batch. Track GSC and pages independently.
 func scheduledSEOSearchPaths(ctx context.Context, tx *sql.Tx, site SEOSite) ([]string, error) {
+	gsc, err := readSearchSource(ctx, tx, site.ID, "gsc")
+	if err != nil {
+		return nil, err
+	}
+	var gscPaths []string
+	if gsc != nil && gsc.Enabled {
+		gscPaths, _ = searchsync.ScopeGSCPaths(gsc.Settings.Property, site.Origin, site.Pages)
+	}
 	rows, err := tx.QueryContext(ctx, seoDueSearchSources+`, path_sources AS (
  SELECT source,revision FROM due_search_sources
  WHERE site_id=$1 AND source IN ('gsc','pages') AND due<=statement_timestamp()
@@ -256,9 +287,14 @@ SELECT p.path FROM unnest($2::text[]) WITH ORDINALITY AS p(path,slot)
 LEFT JOIN LATERAL (
  SELECT min(a.attempted_at) AS attempted_at FROM path_sources c
  LEFT JOIN attempted a ON a.source=c.source AND a.path=p.path
+ WHERE c.source<>'gsc' OR p.path=ANY($3::text[])
  HAVING count(c.source)=count(a.attempted_at)
 ) last ON true
-ORDER BY last.attempted_at NULLS FIRST,p.slot LIMIT 12`, site.ID, site.Pages)
+WHERE NOT EXISTS(SELECT 1 FROM path_sources)
+ OR EXISTS(SELECT 1 FROM path_sources c WHERE c.source='pages')
+ OR COALESCE(cardinality($3::text[]),0)=0
+ OR p.path=ANY($3::text[])
+ORDER BY last.attempted_at NULLS FIRST,p.slot LIMIT $4`, site.ID, site.Pages, gscPaths, seoMaxTaskPaths)
 	if err != nil {
 		return nil, err
 	}

@@ -54,6 +54,7 @@ const reasons: Record<string, string> = {
   gsc_property_denied: "当前 Google 账号无权访问此资源",
   gsc_reauthorize: "Google 授权已失效",
   gsc_property_out_of_scope: "Google 资源与当前站点范围不匹配",
+  gsc_scope_no_intersection: "本次路径不在已验证的 Google 资源目录内",
   gsc_rate_limited: "Google Search Console 暂时限流",
   gsc_unavailable: "Google Search Console 暂不可用",
   dataforseo_rate_limited: "DataForSEO 暂时限流",
