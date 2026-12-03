@@ -17,12 +17,14 @@ import (
 )
 
 const (
-	gscBaseURL       = "https://www.googleapis.com"
-	gscTokenURL      = "https://oauth2.googleapis.com/token"
-	gscMaxWindowDays = 62
-	gscMaxRows       = 100_000
-	gscMaxPages      = 128
+	gscBaseURL  = "https://www.googleapis.com"
+	gscTokenURL = "https://oauth2.googleapis.com/token"
+	gscMaxRows  = 100_000
+	gscMaxPages = 128
 )
+
+// GSCMaxWindowDays bounds an inclusive collection window.
+const GSCMaxWindowDays = 62
 
 var gscDomain = regexp.MustCompile(`(?i)^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
@@ -259,7 +261,7 @@ func (c *GSCClient) Search(ctx context.Context, request GSCRequest) (GSCResult, 
 	}
 	start, errStart := time.Parse(time.DateOnly, request.StartDate)
 	end, errEnd := time.Parse(time.DateOnly, request.EndDate)
-	if errStart != nil || errEnd != nil || end.Before(start) || end.Sub(start) >= gscMaxWindowDays*24*time.Hour {
+	if errStart != nil || errEnd != nil || end.Before(start) || end.Sub(start) >= GSCMaxWindowDays*24*time.Hour {
 		return GSCResult{}, &ProviderError{Code: "gsc_window_invalid"}
 	}
 	scope, err := newGSCPageScope(request)
@@ -273,7 +275,7 @@ func (c *GSCClient) Search(ctx context.Context, request GSCRequest) (GSCResult, 
 	endpoint := c.siteURL(request.Property) + "/searchAnalytics/query"
 	coverage, err := c.query(ctx, endpoint, token, gscQuery{
 		StartDate: request.StartDate, EndDate: request.EndDate, Type: "web",
-		Dimensions: []string{"date"}, DataState: "all", Aggregation: "byProperty", RowLimit: gscMaxWindowDays,
+		Dimensions: []string{"date"}, DataState: "all", Aggregation: "byProperty", RowLimit: GSCMaxWindowDays,
 	})
 	if err != nil {
 		return GSCResult{}, err

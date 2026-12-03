@@ -9,6 +9,7 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	"github.com/Autumn-27/artex/internal/searchsync"
 	"github.com/google/uuid"
 )
 
@@ -80,7 +81,7 @@ func searchPacificDay(now time.Time) time.Time {
 func ValidSEOSearchWindow(start, end string) bool {
 	from, fromErr := time.Parse(time.DateOnly, start)
 	to, toErr := time.Parse(time.DateOnly, end)
-	return fromErr == nil && toErr == nil && !from.After(to) && to.Sub(from) <= 89*24*time.Hour &&
+	return fromErr == nil && toErr == nil && !from.After(to) && to.Sub(from) < searchsync.GSCMaxWindowDays*24*time.Hour &&
 		!to.After(searchPacificDay(time.Now()))
 }
 
@@ -99,29 +100,28 @@ func buildSEOSearchItems(ctx context.Context, tx *sql.Tx, site SEOSite, paths []
 		}
 		start, end = trigger.StartDate, trigger.EndDate
 	}
+	scheduled := trigger != nil && trigger.Automatic && !trigger.TopicDiscovery
+	var due map[string]int
+	if scheduled {
+		var err error
+		due, err = scheduledSEOSearchSources(ctx, tx, site.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for _, key := range []string{"gsc", "market", "pages"} {
-		if trigger != nil && trigger.Source != "" && key != trigger.Source {
+		if trigger != nil && trigger.Source != "" && key != trigger.Source || scheduled && due[key] == 0 {
 			continue
 		}
 		source, err := readSearchSource(ctx, tx, site.ID, key)
 		if err != nil {
 			return nil, err
 		}
-		if source == nil || !source.Enabled {
+		if source == nil || !source.Enabled || scheduled && due[key] != source.Revision {
 			continue
 		}
-		if trigger != nil && trigger.Automatic && !trigger.TopicDiscovery && !source.Settings.Automatic {
-			var seen bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seo.search_sync_attempts
-WHERE (site_id,source,revision)=($1,$2,$3))`, site.ID, key, source.Revision).Scan(&seen); err != nil {
-				return nil, err
-			}
-			if seen {
-				continue
-			}
-		}
 		if err := searchSourceOwner(ctx, tx, site.ID, source); err != nil {
-			if trigger == nil && !source.Settings.Required && errors.Is(err, ErrSEOSearchAuthority) {
+			if errors.Is(err, ErrSEOSearchAuthority) && (scheduled || trigger == nil && !source.Settings.Required) {
 				continue
 			}
 			return nil, err
@@ -239,14 +239,26 @@ func saveSEOSearchPlan(ctx context.Context, tx *sql.Tx, site, task string, stand
 }
 
 // Scheduled collection rotates large approved catalogs in bounded task scopes.
-// A never-observed path is selected before the least recently observed path.
+// Include failed dispatches in the rotation so an unavailable page cannot
+// keep occupying the first batch. Track GSC and pages independently.
 func scheduledSEOSearchPaths(ctx context.Context, tx *sql.Tx, site SEOSite) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT p.path FROM unnest($2::text[]) WITH ORDINALITY AS p(path,slot)
+	rows, err := tx.QueryContext(ctx, seoDueSearchSources+`, path_sources AS (
+ SELECT source,revision FROM due_search_sources
+ WHERE site_id=$1 AND source IN ('gsc','pages') AND due<=statement_timestamp()
+), attempted AS (
+ SELECT a.source, covered.path,max(a.started_at) AS attempted_at
+ FROM seo.search_sync_attempts a JOIN path_sources c ON (c.source,c.revision)=(a.source,a.revision)
+ CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(a.requested->'paths')='array'
+       THEN a.requested->'paths' ELSE '[]'::jsonb END) AS covered(path)
+ WHERE a.site_id=$1 GROUP BY a.source,covered.path
+)
+SELECT p.path FROM unnest($2::text[]) WITH ORDINALITY AS p(path,slot)
 LEFT JOIN LATERAL (
- SELECT max(a.captured_at) AS captured FROM seo.search_archive_versions a
- WHERE a.site_id=$1 AND a.source='pages' AND a.requested#>>'{paths,0}'=p.path
+ SELECT min(a.attempted_at) AS attempted_at FROM path_sources c
+ LEFT JOIN attempted a ON a.source=c.source AND a.path=p.path
+ HAVING count(c.source)=count(a.attempted_at)
 ) last ON true
-ORDER BY last.captured NULLS FIRST,p.slot LIMIT 12`, site.ID, site.Pages)
+ORDER BY last.attempted_at NULLS FIRST,p.slot LIMIT 12`, site.ID, site.Pages)
 	if err != nil {
 		return nil, err
 	}
@@ -276,25 +288,55 @@ type SEOSearchDueSite struct {
 	Key  string
 }
 
-func (d *DB) DueSEOSearchSites(ctx context.Context) ([]SEOSearchDueSite, error) {
-	rows, err := d.QueryContext(ctx, `WITH current_sources AS (
- SELECT DISTINCT ON (site_id,source) site_id,source,revision,settings,enabled,interval_hours,created_at
+// Share the same due and authorization gates when selecting a site, building
+// its plan, and selecting the paths for that plan.
+const seoDueSearchSources = `WITH current_sources AS (
+ SELECT DISTINCT ON (site_id,source) site_id,source,revision,settings,enabled,interval_hours,
+        created_at,owner_id,membership_revision
  FROM seo.search_source_versions ORDER BY site_id,source,revision DESC
-), due AS (
- SELECT c.site_id,min(COALESCE(last.next_at, c.created_at)) AS due
+), due_search_sources AS (
+ SELECT c.site_id,c.source,c.revision,COALESCE(last.next_at,c.created_at) AS due
  FROM current_sources c JOIN seo.sites s ON s.id=c.site_id AND s.status='active'
+ JOIN seo.site_memberships m ON (m.site_id,m.account_id,m.revision)=(c.site_id,c.owner_id,c.membership_revision)
+   AND m.role='site_owner' AND m.revoked_at IS NULL
+ JOIN seo.accounts account ON account.id=m.account_id AND account.status='active'
  LEFT JOIN LATERAL (
    SELECT COALESCE(finished_at+make_interval(hours=>c.interval_hours), started_at+INTERVAL '15 minutes') AS next_at
    FROM seo.search_sync_attempts a
    WHERE (a.site_id,a.source,a.revision)=(c.site_id,c.source,c.revision)
-   ORDER BY a.started_at DESC LIMIT 1
+   ORDER BY a.started_at DESC,a.id DESC LIMIT 1
  ) last ON true
  WHERE c.enabled AND (c.settings->>'automatic'='true' OR last.next_at IS NULL)
+)`
+
+func scheduledSEOSearchSources(ctx context.Context, tx *sql.Tx, site string) (map[string]int, error) {
+	rows, err := tx.QueryContext(ctx, seoDueSearchSources+`
+SELECT source,revision FROM due_search_sources WHERE site_id=$1 AND due<=statement_timestamp()`, site)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int)
+	for rows.Next() {
+		var source string
+		var revision int
+		if err := rows.Scan(&source, &revision); err != nil {
+			return nil, err
+		}
+		out[source] = revision
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) DueSEOSearchSites(ctx context.Context) ([]SEOSearchDueSite, error) {
+	rows, err := d.QueryContext(ctx, seoDueSearchSources+`, due AS (
+ SELECT c.site_id,min(c.due) AS due FROM due_search_sources c
+ WHERE c.due<=statement_timestamp()
  AND NOT EXISTS(SELECT 1 FROM seo.tasks t WHERE t.site_id=c.site_id AND t.state IN ('queued','running'))
  GROUP BY c.site_id
 )
 SELECT site_id,'search-schedule-'||floor(extract(epoch FROM clock_timestamp())/3600)::bigint::text
-FROM due WHERE due<=clock_timestamp() ORDER BY due,site_id LIMIT 12`)
+FROM due ORDER BY due,site_id LIMIT 12`)
 	if err != nil {
 		return nil, err
 	}

@@ -15,7 +15,10 @@ import (
 func assertSEOReleaseFinalizedSearchBackfill(t *testing.T, f *seoImageWorkflowTest, release db.SEOReleaseSummary) {
 	t.Helper()
 	ctx := t.Context()
-	waitSEOAcceptanceFor(t, 10*time.Second, "site idle before monitor selector test", func() bool {
+	// The final scheduler tick can enqueue the immediate publication check.
+	// Let the normal shared task runner drain it without starting another tick.
+	f.s.reconcileConcurrency()
+	waitSEOAcceptanceFor(t, 20*time.Second, "site idle before monitor selector test", func() bool {
 		var idle bool
 		err := f.pg.QueryRowContext(ctx, `SELECT NOT EXISTS (
 SELECT 1 FROM seo.tasks WHERE site_id=$1 AND state IN ('queued','running'))`, f.site.ID).Scan(&idle)

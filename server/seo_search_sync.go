@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -222,7 +223,7 @@ func (s *Server) collectSEOSearch(ctx context.Context, work db.SEOSearchCall) db
 		if wpReleaseTemporary(err) || page.Status == http.StatusTooManyRequests || page.Status >= 500 {
 			return db.SEOSearchResult{Status: "waiting", Reason: "public_page_unavailable"}
 		}
-		if err != nil || page.URL != input.Origin+input.Paths[0] {
+		if err != nil || page.URL != input.Origin+(&url.URL{Path: input.Paths[0]}).EscapedPath() {
 			return db.SEOSearchResult{Status: "failed", Reason: "public_page_scope_or_format"}
 		}
 		if page.Status == http.StatusNotFound || page.Status == http.StatusGone {
