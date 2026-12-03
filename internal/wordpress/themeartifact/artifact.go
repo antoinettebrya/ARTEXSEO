@@ -13,6 +13,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/Autumn-27/artex/internal/wordpress/templateproof"
 )
 
 const Contract = "WordPressThemeArtifact@1"
@@ -34,6 +36,7 @@ const (
 const (
 	ClassicAdapter          = "classic_theme_files@1"
 	ClassicDirectoryAdapter = "classic_theme_files@2"
+	ClassicBatchedAdapter   = "classic_theme_files@3"
 )
 
 var siteID = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
@@ -61,14 +64,15 @@ type Check struct {
 }
 
 type Evidence struct {
-	CodeRole      string  `json:"implementation_model_snapshot"`
-	ReviewRole    string  `json:"code_review_model_snapshot"`
-	VisualRole    string  `json:"visual_review_model_snapshot"`
-	CodeReview    string  `json:"code_review_evidence_sha256"`
-	VisualReview  string  `json:"visual_review_evidence_sha256"`
-	StaticCheck   string  `json:"static_validation_sha256"`
-	NativeVersion string  `json:"wordpress_version"`
-	Checks        []Check `json:"routes"`
+	CodeRole      string                  `json:"implementation_model_snapshot"`
+	ReviewRole    string                  `json:"code_review_model_snapshot"`
+	VisualRole    string                  `json:"visual_review_model_snapshot"`
+	CodeReview    string                  `json:"code_review_evidence_sha256"`
+	VisualReview  string                  `json:"visual_review_evidence_sha256"`
+	StaticCheck   string                  `json:"static_validation_sha256"`
+	NativeVersion string                  `json:"wordpress_version"`
+	Checks        []Check                 `json:"routes"`
+	BatchEvidence *templateproof.Coverage `json:"batch_evidence,omitempty"`
 }
 
 type Artifact struct {
@@ -154,17 +158,31 @@ func Manifest(files []File) (string, error) {
 func (a Artifact) Validate(p Policy, now time.Time) error {
 	if a.Version != Contract || !opaqueID.MatchString(a.ID) || !opaqueID.MatchString(a.Task) ||
 		!siteID.MatchString(a.Site) || !slug.MatchString(a.Theme) || a.Site != p.Site || a.Theme != p.Theme ||
-		a.PolicyRevision <= 0 || a.PolicyRevision != p.Revision || (a.Adapter != ClassicAdapter && a.Adapter != ClassicDirectoryAdapter) ||
+		a.PolicyRevision <= 0 || a.PolicyRevision != p.Revision ||
 		!validDigest(a.Source) || !validDigest(a.Target) || a.Source == a.Target ||
 		!validDigest(a.TemplateEvidence) || a.Issued.IsZero() || a.Issued.After(now.Add(time.Second)) ||
 		!now.Before(a.Expires) || a.Expires.Sub(a.Issued) > 15*time.Minute || !a.Expires.After(a.Issued) {
 		return ErrIdentity
 	}
-	routeCountOK := len(a.Evidence.Checks) == len(p.Routes)
-	if a.Adapter == ClassicDirectoryAdapter {
+	e := a.Evidence
+	routeCount := len(e.Checks)
+	if (a.Adapter == ClassicBatchedAdapter) != (e.BatchEvidence != nil) {
+		return ErrIdentity
+	}
+	var routeCountOK bool
+	switch a.Adapter {
+	case ClassicAdapter:
+		routeCountOK = routeCount == len(p.Routes)
+	case ClassicDirectoryAdapter, ClassicBatchedAdapter:
 		// The signed manifest digest scopes the exact affected routes. The
 		// worker still intersects every route and file with the operator ACL.
-		routeCountOK = len(a.Evidence.Checks) > 0 && len(a.Evidence.Checks) <= 12 && len(a.Evidence.Checks) <= len(p.Routes)
+		limit := templateproof.BatchSize
+		if a.Adapter == ClassicBatchedAdapter {
+			limit = templateproof.MaxRoutes
+		}
+		routeCountOK = routeCount > 0 && routeCount <= limit && routeCount <= len(p.Routes)
+	default:
+		return ErrIdentity
 	}
 	if len(a.Changes) == 0 || len(a.Changes) > maxChanges || len(p.Routes) == 0 || len(p.Routes) > 100 || !routeCountOK {
 		return ErrScope
@@ -180,17 +198,21 @@ func (a Artifact) Validate(p Policy, now time.Time) error {
 		}
 		previous = patch.Path
 	}
-	e := a.Evidence
 	if !validDigest(e.CodeRole) || !validDigest(e.ReviewRole) || !validDigest(e.VisualRole) ||
 		e.CodeRole == e.ReviewRole || e.CodeRole == e.VisualRole ||
 		!validDigest(e.CodeReview) || !validDigest(e.VisualReview) || !validDigest(e.StaticCheck) || e.NativeVersion == "" {
 		return ErrIdentity
 	}
+	routes := make([]string, 0, routeCount)
 	for i, check := range e.Checks {
 		if !validRoute(check.Route) || !slices.Contains(p.Routes, check.Route) || i > 0 && check.Route <= e.Checks[i-1].Route ||
 			!validDigest(check.Source) || !validDigest(check.At1440) || !validDigest(check.At412) {
 			return ErrIdentity
 		}
+		routes = append(routes, check.Route)
+	}
+	if e.BatchEvidence != nil && (!e.BatchEvidence.Valid(routes, a.TemplateEvidence) || e.BatchEvidence.ValidUntilMS < a.Expires.UnixMilli()) {
+		return ErrIdentity
 	}
 	return nil
 }

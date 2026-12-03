@@ -3,6 +3,9 @@
 defined('ABSPATH') || exit;
 
 const ARTEXSEO_TEMPLATE_DEPLOY_CONTRACT = 'WordPressTemplateDeployment@1';
+const ARTEXSEO_TEMPLATE_BATCH_EVIDENCE_CONTRACT = 'WordPressTemplateBatchEvidence@1';
+const ARTEXSEO_TEMPLATE_BATCH_SIZE = 12;
+const ARTEXSEO_TEMPLATE_MAX_BATCHED_ROUTES = 100;
 
 function artexseo_template_deployment_adapters(): array {
     if (artexseo_template_discovery_capability() === '' || !current_user_can('artexseo_discover_templates') || !artexseo_release_storage()) {
@@ -18,14 +21,48 @@ function artexseo_template_deployment_adapters(): array {
     return $adapters;
 }
 
-function artexseo_template_deployment_evidence(mixed $proof, string $check): bool {
+function artexseo_template_batch_evidence(mixed $coverage, array $routes, string $impact, string $code_qa, int $expires, bool $restore): bool {
+    if (!is_array($coverage) || !artexseo_bridge_keys($coverage,
+        array('contract_version','candidate_sha256','impact_manifest_sha256','valid_until_ms','batches')) ||
+        $coverage['contract_version'] !== ARTEXSEO_TEMPLATE_BATCH_EVIDENCE_CONTRACT ||
+        !artexseo_bridge_hash($coverage['candidate_sha256']) || !artexseo_bridge_hash($impact) ||
+        $coverage['impact_manifest_sha256'] !== $impact || !is_int($coverage['valid_until_ms']) ||
+        $coverage['valid_until_ms'] <= 0 || (!$restore && $coverage['valid_until_ms'] < $expires) ||
+        !is_array($coverage['batches']) || !array_is_list($coverage['batches'])) {
+        return false;
+    }
+    $groups = array_chunk($routes, ARTEXSEO_TEMPLATE_BATCH_SIZE);
+    if (count($coverage['batches']) !== count($groups)) {
+        return false;
+    }
+    for ($index = 1; $index < count($routes); ++$index) {
+        if (strcmp($routes[$index - 1], $routes[$index]) >= 0) {
+            return false;
+        }
+    }
+    $hashes = $reviews = array();
+    foreach ($coverage['batches'] as $index => $batch) {
+        if (!is_array($batch) || !artexseo_bridge_keys($batch, array('number','routes','evidence_sha256','visual_qa_id')) ||
+            $batch['number'] !== $index + 1 || $batch['routes'] !== $groups[$index] ||
+            !artexseo_bridge_hash($batch['evidence_sha256']) || isset($hashes[$batch['evidence_sha256']]) ||
+            !artexseo_bridge_uuid($batch['visual_qa_id']) || $batch['visual_qa_id'] === '00000000-0000-0000-0000-000000000000' ||
+            $batch['visual_qa_id'] === $code_qa || isset($reviews[$batch['visual_qa_id']])) {
+            return false;
+        }
+        $hashes[$batch['evidence_sha256']] = true;
+        $reviews[$batch['visual_qa_id']] = true;
+    }
+    return true;
+}
+
+function artexseo_template_deployment_evidence(mixed $proof, string $check, int $expires, bool $restore): bool {
     if (!is_array($proof) || !artexseo_bridge_keys($proof, array('code_qa_id','visual_qa_id','checks','affected_routes','preview'),
-        array('impact_manifest_sha256')) ||
+        array('impact_manifest_sha256','batch_evidence')) ||
         (array_key_exists('impact_manifest_sha256', $proof) && !artexseo_bridge_hash($proof['impact_manifest_sha256'])) ||
         !artexseo_bridge_uuid($proof['code_qa_id']) || !artexseo_bridge_uuid($proof['visual_qa_id']) || $proof['code_qa_id'] === $proof['visual_qa_id'] ||
         !is_array($proof['checks']) || !array_is_list($proof['checks']) || count($proof['checks']) > 16 || !in_array($check, $proof['checks'], true) ||
         !is_array($proof['affected_routes']) || !array_is_list($proof['affected_routes']) || !$proof['affected_routes'] ||
-        count($proof['affected_routes']) > 12 || !is_array($proof['preview']) || !array_is_list($proof['preview']) ||
+        count($proof['affected_routes']) > ARTEXSEO_TEMPLATE_MAX_BATCHED_ROUTES || !is_array($proof['preview']) || !array_is_list($proof['preview']) ||
         count($proof['preview']) !== 2 * count($proof['affected_routes'])) {
         return false;
     }
@@ -40,6 +77,14 @@ function artexseo_template_deployment_evidence(mixed $proof, string $check): boo
             return false;
         }
         $routes[$route] = array();
+    }
+    if (array_key_exists('batch_evidence', $proof)) {
+        if (!artexseo_template_batch_evidence($proof['batch_evidence'], $proof['affected_routes'],
+            $proof['impact_manifest_sha256'] ?? '', $proof['code_qa_id'], $expires, $restore)) {
+            return false;
+        }
+    } elseif (count($proof['affected_routes']) > ARTEXSEO_TEMPLATE_BATCH_SIZE) {
+        return false;
     }
     foreach ($proof['preview'] as $preview) {
         if (!is_array($preview) || !artexseo_bridge_keys($preview, array('path','width','sha256')) || !is_string($preview['path']) ||
@@ -70,7 +115,8 @@ function artexseo_template_deployment_command(array $wire, string $operation, ar
         !artexseo_bridge_hash($wire['base_version']) || !artexseo_bridge_hash($wire['target_version']) ||
         !is_string($wire['patch']) || strlen($wire['patch']) > 1024 * 1024 || !artexseo_bridge_hash($wire['patch_sha256']) ||
         !hash_equals(hash('sha256', $wire['patch']), $wire['patch_sha256']) ||
-        !artexseo_template_deployment_evidence($wire['evidence'], $check) || $deadline === false || $deadline * 1000 < $expires ||
+        !artexseo_template_deployment_evidence($wire['evidence'], $check, $expires, isset($wire['parent_operation_id'])) ||
+        $deadline === false || $deadline * 1000 < $expires ||
         (array_key_exists('parent_operation_id', $wire) && (!artexseo_bridge_uuid($wire['parent_operation_id']) || $wire['parent_operation_id'] === $operation))) {
         throw new DomainException('template_deployment_scope');
     }
@@ -83,6 +129,7 @@ function artexseo_template_deployment_command(array $wire, string $operation, ar
 
 function artexseo_template_deployment_result(array $stored, int $status = 200): WP_REST_Response {
     unset($stored['private_restore'], $stored['theme'], $stored['theme_version'], $stored['policy_revision'], $stored['impact_manifest_sha256']);
+    unset($stored['batch_evidence_sha256']);
     return artexseo_bridge_uncached($stored, $status);
 }
 
@@ -296,6 +343,7 @@ function artexseo_template_deployment_execute(WP_REST_Request $request): WP_REST
         }
         $parent_id = $wire['parent_operation_id'] ?? '';
         $parent = null;
+        $batch_evidence = isset($wire['evidence']['batch_evidence']) ? hash('sha256', wp_json_encode($wire['evidence']['batch_evidence'])) : '';
         if ($parent_id !== '') {
             $prior = artexseo_bridge_row($db, $wpdb->prepare("SELECT result FROM $table WHERE execution_id=%s AND owner_id=%d FOR UPDATE", $parent_id, $user));
             $parent = !empty($prior['result']) ? json_decode($prior['result'], true, 48, JSON_THROW_ON_ERROR) : null;
@@ -304,6 +352,7 @@ function artexseo_template_deployment_execute(WP_REST_Request $request): WP_REST
                 $parent['task_id'] !== $wire['task_id'] || $parent['theme'] !== $wire['theme'] || $parent['theme_version'] !== $wire['theme_version'] ||
                 $parent['policy_revision'] !== $wire['policy_revision'] ||
                 ($parent['impact_manifest_sha256'] ?? '') !== ($wire['evidence']['impact_manifest_sha256'] ?? '') ||
+                ($parent['batch_evidence_sha256'] ?? '') !== $batch_evidence ||
                 $parent['after_version'] !== $wire['base_version'] || $parent['before_state_sha256'] !== $wire['target_version']) {
                 throw new DomainException('template_parent_changed');
             }
@@ -327,6 +376,9 @@ function artexseo_template_deployment_execute(WP_REST_Request $request): WP_REST
         }
         if (isset($wire['evidence']['impact_manifest_sha256'])) {
             $stored['impact_manifest_sha256'] = $wire['evidence']['impact_manifest_sha256'];
+        }
+        if ($batch_evidence !== '') {
+            $stored['batch_evidence_sha256'] = $batch_evidence;
         }
         if ($adapter === 'elementor_document') {
             $stored['resource_state'] = 'pending';

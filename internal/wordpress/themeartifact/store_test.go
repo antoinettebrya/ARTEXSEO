@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/wordpress/templateproof"
+	"github.com/google/uuid"
 )
 
 func TestStorePinsAuthorizedBytesAndReconcilesAtomicPointer(t *testing.T) {
@@ -63,6 +67,47 @@ func TestStorePinsAuthorizedBytesAndReconcilesAtomicPointer(t *testing.T) {
 	if err := directory.Authorize(siteACL, store.Key, now, directorySignature); !errors.Is(err, ErrIdentity) {
 		t.Fatalf("directory artifact accepted a replaced manifest: %v", err)
 	}
+	t.Run("shared artifact requires all route batches", func(t *testing.T) {
+		batched := directory
+		batched.Adapter = ClassicBatchedAdapter
+		batched.Evidence.Checks = nil
+		scope := siteACL
+		scope.Routes = []string{}
+		for index := 1; index <= 25; index++ {
+			route := fmt.Sprintf("/route-%02d/", index)
+			scope.Routes = append(scope.Routes, route)
+			check := artifact.Evidence.Checks[0]
+			check.Route = route
+			batched.Evidence.Checks = append(batched.Evidence.Checks, check)
+		}
+		coverage := templateproof.Coverage{Contract: templateproof.Contract, Candidate: batched.Target, ImpactManifest: batched.TemplateEvidence,
+			ValidUntilMS: batched.Expires.UnixMilli()}
+		batched.Evidence.BatchEvidence = &coverage
+		for first := 0; first < len(scope.Routes); first += templateproof.BatchSize {
+			last := min(first+templateproof.BatchSize, len(scope.Routes))
+			coverage.Batches = append(coverage.Batches, templateproof.Batch{Number: len(coverage.Batches) + 1,
+				Routes: scope.Routes[first:last], Hash: Digest([]byte(fmt.Sprint(first))), VisualQA: uuid.NewString()})
+		}
+		proof, err := batched.Sign(scope, store.Key, now)
+		if err != nil {
+			t.Fatalf("cannot sign complete 25-route artifact: %v", err)
+		}
+		if err := batched.Authorize(scope, store.Key, now, proof); err != nil {
+			t.Fatalf("worker rejected signed complete 25-route artifact: %v", err)
+		}
+		if err := batched.Authorize(siteACL, store.Key, now, proof); !errors.Is(err, ErrScope) {
+			t.Fatalf("artifact widened local worker ACL: %v", err)
+		}
+		coverage.Candidate = Digest([]byte("different candidate"))
+		if err := batched.Authorize(scope, store.Key, now, proof); !errors.Is(err, ErrIdentity) {
+			t.Fatalf("changed candidate accepted after signing: %v", err)
+		}
+		coverage.Candidate = batched.Target
+		coverage.Batches = coverage.Batches[:2]
+		if _, err := batched.Sign(scope, store.Key, now); !errors.Is(err, ErrIdentity) {
+			t.Fatalf("artifact missing last batch was signed: %v", err)
+		}
+	})
 	if _, err := store.Apply(artifact, Digest([]byte("wrong signature")), now); !errors.Is(err, ErrIdentity) {
 		t.Fatalf("unbound authorization was accepted: %v", err)
 	}

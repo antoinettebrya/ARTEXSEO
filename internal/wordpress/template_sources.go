@@ -15,6 +15,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/Autumn-27/artex/internal/wordpress/templateproof"
 	"github.com/google/uuid"
 )
 
@@ -80,14 +81,14 @@ type TemplateBuilderNode struct {
 
 func (i ReleaseIdentity) templateProof() ([]string, bool) {
 	if i.TemplateDiscovery == "" && i.TemplateRevision == "" {
-		return nil, len(i.TemplateAdapters) == 0 && i.TemplateDeployRevision == ""
+		return nil, len(i.TemplateAdapters) == 0 && i.TemplateDeployRevision == "" && i.TemplateBatchEvidence == ""
 	}
 	if i.TemplateDiscovery != TemplateDiscoveryContract || !ValidHash(i.TemplateRevision) {
 		return nil, false
 	}
 	proof := []string{i.TemplateDiscovery, i.TemplateRevision}
 	if len(i.TemplateAdapters) == 0 {
-		return proof, i.TemplateDeployRevision == ""
+		return proof, i.TemplateDeployRevision == "" && i.TemplateBatchEvidence == ""
 	}
 	if len(i.TemplateAdapters) > 2 || !ValidHash(i.TemplateDeployRevision) {
 		return nil, false
@@ -97,7 +98,15 @@ func (i ReleaseIdentity) templateProof() ([]string, bool) {
 			return nil, false
 		}
 	}
-	return append(proof, TemplateDeploymentContract, i.TemplateDeployRevision, strings.Join(i.TemplateAdapters, ",")), true
+	proof = append(proof, TemplateDeploymentContract, i.TemplateDeployRevision, strings.Join(i.TemplateAdapters, ","))
+	switch i.TemplateBatchEvidence {
+	case "":
+		return proof, true
+	case templateproof.Contract:
+		return append(proof, templateproof.Contract), true
+	default:
+		return nil, false
+	}
 }
 
 func ValidTemplateProbePath(path string) bool {

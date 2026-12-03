@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Autumn-27/artex/internal/wordpress/templateproof"
 	"github.com/google/uuid"
 )
 
@@ -66,12 +67,13 @@ type TemplateDeployment struct {
 }
 
 type TemplateDeploymentEvidence struct {
-	CodeQA         string                 `json:"code_qa_id"`
-	VisualQA       string                 `json:"visual_qa_id"`
-	Checks         []string               `json:"checks"`
-	AffectedRoutes []string               `json:"affected_routes"`
-	Preview        []TemplatePreviewProof `json:"preview"`
-	ImpactManifest string                 `json:"impact_manifest_sha256,omitempty"`
+	CodeQA         string                  `json:"code_qa_id"`
+	VisualQA       string                  `json:"visual_qa_id"`
+	Checks         []string                `json:"checks"`
+	AffectedRoutes []string                `json:"affected_routes"`
+	Preview        []TemplatePreviewProof  `json:"preview"`
+	ImpactManifest string                  `json:"impact_manifest_sha256,omitempty"`
+	BatchEvidence  *templateproof.Coverage `json:"batch_evidence,omitempty"`
 }
 
 type TemplatePreviewProof struct {
@@ -115,8 +117,16 @@ func validTemplateDeploymentAdapter(adapter string) bool {
 
 func (e TemplateDeploymentEvidence) valid() bool {
 	if !ValidID(e.CodeQA) || !ValidID(e.VisualQA) || e.CodeQA == e.VisualQA || len(e.Checks) < 1 || len(e.Checks) > 16 ||
-		len(e.AffectedRoutes) < 1 || len(e.AffectedRoutes) > 12 || len(e.Preview) != 2*len(e.AffectedRoutes) ||
+		len(e.AffectedRoutes) < 1 || len(e.AffectedRoutes) > templateproof.MaxRoutes || len(e.Preview) != 2*len(e.AffectedRoutes) ||
 		(e.ImpactManifest != "" && !ValidHash(e.ImpactManifest)) {
+		return false
+	}
+	if e.BatchEvidence == nil {
+		if len(e.AffectedRoutes) > templateproof.BatchSize {
+			return false
+		}
+	} else if !e.BatchEvidence.Valid(e.AffectedRoutes, e.ImpactManifest) ||
+		slices.ContainsFunc(e.BatchEvidence.Batches, func(batch templateproof.Batch) bool { return e.CodeQA == batch.VisualQA }) {
 		return false
 	}
 	for i, path := range e.AffectedRoutes {
@@ -149,7 +159,8 @@ func (c Connector) SendTemplateDeployment(ctx context.Context, command TemplateD
 		!ValidHash(command.Capability) || !ValidHash(command.BaseVersion) || !ValidHash(command.TargetVersion) ||
 		command.PatchHash != Hash([]byte(command.Patch)) || !json.Valid([]byte(command.Patch)) || !command.Evidence.valid() ||
 		(command.Parent != "" && (!ValidID(command.Parent) || command.Parent == command.OperationID)) ||
-		command.Theme == "" || command.ThemeVersion == "" || claim == "" || !expires.After(issued) || expires.After(command.Deadline) {
+		command.Theme == "" || command.ThemeVersion == "" || claim == "" || !expires.After(issued) || expires.After(command.Deadline) ||
+		(command.Parent == "" && command.Evidence.BatchEvidence != nil && command.Evidence.BatchEvidence.ValidUntilMS < expires.UnixMilli()) {
 		return notSent
 	}
 	raw, err := json.Marshal(command)

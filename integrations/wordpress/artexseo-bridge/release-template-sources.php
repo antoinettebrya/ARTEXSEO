@@ -28,6 +28,9 @@ function artexseo_template_proof(array $identity): array {
     if (isset($identity['template_deployment_adapters'])) {
         array_push($proof, ARTEXSEO_TEMPLATE_DEPLOY_CONTRACT, $identity['template_deployment_capability_version'],
             implode(',', $identity['template_deployment_adapters']));
+        if (isset($identity['template_batch_evidence_contract'])) {
+            $proof[] = $identity['template_batch_evidence_contract'];
+        }
     }
     return $proof;
 }

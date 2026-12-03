@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptrace"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/internal/wordpress/templateproof"
 	"github.com/google/uuid"
 )
 
@@ -66,4 +68,53 @@ func TestTemplateDeploymentTransportSeparatesRejectionAndUncertainSend(t *testin
 			}
 		})
 	}
+}
+
+func TestTemplateDeploymentChecksCompleteBatchEvidenceBeforeSend(t *testing.T) {
+	issued := time.Now().UTC()
+	expires := issued.Add(time.Second)
+	hash := Hash([]byte("{}"))
+	evidence := TemplateDeploymentEvidence{CodeQA: uuid.NewString(), VisualQA: uuid.NewString(), Checks: []string{"block_schema"},
+		ImpactManifest: Hash([]byte("impact"))}
+	for index := 1; index <= 25; index++ {
+		path := fmt.Sprintf("/route-%02d/", index)
+		evidence.AffectedRoutes = append(evidence.AffectedRoutes, path)
+		evidence.Preview = append(evidence.Preview, TemplatePreviewProof{path, 1440, hash}, TemplatePreviewProof{path, 412, hash})
+	}
+	coverage := templateproof.Coverage{Contract: templateproof.Contract, Candidate: hash, ImpactManifest: evidence.ImpactManifest,
+		ValidUntilMS: issued.Add(time.Minute).UnixMilli()}
+	for start := 0; start < len(evidence.AffectedRoutes); start += templateproof.BatchSize {
+		last := min(start+templateproof.BatchSize, len(evidence.AffectedRoutes))
+		coverage.Batches = append(coverage.Batches, templateproof.Batch{Number: len(coverage.Batches) + 1,
+			Routes: evidence.AffectedRoutes[start:last], Hash: Hash([]byte(fmt.Sprint(start))), VisualQA: uuid.NewString()})
+	}
+	sends := 0
+	credential := Credential{"fixture", strings.Repeat("p", 24), base64.StdEncoding.EncodeToString(make([]byte, 32))}
+	client, err := New("https://editor.example", "fixture", credential, testTransport(func(r *http.Request) (*http.Response, error) {
+		sends++
+		return nil, context.DeadlineExceeded
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := TemplateDeployment{Contract: TemplateDeploymentContract, Adapter: TemplateBlockAdapter, Site: "fixture", Remote: uuid.NewString(),
+		Task: uuid.NewString(), OperationID: uuid.NewString(), PolicyRevision: 1, Theme: "fixture", ThemeVersion: "1", Capability: hash,
+		BaseVersion: hash, TargetVersion: hash, Patch: "{}", PatchHash: hash, Deadline: issued.Add(time.Minute), Evidence: evidence}
+	check := func(wantSends int) {
+		t.Helper()
+		_ = client.SendTemplateDeployment(t.Context(), command, "test_claim", issued, expires)
+		if sends != wantSends {
+			t.Fatalf("WordPress sends = %d, want %d", sends, wantSends)
+		}
+	}
+	check(0) // Large legacy evidence has no batch authorization.
+	command.Evidence.BatchEvidence = &coverage
+	command.Evidence.Preview = evidence.Preview[:len(evidence.Preview)-1]
+	check(0)
+	command.Evidence.Preview = evidence.Preview
+	check(1)
+	coverage.ValidUntilMS = issued.UnixMilli()
+	check(1)
+	command.Parent = uuid.NewString()
+	check(2) // The Bridge verifies the original receipt before using historical evidence to restore.
 }

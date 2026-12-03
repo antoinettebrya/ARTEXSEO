@@ -54,6 +54,7 @@ type ReleaseIdentity struct {
 	TemplateRevision       string              `json:"template_capability_version,omitempty"`
 	TemplateAdapters       []string            `json:"template_deployment_adapters,omitempty"`
 	TemplateDeployRevision string              `json:"template_deployment_capability_version,omitempty"`
+	TemplateBatchEvidence  string              `json:"template_batch_evidence_contract,omitempty"`
 }
 
 func (c Connector) GetReleaseIdentity(ctx context.Context, enrolled Identity) (ReleaseIdentity, error) {
@@ -62,7 +63,8 @@ func (c Connector) GetReleaseIdentity(ctx context.Context, enrolled Identity) (R
 		ReleaseIdentity
 		Proof string `json:"proof"`
 	}
-	_, err := c.request(ctx, http.MethodGet, "/artexseo/v3/identity", url.Values{"challenge": {challenge}}, nil, &proof)
+	_, err := c.request(ctx, http.MethodGet, "/artexseo/v3/identity",
+		url.Values{"challenge": {challenge}, "template_batch_evidence": {"1"}}, nil, &proof)
 	if err != nil {
 		return ReleaseIdentity{}, err
 	}

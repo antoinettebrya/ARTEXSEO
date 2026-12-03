@@ -61,6 +61,44 @@ if (!in_array('block_theme', $identity['template_deployment_adapters'] ?? array(
     WP_CLI::error('Block deployment capability fingerprint was missing or broke legacy compatibility');
 }
 
+if ($case === 'directory') {
+    $routes = array_map(static fn ($number) => sprintf('/shared-%02d/', $number), range(1, 25));
+    $expiry = (int) floor(microtime(true) * 1000) + 60000;
+    $manifest = hash('sha256', 'fixture manifest');
+    $proof = array('code_qa_id' => wp_generate_uuid4(), 'visual_qa_id' => wp_generate_uuid4(), 'checks' => array('block_schema'),
+        'affected_routes' => $routes, 'preview' => array(), 'impact_manifest_sha256' => $manifest);
+    foreach ($routes as $route) {
+        foreach (array(1440, 412) as $width) {
+            $proof['preview'][] = array('path' => $route, 'width' => $width, 'sha256' => hash('sha256', "$route:$width"));
+        }
+    }
+    $batches = array();
+    foreach (array_chunk($routes, 12) as $index => $batch) {
+        $batches[] = array('number' => $index + 1, 'routes' => $batch, 'evidence_sha256' => hash('sha256', implode("\n", $batch)),
+            'visual_qa_id' => wp_generate_uuid4());
+    }
+    if (artexseo_template_deployment_evidence($proof, 'block_schema', $expiry, false)) {
+        WP_CLI::error('Unbatched evidence expanded the legacy route limit');
+    }
+    $proof['batch_evidence'] = array('contract_version' => ARTEXSEO_TEMPLATE_BATCH_EVIDENCE_CONTRACT,
+        'candidate_sha256' => hash('sha256', 'fixture candidate'), 'impact_manifest_sha256' => $manifest,
+        'valid_until_ms' => $expiry, 'batches' => $batches);
+    if (!artexseo_template_deployment_evidence($proof, 'block_schema', $expiry, false) ||
+        artexseo_template_deployment_evidence($proof, 'block_schema', $expiry + 1, false) ||
+        !artexseo_template_deployment_evidence($proof, 'block_schema', $expiry + 1, true)) {
+        WP_CLI::error('Coverage or expiry for the 25-route batch evidence was not enforced');
+    }
+    $proof['batch_evidence']['batches'][2] = $batches[1];
+    if (artexseo_template_deployment_evidence($proof, 'block_schema', $expiry, false)) {
+        WP_CLI::error('Repeated batch replaced the final required route');
+    }
+    $proof['batch_evidence']['batches'] = $batches;
+    array_pop($proof['preview']);
+    if (artexseo_template_deployment_evidence($proof, 'block_schema', $expiry, false)) {
+        WP_CLI::error('Missing final viewport passed Bridge deployment evidence validation');
+    }
+}
+
 $without_permission = get_user_by('login', 'fixture-pilot');
 if (!$without_permission) {
     WP_CLI::error('Fixture account without deployment permission is missing');

@@ -126,6 +126,11 @@ function artexseo_release_identity_record(): array {
 
 function artexseo_release_identity(WP_REST_Request $request): WP_REST_Response|WP_Error {
     $identity = artexseo_release_identity_record();
+    // Negotiate the additive evidence contract without changing the capability
+    // fingerprint or the identity proof expected by an older ARTEX client.
+    if ($request->get_param('template_batch_evidence') === '1' && !empty($identity['template_deployment_adapters'])) {
+        $identity['template_batch_evidence_contract'] = ARTEXSEO_TEMPLATE_BATCH_EVIDENCE_CONTRACT;
+    }
     $challenge = $request->get_param('challenge');
     $secret = artexseo_bridge_secret();
     if ($identity['site_id'] === '' || $secret === '' || !artexseo_bridge_uuid($challenge) ||
