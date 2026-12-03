@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -257,33 +256,56 @@ func sharedThemeVisualModel(t *testing.T, pg *db.DB, frames int, calls *atomic.I
 		}
 		blocks := request.Messages[0].Content
 		var candidate, task string
-		var archivedFrames int
-		if err := pg.QueryRowContext(r.Context(), `SELECT c.candidate_sha256,c.task_id,
-(SELECT count(*) FROM seo.template_preview_frames f WHERE (f.site_id,f.task_id,f.revision)=(c.site_id,c.task_id,c.revision))
-FROM seo.template_candidates c WHERE c.site_id=$1 ORDER BY c.created_at DESC LIMIT 1`, wpFixtureSite).
-			Scan(&candidate, &task, &archivedFrames); err != nil || !strings.Contains(blocks[0].Text, candidate) ||
-			frames != 0 && frames != archivedFrames || len(blocks) != 1+2*archivedFrames {
+		var revision int
+		if err := pg.QueryRowContext(r.Context(), `SELECT candidate_sha256,task_id,revision
+FROM seo.template_candidates WHERE site_id=$1 ORDER BY created_at DESC LIMIT 1`, wpFixtureSite).
+			Scan(&candidate, &task, &revision); err != nil || !strings.Contains(blocks[0].Text, candidate) {
 			t.Errorf("visual request candidate proof: %v", err)
 			http.Error(w, "candidate", http.StatusBadRequest)
 			return
 		}
-		var seen []string
+		type archivedFrame struct {
+			width int
+			hash  string
+		}
+		expected := make(map[string]archivedFrame)
+		rows, err := pg.QueryContext(r.Context(), `SELECT route,width,sha256 FROM seo.template_preview_frames
+WHERE (site_id,task_id,revision)=($1,$2,$3)`, wpFixtureSite, task, revision)
+		if err != nil {
+			t.Errorf("visual request frame archive: %v", err)
+			http.Error(w, "frame", http.StatusBadRequest)
+			return
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var route string
+			var frame archivedFrame
+			if err := rows.Scan(&route, &frame.width, &frame.hash); err != nil {
+				t.Errorf("visual request frame archive: %v", err)
+				http.Error(w, "frame", http.StatusBadRequest)
+				return
+			}
+			expected[fmt.Sprintf("%s · %d px", route, frame.width)] = frame
+		}
+		if err := rows.Err(); err != nil || frames != 0 && frames != len(expected) || len(blocks) != 1+2*len(expected) {
+			t.Errorf("visual request frame count: archived=%d requested=%d err=%v", len(expected), len(blocks)/2, err)
+			http.Error(w, "frame", http.StatusBadRequest)
+			return
+		}
 		for i := 1; i < len(blocks); i += 2 {
 			encoded, ok := strings.CutPrefix(blocks[i+1].ImageURL.URL, "data:image/webp;base64,")
 			raw, err := base64.StdEncoding.DecodeString(encoded)
 			cfg, _, imgErr := image.DecodeConfig(bytes.NewReader(raw))
-			var route string
-			var width int
-			dbErr := pg.QueryRowContext(r.Context(), `SELECT route,width FROM seo.template_preview_frames
-WHERE site_id=$1 AND task_id=$2 AND sha256=$3`, wpFixtureSite, task, wordpress.Hash(raw)).Scan(&route, &width)
-			label := fmt.Sprintf("%s · %d px", route, width)
-			if !ok || err != nil || imgErr != nil || dbErr != nil || cfg.Width != width ||
-				!strings.Contains(blocks[i].Text, label) || slices.Contains(seen, label) {
-				t.Errorf("visual request mislabeled or substituted a sanitized frame: label=%s err=%v image=%v archive=%v", label, err, imgErr, dbErr)
+			label, prefix := strings.CutPrefix(blocks[i].Text, fmt.Sprintf("截图 %d（", (i+1)/2))
+			label, suffix := strings.CutSuffix(label, "）")
+			frame, found := expected[label]
+			if !ok || err != nil || imgErr != nil || !prefix || !suffix || !found ||
+				cfg.Width != frame.width || wordpress.Hash(raw) != frame.hash {
+				t.Errorf("visual request mislabeled or substituted a sanitized frame: label=%s width=%d err=%v image=%v", label, cfg.Width, err, imgErr)
 				http.Error(w, "frame", http.StatusBadRequest)
 				return
 			}
-			seen = append(seen, label)
+			delete(expected, label)
 		}
 		calls.Add(1)
 		verdict, _ := json.Marshal(map[string]string{"status": "passed", "reason": "桌面与移动预览均清晰", "candidate_sha256": candidate})
