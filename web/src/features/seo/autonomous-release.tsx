@@ -10,6 +10,7 @@ import { t } from "@/i18n";
 import { http } from "@/lib/api";
 import { setVisibleInterval } from "@/lib/polling";
 
+import { CreateRouteFields, type SEOCreateRule } from "./create-route-fields";
 import { Notice } from "./records";
 import { ImagePolicyFields, type SEOImagePolicy } from "./image-policy";
 import { sitePath, useSEORequest, type SEOSite } from "./session";
@@ -18,6 +19,8 @@ type ReleaseSettings = {
   auto_publish_enabled: boolean;
   allowed_post_types: string[];
   allowed_paths: string[];
+  create_rules?: SEOCreateRule[];
+  create_permalink?: string;
   allowed_actions: string[];
   allowed_statuses: string[];
   max_daily_publishes: number;
@@ -131,6 +134,8 @@ function ReleasePolicyForm({ policy, paths, working, onSave }: {
     return { ...policy.settings, monitor_intervals_hours: policy.settings.monitor_intervals_hours ?? [] };
   });
   const updates = settings.allowed_actions.includes("update_published_post");
+  const creates = settings.allowed_actions.includes("publish_owned_draft");
+  const routes = settings.create_rules ?? [];
   const blocksAICost = settings.ai_cost_mode === "budget_limited";
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -138,6 +143,8 @@ function ReleasePolicyForm({ policy, paths, working, onSave }: {
       ...settings,
       rollback_if_unchanged: updates && settings.rollback_if_unchanged,
       auto_replan_enabled: updates && settings.auto_replan_enabled,
+      create_rules: creates && routes.length ? routes : undefined,
+      create_permalink: creates && routes.length ? settings.create_permalink?.trim() : undefined,
     });
   }
   return (
@@ -173,6 +180,15 @@ function ReleasePolicyForm({ policy, paths, working, onSave }: {
             ))}
           </div>
         </fieldset>
+        {creates && <div className="space-y-3">
+          <CreateRouteFields rules={routes} maximum={8}
+            onChange={(value) => setSettings({ ...settings, create_rules: value })} />
+          {routes.length > 0 && <label className="block max-w-xl space-y-1 text-sm">WordPress 固定链接模板
+            <Input required maxLength={161} value={settings.create_permalink ?? ""} placeholder="/guides/%postname%/"
+              onChange={(event) => setSettings({ ...settings, create_permalink: event.target.value })} />
+            <span className="block text-muted-foreground text-xs">使用 WordPress 已配置并由 Bridge 验证的模板。</span>
+          </label>}
+        </div>}
         <label className="flex flex-wrap items-center gap-2 text-sm">AI 运行模式
           <select className="h-9 rounded-md border bg-background px-2" value={settings.ai_cost_mode ?? "quality_completion"}
             onChange={(event) => {

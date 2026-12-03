@@ -14,16 +14,16 @@ import { type ConsoleRow, Notice, SEOCollection } from "./records";
 import { AutonomousContent } from "./autonomous-content";
 import { AutonomousRelease } from "./autonomous-release";
 import { MCPPanel, RegistryPanel } from "./registry";
+import { SEODataSync } from "./search-sources";
 import { useSEO, useSEORequest, sitePath } from "./session";
 import { GoalForm, SEOSitesPanel, SEOTasksPanel } from "./tasks";
+import { SEOGrowthPolicy, SEOTopicFindings } from "./topics";
 import { WordPressApprovals, WordPressAssetsSlot, WordPressExecutions } from "./wordpress";
 
 const siteCollections: Record<string, string> = {
-  findings: "findings",
   traffic: "traffic",
   commands: "commands",
   "llm-records": "models",
-  sync: "sync",
   workspace: "workspace",
   approvals: "approvals",
   "asset-intercept": "cms",
@@ -75,7 +75,9 @@ export function SEOPage({ children }: { children: ReactNode }) {
       return <GoalForm key={site.id} site={site} enabled={data.shared_tasks_enabled} member={data.member} />;
     if (id === "tasks") return <SEOTasksPanel key={site.id} site={site} detail={root !== path} />;
     if (id === "mcp") return <MCPPanel key={site.id} site={site} />;
-    if (id === "intercept") return <SitePolicy />;
+    if (id === "intercept") return <><SitePolicy /><SEOGrowthPolicy key={site.id} site={site} /></>;
+    if (id === "sync") return <SEODataSync key={site.id} site={site} />;
+    if (id === "findings") return <><SEOTopicFindings key={site.id} site={site} /><SEOCollection kind="findings" /></>;
     if (id === "workspace") return <><AutonomousContent key={site.id} site={site} /><AutonomousRelease key={site.id} site={site} /><SEOCollection kind="workspace" /><WordPressApprovals key={site.id} site={site.id} /></>;
     if (id === "approvals") return <WordPressApprovals key={site.id} site={site.id} />;
     if (id === "commands") return <><SEOCollection kind="commands" /><WordPressExecutions key={site.id} site={site.id} /></>;

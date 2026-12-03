@@ -110,3 +110,7 @@ export function SEOSiteSwitcher() {
 export function sitePath(id: string) {
   return seoPath + "/sites/" + encodeURIComponent(id);
 }
+
+export function seoTaskHref(site: string, task: string) {
+  return "/function/tasks/detail?" + new URLSearchParams({ site, id: task });
+}
