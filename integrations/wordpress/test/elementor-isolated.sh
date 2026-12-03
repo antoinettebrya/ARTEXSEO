@@ -15,13 +15,14 @@ readonly elementor_digest='e767e637b89254293a219d4a3e3f2db0140e392de18b027df1585
 readonly package="$fixture/elementor.4.4.2.zip"
 passed=0
 failed=0
+skipped=0
 finish() {
   local status="$?"
   if [ "$status" -ne 0 ] && [ "$failed" -eq 0 ]; then
     failed=1
     printf '%s\n' 'FAIL Elementor_fixture'
   fi
-  printf 'Elementor checks: PASS=%d FAIL=%d SKIPPED=0\n' "$passed" "$failed"
+  printf 'Elementor checks: PASS=%d FAIL=%d SKIPPED=%d\n' "$passed" "$failed" "$skipped"
   trap - EXIT
   exit "$status"
 }
@@ -42,7 +43,7 @@ download_elementor() {
   if [ -n "${ARTEX_WP_ELEMENTOR_ZIP:-}" ]; then
     cp "$ARTEX_WP_ELEMENTOR_ZIP" "$package" || return
   else
-    curl -fLsS --retry 2 --max-time 60 https://downloads.wordpress.org/plugin/elementor.4.4.2.zip -o "$package" || return
+    curl -fLsS --retry 2 --retry-all-errors --max-time 60 https://downloads.wordpress.org/plugin/elementor.4.4.2.zip -o "$package" || return
   fi
   printf '%s  %s\n' "$elementor_digest" "$package" | shasum -a 256 -c - || return
   docker cp "$package" "$prefix-wp:/var/www/html/wp-content/elementor-fixture.zip" || return

@@ -41,7 +41,7 @@ if [ "$2" = --runtime-preview ]; then
   } > "$runtime_dir/preview.tmp"
   chmod 0700 "$runtime_dir/preview.tmp"
   mv "$runtime_dir/preview.tmp" "$runtime_dir/preview"
-  for _ in {1..360}; do
+  for _ in {1..600}; do
     if [ -e "$runtime_dir/finished" ]; then exit 0; fi
     sleep 1
   done
@@ -54,13 +54,21 @@ for _ in {1..90}; do
 done
 test -x "$runtime_dir/preview"
 check_elementor Elementor_runtime_baseline node "$renderer" baseline
-wp eval-file /var/www/html/wp-content/elementor-fixture.php unlock "$object"
-wp eval-file /var/www/html/wp-content/elementor-fixture.php runtime-fail-published "$object"
+{
+  printf '%s\n' '#!/bin/bash' 'set -euo pipefail'
+  printf 'export PATH=%q\n' "$PATH"
+  printf 'prefix=%q wp_cli_image=%q\n' "$prefix" "$wp_cli_image"
+  declare -f wp
+  printf '%s\n' 'wp "$@"'
+} > "$runtime_dir/target-wp-cli"
+chmod 0700 "$runtime_dir/target-wp-cli"
 run_elementor_shared_runtime() {
-  local status=0
+  local status=0 report_status=0
   go test -json -race -p 1 ./server -run '^TestSEOElementorSharedRecovery$' -count=1 \
     > "$runtime_dir/target-go.json" || status=$?
-  python3 integrations/wordpress/test/go-results.py "$runtime_dir/target-go.json" "$runtime_dir/target-go-results" "$status" elementor-runtime
+  python3 integrations/wordpress/test/go-results.py "$runtime_dir/target-go.json" "$runtime_dir/target-go-results" "$status" elementor-runtime || report_status=$?
+  skipped="$(awk '$1 == "SKIPPED" { count++ } END { print count+0 }' "$runtime_dir/target-go-results")" || return 1
+  return "$report_status"
 }
 check_elementor Elementor_shared_automatic_restore run_elementor_shared_runtime
 check_elementor Elementor_runtime_public_fault test "$(wp option get artexseo_fixture_elementor_runtime_public_fault)" = 1

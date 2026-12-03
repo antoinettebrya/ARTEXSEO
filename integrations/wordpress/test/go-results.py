@@ -113,11 +113,16 @@ if len(sys.argv) > 4 and sys.argv[4] == "template-sources":
 if len(sys.argv) > 4 and sys.argv[4] == "theme-artifact":
     required = {"TestWordPressThemeArtifactLifecycle", "TestWordPressThemeArtifactLifecycle/SharedRuntimePreviewVisualAndPublish"}
 
-if len(sys.argv) > 4 and sys.argv[4] == "shared-native-block-runtime":
-    required = {"TestWordPressNativeBlockSharedRuntime", "TestWordPressTemplateResponsivePublicProof"}
-
-if len(sys.argv) > 4 and sys.argv[4] == "elementor-runtime":
-    required = {"TestSEOElementorSharedRecovery"}
+if len(sys.argv) > 4 and sys.argv[4] in ("shared-native-block-runtime", "elementor-runtime"):
+    if sys.argv[4] == "shared-native-block-runtime":
+        runtime = "TestWordPressNativeBlockSharedRuntime"
+        required = {runtime, "TestWordPressTemplateResponsivePublicProof"}
+    else:
+        runtime = "TestSEOElementorSharedRecovery"
+        required = {runtime}
+    required.update(f"{runtime}/{scenario}" for scenario in (
+        "short_cache", "persistent_cache_lost_restore", "conflict", "revoked",
+    ))
 
 with report.open("a") as dest:
     def record(status, name):

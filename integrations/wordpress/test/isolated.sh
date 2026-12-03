@@ -173,7 +173,7 @@ verify_legacy_rest
 export ARTEX_WP_FIXTURE_COMMAND="$fixture/command.json"
 export ARTEX_WP_FIXTURE_REQUIRED=1
 export ARTEX_TEST_REQUIRE_POSTGRES=1
-if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(ThemeArtifactLifecycle|NativeBlockSharedRuntime|R504|R603(Media|ImageWorkflow)|R604(CreateRoutes|TopicWorkflow|Managed(Bridge|Workflow)|TemplateSources|ElementorDeployment))$' > "$fixture/go-tests.json"; then
+if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(ThemeArtifactLifecycle|NativeBlockSharedRuntime|TemplateResponsivePublicProof|R504|R603(Media|ImageWorkflow)|R604(CreateRoutes|TopicWorkflow|Managed(Bridge|Workflow)|TemplateSources|ElementorDeployment))$' > "$fixture/go-tests.json"; then
   go_result=0
 else
   go_result=$?
@@ -187,7 +187,7 @@ check V2_generated_request python3 integrations/wordpress/test/schema.py --schem
 install_release_test_plugin() {
   local package="$1" digest="$2"
   local zip="$fixture/$package.zip" remote="/var/www/html/wp-content/$package.zip"
-  curl --fail --silent --show-error --location --retry 3 --max-time 40 \
+  curl --fail --silent --show-error --location --retry 3 --retry-all-errors --max-time 40 \
     "https://downloads.wordpress.org/plugin/$package.zip" --output "$zip" || return
   test "$(openssl dgst -sha256 -r "$zip" | cut -d ' ' -f1)" = "$digest" || return 1
   docker cp "$zip" "$prefix-wp:$remote" || return

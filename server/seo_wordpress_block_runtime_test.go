@@ -1,16 +1,19 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,6 +30,12 @@ func TestWordPressNativeBlockSharedRuntime(t *testing.T) {
 	if os.Getenv("ARTEX_WP_FIXTURE_NATIVE_BLOCK_RUNTIME_REQUIRED") != "1" {
 		t.Skip("requires native block fixture")
 	}
+	for _, scenario := range []string{"short_cache", "persistent_cache_lost_restore", "conflict", "revoked"} {
+		t.Run(scenario, func(t *testing.T) { testNativeBlockSharedRuntime(t, scenario) })
+	}
+}
+
+func testNativeBlockSharedRuntime(t *testing.T, scenario string) {
 	ctx := t.Context()
 	page := "/"
 	site := db.SEOSite{ID: wpFixtureSite, Name: "共享区块模板验收", Origin: wpFixtureOrigin, Pages: []string{page}, Language: "zh-cn"}
@@ -35,10 +44,21 @@ func TestWordPressNativeBlockSharedRuntime(t *testing.T) {
 	if original == candidate {
 		t.Fatal("fixture raw template was empty or missing heading")
 	}
+	candidate = strings.Replace(candidate, `wp:group {"tagName":"main"}`, `wp:group {"tagName":"main","className":"artex-block-approved"}`, 1)
+	candidate = strings.Replace(candidate, `<main class="wp-block-group">`, `<main class="wp-block-group artex-block-approved">`, 1)
 	f := newSEOImageWorkflowTestForSite(t, seoImageWorkflowCase{}, site, page)
 	wp := newWPFixture(t)
 	wpScope := &wpReleaseFixtureTransport{base: wp.transport.base}
-	scope := &nativeRuntimeFixtureTransport{base: wp.transport.base}
+	dropOn, stale := int32(1), int32(1)
+	if scenario != "short_cache" {
+		dropOn, stale = 2, 100
+	}
+	scope := &nativeRuntimeFixtureTransport{base: wp.transport.base, dropOn: dropOn, stale: stale}
+	defer func() {
+		wpFixtureCLI(t, "eval", `$native = get_block_template('artex-runtime-block//front-page', 'wp_template');
+if ($native && $native->wp_id) { wp_update_post(array('ID' => $native->wp_id, 'post_status' => 'draft',
+    'post_name' => 'fixture-finished-' . $native->wp_id)); }`)
+	}()
 	f.s.seoWordPressTransport = scope
 	credential := wordpress.Credential{Login: "fixture-release", Signing: wp.credential.Signing, Password: strings.TrimSpace(string(wpFixtureFile(t, "ARTEX_WP_FIXTURE_RELEASE_PASSWORD")))}
 	armSEOReleaseFixture(t, f.s, site, f.owner, seoReleaseWorkflowFixture{transport: wpScope, credential: credential})
@@ -120,9 +140,11 @@ func TestWordPressNativeBlockSharedRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	disabled := db.SEOTemplateDiscoveryChange{Revision: 1}
-	scope.afterCommit = func(ctx context.Context) {
-		if err := savePolicy(ctx, disabled); err != nil {
-			t.Errorf("could not disable current write policy after real apply: %v", err)
+	if scenario == "short_cache" {
+		scope.afterCommit = func(ctx context.Context) {
+			if err := savePolicy(ctx, disabled); err != nil {
+				t.Errorf("could not disable current write policy after real apply: %v", err)
+			}
 		}
 	}
 	defer func() {
@@ -130,7 +152,7 @@ func TestWordPressNativeBlockSharedRuntime(t *testing.T) {
 			var stages, observations string
 			_ = f.pg.QueryRowContext(ctx, `SELECT COALESCE(jsonb_agg(jsonb_build_array(task.state,stage.stage_type,stage.state,stage.output_snapshot) ORDER BY stage.created_at),'[]'::jsonb)
 FROM seo.tasks task JOIN seo.task_stages stage ON (task.site_id,task.id)=(stage.site_id,stage.seo_task_id) WHERE task.site_id=$1`, site.ID).Scan(&stages)
-			_ = f.pg.QueryRowContext(ctx, `SELECT COALESCE(jsonb_agg(jsonb_build_array(path,status)),'[]'::jsonb) FROM seo.template_source_versions WHERE site_id=$1`, site.ID).Scan(&observations)
+			_ = f.pg.QueryRowContext(ctx, `SELECT COALESCE(jsonb_agg(jsonb_build_array(route,status,reason)),'[]'::jsonb) FROM seo.template_source_versions WHERE site_id=$1`, site.ID).Scan(&observations)
 			t.Logf("stage state: %.5000s; discovery: %s", stages, observations)
 			raw, _ := os.ReadFile(filepath.Join(staging, "native-preview.log"))
 			t.Logf("renderer: %.2000s", raw)
@@ -154,17 +176,66 @@ FROM seo.tasks task JOIN seo.task_stages stage ON (task.site_id,task.id)=(stage.
 		}
 		return err == nil
 	})
+	if scenario == "conflict" || scenario == "revoked" {
+		waitSEOAcceptanceFor(t, 40*time.Second, "native block public mismatch", func() bool {
+			var observed bool
+			if err := f.pg.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seo.template_native_readback_observations WHERE site_id=$1 AND result='mismatch')`, site.ID).Scan(&observed); err != nil {
+				t.Fatal(err)
+			}
+			return observed
+		})
+		if scenario == "conflict" {
+			wpFixtureCLI(t, "eval", `$native = get_block_template('artex-runtime-block//front-page', 'wp_template');
+wp_update_post(array('ID' => $native->wp_id, 'post_content' => wp_slash(str_replace('共享流程更新区块', '手动并发更新', $native->content))));`)
+		} else if err := savePolicy(ctx, disabled); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var task db.SEOSharedTask
-	waitSEOAcceptanceFor(t, 65*time.Second, "native template publication", func() bool {
+	waitSEOAcceptanceFor(t, 105*time.Second, "native template publication", func() bool {
 		task = f.status(taskID)
 		return task.State == "failed" || task.State == "completed"
 	})
+	if scenario == "conflict" || scenario == "revoked" {
+		reason := "template_release_conflict"
+		if scenario == "revoked" {
+			reason = "template_restore_authority_changed"
+		}
+		if task.State != "failed" || task.EndReason != reason || scope.posts.Load() != 1 {
+			t.Fatalf("native workflow: state=%s reason=%s POSTs=%d", task.State, task.EndReason, scope.posts.Load())
+		}
+		if scenario == "conflict" {
+			actual := wpFixtureCLI(t, "eval", "$native = get_block_template('artex-runtime-block//front-page', 'wp_template'); echo get_post_field('post_content', $native->wp_id, 'raw');")
+			if !strings.Contains(actual, "手动并发更新") {
+				t.Fatal("concurrent native block update was overwritten")
+			}
+		}
+		return
+	}
 	if task.State != "completed" || writer.Load() != 1 || reviewer.Load() != 1 || visual.Load() != 1 {
 		t.Fatalf("native workflow: state=%s reason=%s writer=%d reviewer=%d visual=%d", task.State, task.EndReason, writer.Load(), reviewer.Load(), visual.Load())
 	}
 	proof, exists, err := f.pg.SEOTemplatePreview(ctx, site.ID, taskID)
 	if err != nil || !exists || len(proof.Frames) != 2 {
 		t.Fatalf("wrong frozen block preview: %+v %v", proof, err)
+	}
+	var mismatches int
+	if err := f.pg.QueryRowContext(ctx, `SELECT count(*) FROM seo.template_native_readback_observations
+WHERE site_id=$1 AND result='mismatch'`, site.ID).Scan(&mismatches); err != nil {
+		t.Fatal(err)
+	}
+	if scenario == "persistent_cache_lost_restore" {
+		var settled, lost int
+		err := f.pg.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE state='restored' AND attempts=1),
+(SELECT count(*) FROM seo.template_dispatch_events WHERE site_id=$1 AND action='restore' AND state='delivery_unknown')
+FROM seo.template_dispatches WHERE (site_id,task_id)=($1,$2)`, site.ID, taskID).Scan(&settled, &lost)
+		if err != nil || settled != 2 || lost != 1 || mismatches != 3 || scope.posts.Load() != 2 ||
+			!f.s.verifyRestoredSEONativeBlockPublic(ctx, site.Origin, page, originalPublic) {
+			t.Fatalf("automatic block restoration: settled=%d lost=%d mismatches=%d POSTs=%d error=%v",
+				settled, lost, mismatches, scope.posts.Load(), err)
+		}
+		t.Logf("persistent HTTP 200 mismatch: %d observations, %d writes and original public render restored", mismatches, scope.posts.Load())
+		return
 	}
 	var operations, verified, unknown, version int
 	var operationID string
@@ -174,12 +245,17 @@ FROM seo.tasks task JOIN seo.task_stages stage ON (task.site_id,task.id)=(stage.
 	WHERE (r.site_id,r.task_id)=($1,$2)`, site.ID, taskID, wordpress.Hash([]byte(candidate))).Scan(&operations, &verified, &unknown, &version, &operationID)
 	lookedUp := scope.lastLookup.Load()
 	if err != nil || operations != 1 || verified != 1 || unknown != 1 || scope.lookups.Load() < 2 || version != 1 || scope.posts.Load() != 1 ||
-		scope.dropped.Load() != 1 || lookedUp == nil || *lookedUp != operationID || scope.sources.Load() == 0 {
+		scope.dropped.Load() != 2 || lookedUp == nil || *lookedUp != operationID || scope.sources.Load() == 0 || mismatches != 1 {
 		t.Fatalf("wrong native deployment count: operations=%d verified=%d unknown=%d target_version=%d POST=%d dropped=%d receipts=%d source=%d: %v",
 			operations, verified, unknown, version, scope.posts.Load(), scope.dropped.Load(), scope.lookups.Load(), scope.sources.Load(), err)
 	}
 	frozenPublic, err := f.pg.SEONativeTemplateOriginalPublic(ctx, site.ID, taskID, operationID)
-	if err != nil || frozenPublic[page] != originalPublic {
+	state := frozenPublic[page]
+	if err != nil || len(state.ComputedStyles) != 2 {
+		t.Fatalf("original viewport proof was not frozen: %+v %v", state, err)
+	}
+	state.ComputedStyles = nil
+	if !reflect.DeepEqual(state, originalPublic) {
 		t.Fatalf("original public render was not frozen under the persisted apply operation: %+v %v", frozenPublic, err)
 	}
 	public, err := wordpress.ProbePublicPage(ctx, site.Origin, page, scope)
@@ -201,14 +277,19 @@ type nativeRuntimeFixtureTransport struct {
 	dropped     atomic.Int32
 	lookups     atomic.Int32
 	lastLookup  atomic.Pointer[string]
+	original    atomic.Pointer[[]byte]
+	staleReads  atomic.Int32
+	dropOn      int32
+	stale       int32
 	afterCommit func(context.Context)
 }
 
 func (t *nativeRuntimeFixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	const deployments = "/wp-json/artexseo/v3/template-deployments"
 	post := r.Method == http.MethodPost && r.URL.Path == deployments
+	n := t.posts.Load()
 	if post {
-		t.posts.Add(1)
+		n = t.posts.Add(1)
 	}
 	if r.Method == http.MethodGet {
 		if r.URL.Path == "/wp-json/artexseo/v3/block-template-source" {
@@ -217,16 +298,35 @@ func (t *nativeRuntimeFixtureTransport) RoundTrip(r *http.Request) (*http.Respon
 		if id, ok := strings.CutPrefix(r.URL.Path, deployments+"/"); ok {
 			t.lastLookup.Store(&id)
 			// Force the next attempt through the Scheduler after policy revocation.
-			if t.lookups.Add(1) == 1 {
+			t.lookups.Add(1)
+			if n == t.dropOn && t.dropped.CompareAndSwap(1, 2) {
 				return nil, context.DeadlineExceeded
 			}
 		}
 	}
 	response, err := t.base.RoundTrip(r)
-	if post && err == nil && response.StatusCode >= 200 && response.StatusCode < 300 && t.dropped.CompareAndSwap(0, 1) {
+	if post && n == t.dropOn && err == nil && response.StatusCode >= 200 && response.StatusCode < 300 && t.dropped.CompareAndSwap(0, 1) {
 		response.Body.Close()
-		t.afterCommit(r.Context())
+		if t.afterCommit != nil {
+			t.afterCommit(r.Context())
+		}
 		return nil, context.DeadlineExceeded
+	}
+	if err == nil && response.StatusCode == http.StatusOK && r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "" {
+		if n == 0 {
+			content, err := io.ReadAll(response.Body)
+			response.Body.Close()
+			if err != nil {
+				return nil, err
+			}
+			t.original.Store(&content)
+			response.Body = io.NopCloser(bytes.NewReader(content))
+		} else if cached := t.original.Load(); n == 1 && cached != nil && t.staleReads.Add(1) <= t.stale {
+			response.Body.Close()
+			response.Header.Del("Content-Length")
+			response.ContentLength = int64(len(*cached))
+			response.Body = io.NopCloser(bytes.NewReader(*cached))
+		}
 	}
 	return response, err
 }

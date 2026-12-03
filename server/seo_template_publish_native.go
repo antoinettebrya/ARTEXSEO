@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -89,8 +88,25 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 	connection, err := tx.Connection(run.Connection)
 	active := tx.Site.Status == "active"
 	tx.Close()
+	if err != nil && !errors.Is(err, db.ErrSEOTaskNotFound) {
+		return db.SEOWorkflowOutput{}, err
+	}
 	if err != nil || connection.Revision != run.ConnectionRevision || connection.Status != "verified" {
-		return out("template_deployment_connection_unavailable", true, nil)
+		if apply != nil {
+			operation, action := apply, "apply"
+			if restore != nil {
+				operation, action = restore, "restore"
+			}
+			if err := ledger.RecordSEOTemplateDispatch(ctx, stage.SharedTaskID, stage.Intent, token, operation.OperationID, action, "authority_changed", "connection_authority_changed"); err != nil {
+				return db.SEOWorkflowOutput{}, err
+			}
+			if restore != nil {
+				if err := ledger.RecordSEOTemplateDispatch(ctx, stage.SharedTaskID, stage.Intent, token, apply.OperationID, "apply", "conflict", "restore_authority_changed"); err != nil {
+					return db.SEOWorkflowOutput{}, err
+				}
+			}
+		}
+		return out("template_deployment_authority_changed", false, nil)
 	}
 	// Reconciliation requires the existing credential, not successful new
 	// capability admission. A transient identity failure must not resend an op.
@@ -110,20 +126,13 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 		}
 		// The permit binds the complete Bridge capability revision, which already includes the template adapter revision.
 		var command wordpress.TemplateDeployment
-		var originalPublic map[string]db.SEONativeTemplatePublicProof
 		if block != nil {
-			originalPublic = make(map[string]db.SEONativeTemplatePublicProof, len(run.Policy.Routes))
 			for _, route := range run.Policy.Routes {
 				evidence, err := client.DiscoverActiveTemplate(ctx, identity, route)
 				source, found := db.FindSEOTemplateBlock(evidence, block.BlockID)
 				if err != nil || !found || evidence.Status != "resolved" || !nativeBlockSourceMatches(source, *block) {
 					return out("template_source_changed", false, map[string]string{"route": route})
 				}
-				before, ok := s.captureSEONativeBlockPublic(ctx, connection.Origin, route)
-				if !ok {
-					return out("template_source_recheck_pending", true, map[string]string{"route": route})
-				}
-				originalPublic[route] = before
 			}
 			command, err = s.seoBlockReleaseCommand(ctx, stage, prepared, proof, identity, connection)
 		} else {
@@ -131,6 +140,18 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 		}
 		if err != nil {
 			return out("template_artifact_unverified", false, nil)
+		}
+		originalPublic := make(map[string]db.SEONativeTemplatePublicProof, len(run.Policy.Routes))
+		for _, route := range run.Policy.Routes {
+			before, ok := s.captureSEONativeBlockPublic(ctx, connection.Origin, route)
+			if !ok {
+				return out("template_source_recheck_pending", true, map[string]string{"route": route})
+			}
+			before.ComputedStyles, ok = s.captureSEOTemplateComputedStyles(ctx, connection.Origin, route, proof, connection.Site)
+			if !ok {
+				return out("template_source_recheck_pending", true, map[string]string{"route": route})
+			}
+			originalPublic[route] = before
 		}
 		if err := ledger.PrepareSEONativeTemplateRelease(ctx, stage.SharedTaskID, stage.Intent, token, proof.Candidate, command, originalPublic); err != nil {
 			if errors.Is(err, db.ErrSEOReleaseAuthority) {
@@ -158,8 +179,6 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 		}
 		if action == "restore" {
 			switch value {
-			case "restored":
-				return ledger.RecordSEOTemplateDispatch(ctx, stage.SharedTaskID, stage.Intent, token, apply.OperationID, "apply", "restored", operation.OperationID)
 			case "rejected", "expired", "authority_changed", "conflict", "not_executed":
 				return ledger.RecordSEOTemplateDispatch(ctx, stage.SharedTaskID, stage.Intent, token, apply.OperationID, "apply", "conflict", "restore_"+value)
 			}
@@ -231,7 +250,9 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 				case wordpress.TemplateDeploymentRejected:
 					switch failure.Code {
 					case "artexseo_elementor_deployment_source_changed", "artexseo_elementor_deployment_target_changed",
-						"artexseo_block_template_version_changed", "artexseo_block_template_file_version_changed":
+						"artexseo_block_template_version_changed", "artexseo_block_template_file_version_changed",
+						"artexseo_block_template_missing", "artexseo_block_template_override_missing",
+						"artexseo_template_parent_changed", "artexseo_elementor_deployment_parent_changed":
 						if err := state("conflict", "template_source_changed"); err != nil {
 							return db.SEOWorkflowOutput{}, err
 						}
@@ -267,6 +288,12 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 		if err := record(operation.OperationID, "delivery_unknown", detail); err != nil {
 			return db.SEOWorkflowOutput{}, err
 		}
+		if errors.Is(err, wordpress.ErrAuth) {
+			if err := state("authority_changed", "receipt_read_authority_changed"); err != nil {
+				return db.SEOWorkflowOutput{}, err
+			}
+			return out("template_deployment_authority_changed", false, detail)
+		}
 		reason := detail["reason"]
 		if reason == "" {
 			reason = "receipt_unconfirmed"
@@ -274,58 +301,76 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 		if err := state("delivery_unknown", reason); err != nil {
 			return db.SEOWorkflowOutput{}, err
 		}
+		if restore != nil {
+			return out("template_restore_delivery_unknown", true, detail)
+		}
 		return out("template_delivery_unknown", true, detail)
+	}
+	observe := func(result, reason string) (db.SEONativeTemplateReadback, error) {
+		return ledger.RecordSEONativeTemplateReadback(ctx, stage.SharedTaskID, stage.Intent, token, operation.OperationID, result, reason)
+	}
+	conflict := func(reason string) (db.SEOWorkflowOutput, error) {
+		if _, err := observe("conflict", reason); err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		if err := record(operation.OperationID, "conflict", receipt); err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		if err := state("conflict", reason); err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		return out("template_release_conflict", false, receipt)
+	}
+	pending := func(status, reason string, observation db.SEONativeTemplateReadback) (db.SEOWorkflowOutput, error) {
+		if err := record(operation.OperationID, "readback_pending", receipt); err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		if err := state("readback_pending", reason); err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		return out(status, true, map[string]any{"receipt": receipt, "readback": observation})
 	}
 	if elementor != nil {
 		switch receipt.ResourceState {
 		case "superseded":
-			if err := record(operation.OperationID, "conflict", receipt); err != nil {
-				return db.SEOWorkflowOutput{}, err
-			}
-			if err := state("conflict", "resources_superseded"); err != nil {
-				return db.SEOWorkflowOutput{}, err
-			}
-			return out("template_release_conflict", false, receipt)
+			return conflict("resources_superseded")
 		case "complete":
 		default:
-			if err := record(operation.OperationID, "readback_pending", receipt); err != nil {
+			observation, err := observe("unavailable", "elementor_resources_pending")
+			if err != nil {
 				return db.SEOWorkflowOutput{}, err
 			}
-			if err := state("readback_pending", "elementor_resources_pending"); err != nil {
-				return db.SEOWorkflowOutput{}, err
-			}
-			return out("template_readback_pending", true, receipt)
+			return pending("template_readback_pending", observation.Reason, observation)
 		}
 	}
-	var originalBlockPublic map[string]db.SEONativeTemplatePublicProof
-	if restore != nil && block != nil {
-		originalBlockPublic, err = ledger.SEONativeTemplateOriginalPublic(ctx, stage.SiteID, stage.TaskID, apply.OperationID)
+	var originalPublic map[string]db.SEONativeTemplatePublicProof
+	if restore != nil {
+		originalPublic, err = ledger.SEONativeTemplateOriginalPublic(ctx, stage.SiteID, stage.TaskID, apply.OperationID)
 		if err != nil {
 			return db.SEOWorkflowOutput{}, err
 		}
 	}
-	verify := func(restoring bool) bool {
-		if block != nil {
-			return s.verifySEONativeBlockReadback(ctx, client, connection, *block, operation, proof, restoring, originalBlockPublic)
-		}
-		return s.verifySEONativeElementorReadback(ctx, client, connection, *elementor, *apply, operation, proof, restoring)
+	result, reason := s.checkSEONativeTemplateReadback(ctx, client, connection, run, *apply, operation, receipt, proof, originalPublic)
+	if result == "conflict" {
+		return conflict(reason)
 	}
-	if restore != nil {
-		if !verify(true) {
-			if err := state("readback_pending", "restore_public_unconfirmed"); err != nil {
+	observation, err := observe(result, reason)
+	if err != nil {
+		return db.SEOWorkflowOutput{}, err
+	}
+	if result == "authority_changed" {
+		if err := state("authority_changed", reason); err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		return out("template_deployment_authority_changed", false, receipt)
+	}
+	if result == "verified" {
+		if restore != nil {
+			if err := ledger.CompleteSEONativeTemplateRestore(ctx, stage.SharedTaskID, stage.Intent, token, apply.OperationID, receipt); err != nil {
 				return db.SEOWorkflowOutput{}, err
 			}
-			return out("template_restore_readback_pending", true, receipt)
+			return out("template_release_restored", false, receipt)
 		}
-		if err := record(operation.OperationID, "restored", receipt); err != nil {
-			return db.SEOWorkflowOutput{}, err
-		}
-		if err := state("restored", "native_and_public_readback_verified"); err != nil {
-			return db.SEOWorkflowOutput{}, err
-		}
-		return out("template_release_restored", false, receipt)
-	}
-	if verify(false) {
 		if err := record(operation.OperationID, "verified", receipt); err != nil {
 			return db.SEOWorkflowOutput{}, err
 		}
@@ -334,18 +379,31 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 		}
 		return out("template_release_verified", false, receipt)
 	}
-	if active && pilot.matches(connection) && s.nativeTemplatePublicFailure(ctx, connection.Origin, operation.Evidence.AffectedRoutes) {
-		_, identity, err := s.releaseClient(ctx, connection)
-		if err != nil || identity.Revision != pilot.Capability || identity.Revision != apply.Capability ||
-			!wordpress.ValidHash(identity.TemplateDeployRevision) {
-			return out("template_restore_readback_pending", true, receipt)
+	if restore != nil {
+		if result == "mismatch" && observation.PersistentMismatch() {
+			if err := state("conflict", "restored_native_public_mismatch"); err != nil {
+				return db.SEOWorkflowOutput{}, err
+			}
+			return out("template_restore_public_mismatch", false, receipt)
+		}
+		return pending("template_restore_readback_pending", reason, observation)
+	}
+	if result == "mismatch" && observation.PersistentMismatch() {
+		authorityChanged := func() (db.SEOWorkflowOutput, error) {
+			if err := state("authority_changed", "conditional_restore_authority_changed"); err != nil {
+				return db.SEOWorkflowOutput{}, err
+			}
+			return out("template_restore_authority_changed", false, receipt)
+		}
+		if !active || !pilot.matches(connection) || pilot.Capability != apply.Capability {
+			return authorityChanged()
 		}
 		restoreID, deadline := uuid.NewString(), time.Now().UTC().Add(90*time.Second)
 		var rollback wordpress.TemplateDeployment
 		if block != nil {
 			var target wordpress.BlockTemplatePatch
 			if json.Unmarshal(receipt.Target, &target) != nil || target.PostID <= 0 || target.BlockID != block.BlockID || target.Kind != block.Kind {
-				return out("template_release_conflict", false, receipt)
+				return conflict("receipt_target_changed")
 			}
 			patch, err := json.Marshal(wordpress.BlockTemplatePatch{Kind: block.Kind, BlockID: block.BlockID, PostID: target.PostID, SourceHash: receipt.AfterState})
 			if err != nil {
@@ -358,27 +416,18 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 		} else {
 			rollback, err = wordpress.BuildElementorRestoreCommand(*apply, receipt, elementorTarget(*elementor, run.Policy.Routes[0]), restoreID, deadline)
 			if err != nil {
-				return out("template_release_conflict", false, receipt)
+				return conflict("receipt_target_changed")
 			}
 		}
 		if err := ledger.PrepareSEONativeTemplateRelease(ctx, stage.SharedTaskID, stage.Intent, token, proof.Candidate, rollback, nil); err != nil {
 			if errors.Is(err, db.ErrSEOReleaseAuthority) {
-				return out("template_restore_authority_changed", false, receipt)
+				return authorityChanged()
 			}
 			return db.SEOWorkflowOutput{}, err
 		}
-		if err := state("readback_pending", "conditional_restore_prepared"); err != nil {
-			return db.SEOWorkflowOutput{}, err
-		}
-		return out("template_restore_pending", true, map[string]string{"operation_id": rollback.OperationID})
+		return pending("template_restore_pending", "conditional_restore_prepared", observation)
 	}
-	if err := record(operation.OperationID, "readback_pending", receipt); err != nil {
-		return db.SEOWorkflowOutput{}, err
-	}
-	if err := state("readback_pending", "public_render_unconfirmed"); err != nil {
-		return db.SEOWorkflowOutput{}, err
-	}
-	return out("template_readback_pending", true, receipt)
+	return pending("template_readback_pending", reason, observation)
 }
 
 func (s *Server) nativeTemplateDispatchSource(ctx context.Context, client wordpress.Connector, identity wordpress.ReleaseIdentity,
@@ -502,58 +551,113 @@ func (s *Server) seoElementorReleaseCommand(ctx context.Context, stage db.SEOCla
 		Evidence: evidence, Deadline: time.Now().UTC().Add(90 * time.Second)}, nil
 }
 
-func (s *Server) verifySEONativeElementorReadback(ctx context.Context, client wordpress.Connector, connection db.SEOBridgeConnection,
-	doc wordpress.ElementorDocument, apply, op wordpress.TemplateDeployment, proof db.SEOTemplatePreviewProof, restoring bool) bool {
+func (s *Server) checkSEONativeTemplateReadback(ctx context.Context, client wordpress.Connector, connection db.SEOBridgeConnection,
+	run *db.SEOTemplateImplementationRun, apply, op wordpress.TemplateDeployment, receipt wordpress.TemplateDeploymentReceipt,
+	proof db.SEOTemplatePreviewProof, original map[string]db.SEONativeTemplatePublicProof) (string, string) {
 	id, err := client.GetReleaseIdentity(ctx, connection.Profile.Identity)
-	if err != nil || id.Revision != op.Capability || !wordpress.ValidHash(id.TemplateDeployRevision) || len(op.Evidence.AffectedRoutes) != 1 {
-		return false
+	if errors.Is(err, wordpress.ErrAuth) {
+		return "authority_changed", "native_read_authority_changed"
 	}
-	path := op.Evidence.AffectedRoutes[0]
-	live, err := client.ReadElementorDocument(ctx, id, elementorTarget(doc, path))
-	if err != nil || live.SourceHash != op.TargetVersion || live.AuthorID != doc.AuthorID || live.URL != doc.URL {
-		return false
+	if err != nil {
+		return "unavailable", "native_identity_unavailable"
 	}
-	if !client.VerifyElementorPublicSlots(ctx, path, doc, apply, restoring) {
-		return false
+	if id.Revision != op.Capability || !wordpress.ValidHash(id.TemplateDeployRevision) {
+		return "authority_changed", "native_capability_changed"
 	}
-	if restoring {
-		return live.SourceHash == doc.SourceHash
-	}
-	return s.verifySEOTemplateRender(ctx, connection.Origin, op.Theme, path, proof, connection.Site)
-}
-
-func (s *Server) verifySEONativeBlockReadback(ctx context.Context, client wordpress.Connector, connection db.SEOBridgeConnection,
-	block wordpress.BlockTemplateSource, op wordpress.TemplateDeployment, proof db.SEOTemplatePreviewProof, restoring bool,
-	original map[string]db.SEONativeTemplatePublicProof) bool {
-	identity, err := client.GetReleaseIdentity(ctx, connection.Profile.Identity)
-	if err != nil || identity.Revision != op.Capability || !wordpress.ValidHash(identity.TemplateDeployRevision) {
-		return false
-	}
-	for _, route := range op.Evidence.AffectedRoutes {
-		native, err := client.DiscoverActiveTemplate(ctx, identity, route)
-		source, found := db.FindSEOTemplateBlock(native, block.BlockID)
-		if err != nil || !found || native.Status != "resolved" || native.Theme != block.Theme || source.Hash != op.TargetVersion {
-			return false
+	restoring := op.Parent != ""
+	if doc := run.Elementor; doc != nil {
+		route := op.Evidence.AffectedRoutes[0]
+		live, err := client.ReadElementorDocument(ctx, id, elementorTarget(*doc, route))
+		if errors.Is(err, wordpress.ErrConflict) ||
+			err == nil && (live.SourceHash != receipt.AfterVersion || live.AuthorID != doc.AuthorID || live.URL != doc.URL) {
+			return "conflict", "native_object_version_changed"
 		}
-		if restoring {
-			if source.Origin != block.Origin || !s.verifyRestoredSEONativeBlockPublic(ctx, connection.Origin, route, original[route]) {
-				return false
+		if err != nil {
+			return "unavailable", "native_object_unavailable"
+		}
+		// This separates a readable stale page from any transport or resource
+		// failure. During restoration use the original independent projection.
+		public := s.nativeTemplatePublicReadback(ctx, connection, op, route, proof, original[route])
+		if public == seoTemplatePublicMatched {
+			match, readable := client.CheckElementorPublicSlots(ctx, route, *doc, apply, restoring)
+			if !readable {
+				return "unavailable", "public_elementor_slots_unavailable"
 			}
-			continue
+			if !match {
+				return "mismatch", "public_elementor_slots_mismatch"
+			}
 		}
-		if !s.verifySEOTemplateRender(ctx, connection.Origin, op.Theme, route, proof, connection.Site) {
-			return false
+		return nativePublicObservation(public)
+	}
+	block := run.Block
+	var target wordpress.BlockTemplatePatch
+	if json.Unmarshal(receipt.Target, &target) != nil || target.PostID <= 0 || target.Kind != block.Kind || target.BlockID != block.BlockID {
+		return "conflict", "receipt_target_changed"
+	}
+	postID := target.PostID
+	if restoring {
+		postID = block.PostID
+	}
+	public := seoTemplatePublicMatched
+	for _, route := range op.Evidence.AffectedRoutes {
+		// A signed discovery read bypasses the ordinary public cache. Verify
+		// the exact native revision before assessing what visitors can see.
+		native, err := client.DiscoverActiveTemplate(ctx, id, route)
+		if err != nil || native.Status != "resolved" {
+			return "unavailable", "native_object_unavailable"
+		}
+		source, found := db.FindSEOTemplateBlock(native, block.BlockID)
+		if !found || native.Theme != block.Theme || source.Kind != block.Kind || source.Hash != op.TargetVersion ||
+			source.Revision != receipt.AfterVersion || source.PostID != postID || restoring && source.Origin != block.Origin {
+			return "conflict", "native_object_version_changed"
+		}
+		if _, err := client.ReadBlockTemplateSource(ctx, id, source); err != nil {
+			if errors.Is(err, wordpress.ErrConflict) {
+				return "conflict", "native_object_version_changed"
+			}
+			return "unavailable", "native_object_unavailable"
+		}
+		switch s.nativeTemplatePublicReadback(ctx, connection, op, route, proof, original[route]) {
+		case seoTemplatePublicUnavailable:
+			return "unavailable", "public_render_unavailable"
+		case seoTemplatePublicMismatch:
+			public = seoTemplatePublicMismatch
 		}
 	}
-	return true
+	return nativePublicObservation(public)
 }
 
-func (s *Server) nativeTemplatePublicFailure(ctx context.Context, origin string, routes []string) bool {
-	for _, route := range routes {
-		page, _ := wordpress.ProbePublicPage(ctx, origin, route, s.seoWordPressTransport)
-		if page.Status == http.StatusInternalServerError && sameSEOAssetPath(page.URL, origin, route) {
-			return true
-		}
+func (s *Server) nativeTemplatePublicReadback(ctx context.Context, connection db.SEOBridgeConnection, op wordpress.TemplateDeployment,
+	route string, proof db.SEOTemplatePreviewProof, original db.SEONativeTemplatePublicProof) seoTemplatePublicResult {
+	if op.Parent == "" {
+		return s.checkSEOTemplateRender(ctx, connection.Origin, op.Theme, route, proof, connection.Site)
 	}
-	return false
+	if !original.Valid() {
+		// Older Elementor operations reserved only the original native slots.
+		// Their existing restoration can still verify those exact slots.
+		if op.Adapter == wordpress.TemplateElementorAdapter {
+			return seoTemplatePublicMatched
+		}
+		return seoTemplatePublicUnavailable
+	}
+	actual, ok := s.captureSEONativeBlockPublic(ctx, connection.Origin, route)
+	if !ok {
+		return seoTemplatePublicUnavailable
+	}
+	if original.RenderHash != actual.RenderHash || original.NoIndex != actual.NoIndex ||
+		original.BodyHash != "" && original.BodyHash != actual.BodyHash {
+		return seoTemplatePublicMismatch
+	}
+	return s.checkSEOTemplateComputedStyles(ctx, connection.Origin, route, original.ComputedStyles, connection.Site)
+}
+
+func nativePublicObservation(public seoTemplatePublicResult) (string, string) {
+	switch public {
+	case seoTemplatePublicMatched:
+		return "verified", "native_and_public_readback_verified"
+	case seoTemplatePublicMismatch:
+		return "mismatch", "public_render_mismatch"
+	default:
+		return "unavailable", "public_render_unavailable"
+	}
 }

@@ -44,5 +44,5 @@ define('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_TARGETS', array(
     go_result=$?
   fi
   python3 integrations/wordpress/test/go-results.py "$fixture/shared-native-block-tests.json" "$results" "$go_result" shared-native-block-runtime
-  shared_block_runtime_expected=1
+  shared_block_runtime_expected=5
 fi

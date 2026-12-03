@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -63,6 +64,12 @@ func TestSEOElementorSharedRecovery(t *testing.T) {
 	if dir == "" {
 		t.Skip("requires integrations/wordpress/test/elementor-runtime.sh")
 	}
+	for _, scenario := range []string{"short_cache", "conflict", "revoked", "persistent_cache_lost_restore"} {
+		t.Run(scenario, func(t *testing.T) { testElementorSharedRecovery(t, dir, scenario) })
+	}
+}
+
+func testElementorSharedRecovery(t *testing.T, dir, scenario string) {
 	ctx := t.Context()
 	const route = "/native-elementor/"
 	object, err := strconv.ParseInt(os.Getenv("ARTEX_WP_ELEMENTOR_OBJECT"), 10, 64)
@@ -73,6 +80,19 @@ func TestSEOElementorSharedRecovery(t *testing.T) {
 	if _, err := os.Stat(runner); err != nil {
 		t.Fatal(err)
 	}
+	fixtureCLI := func(site, action string, args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, filepath.Join(dir, site+"-wp-cli"),
+			append([]string{"eval-file", "/var/www/html/wp-content/elementor-fixture.php", action, strconv.FormatInt(object, 10)}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("isolated %s %s: %s: %v", site, action, out, err)
+		}
+	}
+	for _, fixture := range []string{"target", "preview"} {
+		fixtureCLI(fixture, "runtime-set-heading")
+		fixtureCLI(fixture, "unlock")
+	}
+	fixtureCLI("target", "runtime-fail-published", scenario)
 	wp := newWPFixture(t)
 	site := db.SEOSite{ID: wpFixtureSite, Name: "原生 Elementor 验收", Origin: wpFixtureOrigin, Pages: []string{"/", route}, Language: "zh-cn"}
 	f := newSEOImageWorkflowTestForSite(t, seoImageWorkflowCase{}, site, route)
@@ -181,12 +201,16 @@ func TestSEOElementorSharedRecovery(t *testing.T) {
 			}
 		}
 	}()
-	scheduler := newScheduler(f.s)
-	scheduler.tick = 150 * time.Millisecond
-	run, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() { defer close(done); scheduler.Run(run) }()
-	defer func() { cancel(); <-done }()
+	startScheduler := func() func() {
+		scheduler := newScheduler(f.s)
+		scheduler.tick = 150 * time.Millisecond
+		run, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); scheduler.Run(run) }()
+		return func() { cancel(); <-done }
+	}
+	stop := startScheduler()
+	defer func() { stop() }()
 	var taskID string
 	waitSEOAcceptanceFor(t, 40*time.Second, "native Elementor Scheduler admission", func() bool {
 		err := f.pg.QueryRowContext(ctx, `SELECT task_id FROM seo.template_implementation_runs WHERE site_id=$1`, site.ID).Scan(&taskID)
@@ -195,11 +219,65 @@ func TestSEOElementorSharedRecovery(t *testing.T) {
 		}
 		return err == nil
 	})
+	waitSEOAcceptanceFor(t, 45*time.Second, "first stale HTTP 200 and durable retry", func() bool {
+		var waiting bool
+		err := f.pg.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seo.template_dispatches dispatch
+JOIN seo.template_native_readback_observations readback USING(site_id,operation_id)
+WHERE (dispatch.site_id,dispatch.task_id,dispatch.action)=($1,$2,'apply')
+AND dispatch.state='readback_pending' AND dispatch.next_at IS NOT NULL AND readback.result='mismatch')`, site.ID, taskID).Scan(&waiting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return waiting
+	})
+	stop()
+	if scenario == "conflict" {
+		fixtureCLI("target", "runtime-set-heading", "人工并发更改 Elementor")
+	}
+	if scenario == "revoked" {
+		tx, err := f.pg.BeginSEOBridge(ctx, site.ID, f.owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Close()
+		_, err = tx.SaveSEOTemplatePolicy(db.SEOBridgeMember{ID: f.owner, Role: "site_owner", Revision: 1}, db.SEOTemplateDiscoveryChange{Revision: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop = startScheduler()
 	var task db.SEOSharedTask
 	waitSEOAcceptanceFor(t, 75*time.Second, "native Elementor canary", func() bool {
 		task = f.status(taskID)
 		return task.State == "failed" || task.State == "completed"
 	})
+	if scenario == "conflict" || scenario == "revoked" {
+		reason := "template_release_conflict"
+		if scenario == "revoked" {
+			reason = "template_restore_authority_changed"
+		}
+		if task.State != "failed" || task.EndReason != reason || scope.sends.Load() != 1 {
+			t.Fatalf("state=%s reason=%s POSTs=%d", task.State, task.EndReason, scope.sends.Load())
+		}
+		if scenario == "conflict" {
+			live, err := client.ReadElementorDocument(ctx, identity, target)
+			var title string
+			for _, slot := range live.Slots {
+				if slot.Node == "caab002" && slot.Field == "title" {
+					if err := json.Unmarshal(slot.Value, &title); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err != nil || live.SourceHash == before.SourceHash || title != "人工并发更改 Elementor" {
+				t.Fatalf("concurrent Elementor change not preserved: title=%q hash=%s %v", title, live.SourceHash, err)
+			}
+		}
+		return
+	}
 	if task.State != "completed" || writer.Load() != 1 || review.Load() != 1 || visual.Load() != 1 {
 		t.Fatalf("state=%s reason=%s writer=%d code=%d visual=%d", task.State, task.EndReason, writer.Load(), review.Load(), visual.Load())
 	}
@@ -218,7 +296,19 @@ func TestSEOElementorSharedRecovery(t *testing.T) {
 		}
 		return op
 	}
-	apply, restored := loadOperation("apply"), loadOperation("restore")
+	apply := loadOperation("apply")
+	if scenario == "short_cache" {
+		var verified, restored, mismatches int
+		err := f.pg.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE state='verified' AND attempts=1),count(*) FILTER (WHERE action='restore'),
+(SELECT count(*) FROM seo.template_native_readback_observations WHERE (site_id,operation_id,result)=($1,$3,'mismatch'))
+FROM seo.template_dispatches WHERE (site_id,task_id)=($1,$2)`, site.ID, taskID, apply.OperationID).Scan(&verified, &restored, &mismatches)
+		if err != nil || verified != 1 || restored != 0 || mismatches != 1 || scope.sends.Load() != 1 ||
+			!client.VerifyElementorPublicSlots(ctx, route, before, apply, false) {
+			t.Fatalf("short cache: verified=%d restore=%d mismatches=%d POSTs=%d error=%v", verified, restored, mismatches, scope.sends.Load(), err)
+		}
+		return
+	}
+	restored := loadOperation("restore")
 	var restoredEvents, lostEvents int
 	err = f.pg.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE event='restored'), count(*) FILTER (WHERE event='delivery_unknown')
 FROM seo.template_native_release_events WHERE (site_id,operation_id)=($1,$2)`, site.ID, restored.OperationID).Scan(&restoredEvents, &lostEvents)
@@ -236,6 +326,12 @@ FROM seo.template_native_release_events WHERE (site_id,operation_id)=($1,$2)`, s
 		site.ID, taskID, restored.OperationID).Scan(&writes, &completed, &lostResponses)
 	if err != nil || writes != 2 || completed != 2 || lostResponses != 1 {
 		t.Fatalf("durable native recovery ledger: sends=%d terminal=%d lost responses=%d error=%v", writes, completed, lostResponses, err)
+	}
+	var mismatches int
+	err = f.pg.QueryRowContext(ctx, `SELECT count(*) FROM seo.template_native_readback_observations
+WHERE (site_id,operation_id,result)=($1,$2,'mismatch')`, site.ID, apply.OperationID).Scan(&mismatches)
+	if err != nil || mismatches != 3 {
+		t.Fatalf("persistent HTTP 200 observations did not survive restarting Scheduler: %d, %v", mismatches, err)
 	}
 	verified, err := client.ReadElementorDocument(ctx, identity, target)
 	if err != nil || verified.SourceHash != before.SourceHash || verified.AuthorID != before.AuthorID || verified.URL != before.URL ||

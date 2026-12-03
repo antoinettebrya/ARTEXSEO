@@ -42,6 +42,14 @@ func retrySEOHostStage(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow, old
 	}
 	delays := [...]int{5, 20, 60, 180, 300}
 	delay := delays[min(old.Revision-1, len(delays)-1)]
+	if old.Type == SEOTemplatePublishStage && out.Error == "template_restore_pending" {
+		// A newly reserved conditional restore has a short send permit. Its
+		// scheduling delay must not inherit time spent verifying the apply.
+		delay = delays[0]
+	}
+	if old.Type == SEOTemplatePublishStage && out.Error == "template_restore_delivery_unknown" {
+		delay = min(delay, delays[1])
+	}
 	var details struct{ Reason string }
 	_ = json.Unmarshal(out.Result, &details)
 	if details.Reason == "" {

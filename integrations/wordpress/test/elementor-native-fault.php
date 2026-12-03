@@ -37,11 +37,29 @@ add_action('template_redirect', static function (): void {
         return;
     }
     $current = artexseo_elementor_snapshot($fault['object'])['snapshot']['source_hash'];
-    if (!hash_equals($fault['original'], $current)) {
-        update_option('artexseo_fixture_elementor_runtime_public_fault', 1, false);
-        status_header(500);
-        nocache_headers();
-        echo 'Isolated public template render failure';
+    if (hash_equals($fault['original'], $current)) {
+        // Save a real original response. Native document and receipt reads
+        // continue reaching WordPress when this public response stays cached.
+        ob_start(static function (string $html): string {
+            if (http_response_code() === 200 && strlen($html) <= 512000 && str_contains($html, 'elementor-element-caab002')) {
+                update_option('artexseo_fixture_elementor_cached_public', $html, false);
+            }
+            return $html;
+        });
+        return;
+    }
+    if (($fault['short'] ?? false) && get_option('artexseo_fixture_elementor_runtime_public_fault')) {
+        return;
+    }
+    $cached = get_option('artexseo_fixture_elementor_cached_public');
+    if (!is_string($cached) || $cached === '') {
+        status_header(503);
         exit;
     }
+    update_option('artexseo_fixture_elementor_runtime_public_fault', 1, false);
+    status_header(200);
+    nocache_headers();
+    header('Content-Type: text/html; charset=UTF-8');
+    echo $cached;
+    exit;
 });

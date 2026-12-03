@@ -175,7 +175,27 @@ case 'runtime-render':
 case 'runtime-fail-published':
     $object_id = (int) $args[1];
     $source = artexseo_elementor_snapshot($object_id)['snapshot']['source_hash'];
-    update_option('artexseo_fixture_elementor_runtime_fault', array('object' => $object_id, 'original' => $source), false);
+    update_option('artexseo_fixture_elementor_runtime_fault', array('object' => $object_id, 'original' => $source,
+        'short' => ($args[2] ?? '') === 'short_cache'), false);
+    delete_option('artexseo_fixture_elementor_runtime_public_fault');
+    delete_option('artexseo_fixture_elementor_cached_public');
+    delete_option('artexseo_fixture_elementor_native_saves');
+    break;
+case 'runtime-set-heading':
+    $object_id = (int) $args[1];
+    $current = artexseo_elementor_snapshot($object_id);
+    $title = $args[2] ?? 'Original Heading';
+    foreach ($current['snapshot']['slots'] as $slot) {
+        if ($slot['node_id'] === 'caab002' && $slot['field'] === 'title' && $slot['value'] === $title) {
+            return;
+        }
+    }
+    $edits = array('contract_version' => ARTEXSEO_ELEMENTOR_EDITS, 'source_hash' => $current['snapshot']['source_hash'],
+        'changes' => array(array('node_id' => 'caab002', 'field' => 'title', 'value' => $title)));
+    $plan = artexseo_elementor_plan($current, $edits);
+    fixture_elementor_assert($current['document']->save(array('elements' => $plan['elements'])), 'fixture heading update failed');
+    fixture_elementor_assert(artexseo_elementor_snapshot($object_id)['snapshot']['source_hash'] === $plan['target_hash'],
+        'fixture reopened document disagreed with planned heading');
     break;
 case 'plan':
     fixture_elementor_preview((int) ($args[1] ?? 0));

@@ -45,9 +45,10 @@ func (d *DB) SEONativeTemplateReleaseRun(ctx context.Context, site, task string)
 }
 
 type SEONativeTemplatePublicProof struct {
-	RenderHash string `json:"render_sha256"`
-	BodyHash   string `json:"body_sha256,omitempty"`
-	NoIndex    bool   `json:"noindex"`
+	RenderHash     string                   `json:"render_sha256"`
+	BodyHash       string                   `json:"body_sha256,omitempty"`
+	NoIndex        bool                     `json:"noindex"`
+	ComputedStyles []SEOTemplateFrameDigest `json:"computed_frames,omitempty"`
 }
 
 func (p SEONativeTemplatePublicProof) Valid() bool {
@@ -111,9 +112,10 @@ AND result.record->>'status'='passed'
 AND 3=(SELECT count(*) FROM public.llm_profiles p WHERE p.seo_revoked_at IS NULL AND p.id IN (
  NULLIF(c.record#>>'{writer_profile,profile_id}','')::bigint,
  NULLIF(review.record#>>'{reviewer_profile,profile_id}','')::bigint,
- NULLIF(visual.profile->>'profile_id','')::bigint)) AND preview.created_at>clock_timestamp()-interval '20 minutes'
+ NULLIF(visual.profile->>'profile_id','')::bigint))
+AND ($4 OR preview.created_at>clock_timestamp()-interval '20 minutes')
 AND c.revision=(SELECT max(x.revision) FROM seo.template_candidates x WHERE (x.site_id,x.task_id)=(c.site_id,c.task_id))`,
-		task.site, task.task, candidate).Scan(&revision, &expected, &previewNative)
+		task.site, task.task, candidate, op.Parent != "").Scan(&revision, &expected, &previewNative)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSEOReleaseAuthority
 	}
@@ -130,26 +132,45 @@ AND c.revision=(SELECT max(x.revision) FROM seo.template_candidates x WHERE (x.s
 		}
 	} else {
 		action = "restore"
-		var allowed bool
-		err := tx.q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seo.template_native_releases WHERE
-(site_id,task_id,action,operation_id)=($1,$2,'apply',$3))`, task.site, task.task, op.Parent).Scan(&allowed)
+		var command, evidence []byte
+		err := tx.q.QueryRowContext(ctx, `SELECT release.record,event.record FROM seo.template_native_releases release
+JOIN seo.template_dispatches dispatch USING(site_id,operation_id,action)
+JOIN seo.template_native_release_events event USING(site_id,operation_id)
+WHERE (release.site_id,release.task_id,release.action,release.operation_id)=($1,$2,'apply',$3)
+AND dispatch.state='readback_pending' AND dispatch.recover_until>clock_timestamp()
+AND event.event='readback_pending'`, task.site, task.task, op.Parent).Scan(&command, &evidence)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrSEOReleaseAuthority
+		}
 		if err != nil {
 			return err
 		}
+		var parent wordpress.TemplateDeployment
+		var receipt wordpress.TemplateDeploymentReceipt
 		before := sourceVersion
 		if run.Block != nil {
 			before = run.Block.RawHash
 		}
-		if !allowed || op.TargetVersion != before {
+		if json.Unmarshal(command, &parent) != nil || json.Unmarshal(evidence, &receipt) != nil ||
+			!receipt.Matches(parent) || op.BaseVersion != receipt.AfterVersion || op.TargetVersion != before {
 			return ErrSEOReleaseAuthority
 		}
 	}
-	if run.Block != nil && action == "apply" {
+	if action == "apply" {
 		if len(original) != len(op.Evidence.AffectedRoutes) {
 			return ErrSEOReleaseAuthority
 		}
 		for _, route := range op.Evidence.AffectedRoutes {
-			if !original[route].Valid() {
+			proof := original[route]
+			if !proof.Valid() || len(proof.ComputedStyles) != 0 && len(proof.ComputedStyles) != 2 {
+				return ErrSEOReleaseAuthority
+			}
+			for _, frame := range proof.ComputedStyles {
+				if frame.Route != route || frame.Width != 1440 && frame.Width != 412 || len(frame.ComputedStyles) == 0 {
+					return ErrSEOReleaseAuthority
+				}
+			}
+			if len(proof.ComputedStyles) == 2 && proof.ComputedStyles[0].Width == proof.ComputedStyles[1].Width {
 				return ErrSEOReleaseAuthority
 			}
 		}
@@ -188,6 +209,40 @@ func (d *DB) RecordSEONativeTemplateRelease(ctx context.Context, shared, intent 
 SELECT site_id,operation_id,$4,$5 FROM seo.template_native_releases WHERE (site_id,task_id,operation_id)=($1,$2,$3)
 ON CONFLICT DO NOTHING`, task.site, task.task, operation, event, raw)
 	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (d *DB) CompleteSEONativeTemplateRestore(ctx context.Context, shared, intent int64, token, parent string, receipt wordpress.TemplateDeploymentReceipt) error {
+	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)
+	if err != nil {
+		return err
+	}
+	defer tx.Close()
+	var body []byte
+	err = tx.q.QueryRowContext(ctx, `SELECT record FROM seo.template_native_releases
+WHERE (site_id,task_id,action,operation_id)=($1,$2,'restore',$3)`, task.site, task.task, receipt.OperationID).Scan(&body)
+	if err != nil {
+		return err
+	}
+	var restore wordpress.TemplateDeployment
+	if err := json.Unmarshal(body, &restore); err != nil {
+		return err
+	}
+	if restore.Parent == "" || restore.Parent != parent || !receipt.Matches(restore) {
+		return ErrSEOReleaseAuthority
+	}
+	body, err = json.Marshal(receipt)
+	if err != nil {
+		return err
+	}
+	_, err = tx.q.ExecContext(ctx, `INSERT INTO seo.template_native_release_events(site_id,operation_id,event,record)
+VALUES($1,$2,'restored',$3) ON CONFLICT DO NOTHING`, task.site, restore.OperationID, body)
+	if err != nil {
+		return err
+	}
+	if err := settleSEOTemplateRestore(tx, task, "native", parent, restore.OperationID); err != nil {
 		return err
 	}
 	return tx.Commit()
