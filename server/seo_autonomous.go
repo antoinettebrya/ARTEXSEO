@@ -34,7 +34,7 @@ func (s *Server) registerSEOAutonomous(mux *http.ServeMux) {
 func seoAutonomousRoute(pattern string) bool {
 	switch pattern {
 	case "GET " + seoPageCatalogRoute, "PUT " + seoPageCatalogRoute + "/policy",
-		"GET " + seoTemplateCatalogRoute, "PUT " + seoTemplateCatalogRoute + "/policy",
+		"GET " + seoTemplateCatalogRoute, "GET " + seoTemplatePreviewRoute, "PUT " + seoTemplateCatalogRoute + "/policy",
 		"GET " + autonomousRoute, "PUT " + autonomousRoute + "/policy", "POST " + autonomousRoute + "/tasks",
 		"GET " + autonomousRoute + "/releases", "PUT " + autonomousRoute + "/release-policy",
 		"POST " + autonomousRoute + "/releases/{release}/revoke", "POST " + autonomousRoute + "/releases/{release}/reconcile",

@@ -1,0 +1,63 @@
+const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
+const { chromium } = require("playwright");
+
+async function main() {
+  const [mode, label] = process.argv.slice(2);
+  const address = process.env.ARTEX_WP_FIXTURE_ADDR;
+  const origin = "https://wp.r4.test";
+  assert.match(address || "", /^127\.0\.0\.1:\d+$/);
+  assert.ok(["preview", "active"].includes(mode));
+  const browser = await chromium.launch({
+    executablePath: process.env.ARTEX_WP_CHROMIUM || undefined,
+    args: ["--no-sandbox", "--disable-background-networking", "--proxy-server=direct://",
+      "--host-resolver-rules=MAP wp.r4.test " + address],
+  });
+  try {
+    const evidence = [];
+    for (const route of ["/", "/artex-theme-article/"]) {
+      const result = { route };
+      for (const width of [1440, 412]) {
+        const context = await browser.newContext({
+          viewport: { width, height: 920 }, deviceScaleFactor: 1, ignoreHTTPSErrors: true,
+          extraHTTPHeaders: mode === "preview" ? { "X-Artex-Fixture-Theme-Preview": "isolated-preview" } : {},
+        });
+        try {
+          await context.route("**/*", (request) => new URL(request.request().url()).origin === origin ?
+            request.continue() : request.abort("blockedbyclient"));
+          const page = await context.newPage();
+          const response = await page.goto(origin + route, { waitUntil: "load" });
+          const source = response.headers()["x-artex-fixture-template-sha256"];
+          assert.equal(response?.status(), 200, `${mode} at ${route} (${width}px, template ${source || "unknown"})`);
+          assert.match(source || "", /^[0-9a-f]{64}$/);
+          assert.equal(result.actual_template_sha256 || source, source);
+          result.actual_template_sha256 = source;
+          assert.equal(await page.locator("h1").textContent(), label, `${mode} rendering at ${route} (${width}px, ${source})`);
+          if (route !== "/") {
+            await page.getByRole("heading", { name: "原站专题文章", exact: true }).waitFor();
+          }
+          const link = page.getByRole("link", { name: "查看本站专题" });
+          assert.equal(new URL(await link.getAttribute("href"), origin).href, origin + "/artex-theme-article/");
+          const image = page.getByAltText("站点本地示意图");
+          assert.ok(await image.evaluate((el) => el.complete && el.naturalWidth > 0));
+          assert.equal(await page.locator("main").evaluate((el) => getComputedStyle(el).flexDirection), width > 600 ? "row" : "column");
+          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+          const screenshot = await page.screenshot({ fullPage: true, animations: "disabled" });
+          result[width === 1440 ? "desktop_render_sha256" : "mobile_render_sha256"] =
+            createHash("sha256").update(screenshot).digest("hex");
+        } finally {
+          await context.close();
+        }
+      }
+      evidence.push(result);
+    }
+    process.stdout.write(JSON.stringify(evidence));
+  } finally {
+    await browser.close();
+  }
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

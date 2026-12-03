@@ -158,14 +158,15 @@ type SEOWorkflowTool struct {
 
 type SEOWorkflowInput struct {
 	SEOTaskDetails
-	Definition SEOWorkflowStageSpec `json:"stage"`
-	Roles      []string             `json:"available_roles,omitempty"`
-	Context    json.RawMessage      `json:"prior_results,omitempty"`
-	Skills     map[string]string    `json:"skills,omitempty"`
-	Tools      []SEOWorkflowTool    `json:"tools,omitempty"`
-	Editorial  *SEOEditorialInput   `json:"editorial,omitempty"`
-	Search     []SEOSearchSummary   `json:"search_evidence,omitempty"`
-	Topic      *SEOTopicInput       `json:"topic_research,omitempty"`
+	Definition SEOWorkflowStageSpec       `json:"stage"`
+	Roles      []string                   `json:"available_roles,omitempty"`
+	Context    json.RawMessage            `json:"prior_results,omitempty"`
+	Skills     map[string]string          `json:"skills,omitempty"`
+	Tools      []SEOWorkflowTool          `json:"tools,omitempty"`
+	Editorial  *SEOEditorialInput         `json:"editorial,omitempty"`
+	Search     []SEOSearchSummary         `json:"search_evidence,omitempty"`
+	Topic      *SEOTopicInput             `json:"topic_research,omitempty"`
+	Template   *SEOTemplateCandidateInput `json:"template,omitempty"`
 }
 
 type SEOWorkflowOutput struct {

@@ -6,13 +6,97 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/Autumn-27/artex/internal/seoimage"
 )
+
+func TestOpenAIImageProviderReviewsOrderedWebPFramesOnce(t *testing.T) {
+	frame := func(fill color.RGBA) []byte {
+		t.Helper()
+		raster := image.NewRGBA(image.Rect(0, 0, 8, 6))
+		raster.SetRGBA(1, 1, fill)
+		var raw bytes.Buffer
+		if err := png.Encode(&raw, raster); err != nil {
+			t.Fatal(err)
+		}
+		asset, err := seoimage.Sanitize(raw.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return asset.Data
+	}
+	frames := []ImageReviewFrame{
+		{Label: "/guide/ 1440px", WebP: frame(color.RGBA{R: 255, A: 255})},
+		{Label: "/guide/ 412px", WebP: frame(color.RGBA{G: 255, A: 255})},
+	}
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var job struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string             `json:"role"`
+				Content []imageReviewBlock `json:"content"`
+			} `json:"messages"`
+			MaxTokens int `json:"max_tokens"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&job); err != nil ||
+			r.URL.Path != "/v1/chat/completions" || r.Method != http.MethodPost ||
+			r.Header.Get("X-Client-Request-Id") != "frame-qa" || r.Header.Get("Idempotency-Key") != "" ||
+			job.Model != "visual-frame-fixture" || job.MaxTokens != 256 || len(job.Messages) != 1 {
+			t.Errorf("unexpected visual profile request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		msg := job.Messages[0]
+		if msg.Role != "user" || len(msg.Content) != 5 || msg.Content[0].Text != "检查公开页面" {
+			t.Errorf("wrong visual message: %+v", msg)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		for n, frame := range frames {
+			label, picture := msg.Content[1+2*n], msg.Content[2+2*n]
+			if label.Type != "text" || !strings.Contains(label.Text, frame.Label) || picture.Type != "image_url" ||
+				picture.ImageURL == nil || picture.ImageURL.Detail != "high" ||
+				picture.ImageURL.URL != "data:image/webp;base64,"+base64.StdEncoding.EncodeToString(frame.WebP) {
+				t.Errorf("frame %d lost its viewport label, position, or exact image bytes", n)
+			}
+		}
+		w.Header().Set("X-Request-Id", "fixture-review")
+		_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":"{\"status\":\"passed\"}"}}],"usage":{"prompt_tokens":120,"completion_tokens":8}}`)
+	}))
+	defer upstream.Close()
+	p, err := ConfigFrom("openai", "visual-frame-fixture", upstream.URL+"/v1", "fixture", "").NewImageProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := p.ReviewFrames(t.Context(), "frame-qa", "检查公开页面", frames, 256)
+	if err != nil || result.ID != "fixture-review" || result.InputTokens != 120 || result.OutputTokens != 8 ||
+		result.Text != `{"status":"passed"}` {
+		t.Fatalf("unexpected multi-frame result: %+v %v", result, err)
+	}
+	for _, invalid := range [][]ImageReviewFrame{nil, make([]ImageReviewFrame, MaxImageReviewFrames+1),
+		{{Label: "格式错误", WebP: []byte("not a WebP frame")}}, {frames[0], frames[0]},
+		{{Label: "超限", WebP: make([]byte, MaxImageReviewFrameBytes+1)}}} {
+		_, err := p.ReviewFrames(t.Context(), "frame-qa", "检查公开页面", invalid, 256)
+		var failure *ImageCallError
+		if !errors.As(err, &failure) || failure.Code != "image_visual_frame_input_invalid" || failure.Charged || failure.Unknown {
+			t.Fatalf("invalid frame input was treated as a provider failure: %v", err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("the provider received %d requests for one valid batch", calls.Load())
+	}
+}
 
 func TestOpenAIImageProviderSendsBytesToIndependentVisionRoute(t *testing.T) {
 	source := []byte("provider-image-fixture")

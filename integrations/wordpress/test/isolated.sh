@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 fixture="$(mktemp -d "${RUNNER_TEMP:-/tmp}/artex-r402.XXXXXX")"
+mkdir -m 0755 "$fixture/theme-store"
 prefix="artex-$(basename "$fixture" | tr '[:upper:]' '[:lower:]')"
 host="wp.r4.test"
 # WordPress 7.1.5 with PHP 8.3.37, verified in R4-01.
@@ -28,7 +29,8 @@ check() {
 proxy_pid=""
 cleanup() {
   if [ -n "$proxy_pid" ]; then kill "$proxy_pid" 2>/dev/null || true; fi
-  docker rm -fv "$prefix-wp" "$prefix-db" "$prefix-redis" >/dev/null 2>&1 || true
+  docker rm -fv "$prefix-wp" "$prefix-db" "$prefix-redis" "$prefix-theme-worker" >/dev/null 2>&1 || true
+  docker volume rm "$prefix-theme-store" >/dev/null 2>&1 || true
   docker network rm "$prefix" >/dev/null 2>&1 || true
   rm -rf -- "$fixture"
 }
@@ -47,6 +49,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 key="$(openssl rand -base64 32)"
 docker network create "$prefix" >/dev/null
+docker volume create "$prefix-theme-store" >/dev/null
 docker run -d --name "$prefix-db" --network "$prefix" \
   -e MARIADB_ROOT_PASSWORD=fixture-mariadb -e MARIADB_DATABASE=wordpress \
   -e MARIADB_USER=wordpress -e MARIADB_PASSWORD=fixture-db "$db_image" >/dev/null
@@ -56,6 +59,7 @@ for _ in {1..45}; do
 done
 docker exec "$prefix-db" healthcheck.sh --connect --innodb_initialized
 docker run -d --name "$prefix-wp" --network "$prefix" -p 127.0.0.1::80 \
+  -v "$prefix-theme-store:/artex-theme-store:ro" \
   -e WORDPRESS_DB_HOST="$prefix-db" -e WORDPRESS_DB_USER=wordpress -e WORDPRESS_DB_PASSWORD=fixture-db \
   -e WORDPRESS_DB_NAME=wordpress -e WORDPRESS_DB_CHARSET=utf8mb4 \
   -e "WORDPRESS_CONFIG_EXTRA=require '/var/www/html/wp-content/.artex-fixture-config.php';
@@ -109,6 +113,9 @@ check PHP_managed_routes_syntax docker exec "$prefix-wp" php -l /var/www/html/wp
 check PHP_managed_body_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-managed-body.php
 check PHP_template_sources_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-template-sources.php
 check PHP_template_probe_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-template-probe.php
+check PHP_template_deploy_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-template-deploy.php
+check PHP_block_template_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-block-template.php
+check PHP_block_template_file_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-block-template-file.php
 check PHP_release_body_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-body.php
 check PHP_media_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-media.php
 check PHP_rich_body_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-rich-body.php
@@ -165,7 +172,7 @@ verify_legacy_rest
 export ARTEX_WP_FIXTURE_COMMAND="$fixture/command.json"
 export ARTEX_WP_FIXTURE_REQUIRED=1
 export ARTEX_TEST_REQUIRE_POSTGRES=1
-if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(R504|R603(Media|ImageWorkflow)|R604(CreateRoutes|TopicWorkflow|Managed(Bridge|Workflow)|TemplateSources))$' > "$fixture/go-tests.json"; then
+if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(R504|R603(Media|ImageWorkflow)|R604(CreateRoutes|TopicWorkflow|Managed(Bridge|Workflow)|TemplateSources|ElementorDeployment))$' > "$fixture/go-tests.json"; then
   go_result=0
 else
   go_result=$?
@@ -295,6 +302,10 @@ else
 fi
 python3 integrations/wordpress/test/go-results.py "$fixture/managed-tests.json" "$results" "$go_result" v3-managed
 check V3_managed_article_request python3 integrations/wordpress/test/schema.py --schema v3-managed "$ARTEX_WP_FIXTURE_MANAGED_COMMAND"
+source integrations/wordpress/test/theme-artifact-fixture.sh
+
+# shellcheck source=integrations/wordpress/test/template-sources.sh
+source integrations/wordpress/test/template-sources.sh
 
 # Count persisted Bridge mutations by protocol. Idempotent requests and the
 # seeded V1 historical receipt do not contribute to this acceptance total.
@@ -302,7 +313,8 @@ check V3_managed_article_request python3 integrations/wordpress/test/schema.py -
 wp eval '
 global $wpdb;
 $table = artexseo_bridge_table();
-$counts = array("v2_transactions" => 0, "v2_actions" => 0, "v3_drafts" => 0, "v3_releases" => 0, "v3_managed_releases" => 0, "v3_imported_assets" => 0);
+$counts = array("v2_transactions" => 0, "v2_actions" => 0, "v3_drafts" => 0, "v3_releases" => 0, "v3_managed_releases" => 0,
+    "v3_imported_assets" => 0, "v3_block_template_deployments" => 0, "v3_elementor_deployments" => 0);
 foreach ($wpdb->get_col("SELECT result FROM $table WHERE result<>\"\"") as $raw) {
     $receipt = json_decode($raw, true, 24, JSON_THROW_ON_ERROR);
     switch ($receipt["contract_version"] ?? "") {
@@ -326,13 +338,14 @@ foreach ($wpdb->get_col("SELECT result FROM $table WHERE result<>\"\"") as $raw)
                 $counts["v3_imported_assets"]++;
             }
             break;
+        case "WordPressTemplateDeployment@1":
+            if ($receipt["adapter"] === "block_theme") { $counts["v3_block_template_deployments"]++; }
+            if ($receipt["adapter"] === "elementor_document") { $counts["v3_elementor_deployments"]++; }
+            break;
     }
 }
-if ($wpdb->last_error || min($counts) < 1) {
+if ($wpdb->last_error || min(array_diff_key($counts, array("v3_elementor_deployments" => 0))) < 1 || $counts["v3_block_template_deployments"] !== 8) {
     WP_CLI::error("Missing isolated write evidence");
 }
 WP_CLI::log("Isolated WordPress writes: " . wp_json_encode($counts));
 '
-
-# shellcheck source=integrations/wordpress/test/template-sources.sh
-source integrations/wordpress/test/template-sources.sh

@@ -14,12 +14,13 @@ import (
 )
 
 type SEOTemplateDiscoverySettings struct {
-	Enabled       bool     `json:"enabled"`
-	IncludeAssets bool     `json:"include_assets"`
-	Paths         []string `json:"routes"`
-	Prefixes      []string `json:"asset_prefixes"`
-	Batch         int      `json:"batch_size"`
-	IntervalHours int      `json:"interval_hours"`
+	Enabled        bool                               `json:"enabled"`
+	IncludeAssets  bool                               `json:"include_assets"`
+	Paths          []string                           `json:"routes"`
+	Prefixes       []string                           `json:"asset_prefixes"`
+	Batch          int                                `json:"batch_size"`
+	IntervalHours  int                                `json:"interval_hours"`
+	Implementation *SEOTemplateImplementationSettings `json:"implementation,omitempty"`
 }
 
 type SEOTemplateDiscoveryPolicy struct {
@@ -37,7 +38,7 @@ type SEOTemplateDiscoveryChange struct {
 
 func (s SEOTemplateDiscoverySettings) valid() bool {
 	if !s.Enabled {
-		return true
+		return s.Implementation == nil
 	}
 	if len(s.Paths) > 100 || len(s.Prefixes) > 32 || !s.IncludeAssets && len(s.Paths) == 0 ||
 		s.IncludeAssets && len(s.Prefixes) == 0 || s.IntervalHours < 1 || s.IntervalHours > 720 ||
@@ -54,7 +55,7 @@ func (s SEOTemplateDiscoverySettings) valid() bool {
 			return false
 		}
 	}
-	return true
+	return s.Implementation == nil || s.Implementation.valid(s.Paths)
 }
 
 func readSEOTemplatePolicy(ctx context.Context, q seoReadRow, site string) (*SEOTemplateDiscoveryPolicy, error) {

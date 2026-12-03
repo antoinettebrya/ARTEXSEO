@@ -1,0 +1,79 @@
+package themeartifact
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestStorePinsAuthorizedBytesAndReconcilesAtomicPointer(t *testing.T) {
+	source, root := t.TempDir(), t.TempDir()
+	old, update := []byte("<?php echo 'original';"), []byte("<?php echo 'reviewed';")
+	if err := os.WriteFile(filepath.Join(source, "index.php"), old, 0644); err != nil {
+		t.Fatal(err)
+	}
+	store := Store{Root: root, Key: bytes.Repeat([]byte{1}, 32),
+		Policy: Policy{Site: "fixture-site", Theme: "fixture-theme", Revision: 1, Routes: []string{"/"}, Files: []string{"index.php"}}}
+	if err := store.Initialize(source); err != nil {
+		t.Fatal(err)
+	}
+	sum := func(data []byte) string {
+		t.Helper()
+		manifest, err := Manifest([]File{{Path: "index.php", Hash: Digest(data)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return manifest
+	}
+	now := time.Now().UTC()
+	artifact := Artifact{Version: Contract, Adapter: "classic_theme_files@1", ID: "fixture-operation-1", Site: store.Policy.Site,
+		Task: "fixture-task-1", Theme: store.Policy.Theme, PolicyRevision: 1, Source: sum(old), Target: sum(update),
+		TemplateEvidence: Digest([]byte("source fixture")), Issued: now, Expires: now.Add(time.Minute),
+		Changes: []Change{{Path: "index.php", Before: Digest(old), After: Digest(update), Data: update}},
+		Evidence: Evidence{CodeRole: Digest([]byte("writer")), ReviewRole: Digest([]byte("reviewer")), VisualRole: Digest([]byte("visual reviewer")),
+			CodeReview: Digest([]byte("code review")), VisualReview: Digest([]byte("screen review")), StaticCheck: Digest([]byte("syntax output")),
+			NativeVersion: "fixture WordPress", Checks: []Check{{Route: "/", Source: Digest(old), At1440: Digest([]byte("desktop")), At412: Digest([]byte("mobile"))}}}}
+	signature, err := artifact.Sign(store.Policy, store.Key, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Apply(artifact, Digest([]byte("wrong signature")), now); !errors.Is(err, ErrIdentity) {
+		t.Fatalf("unbound authorization was accepted: %v", err)
+	}
+	unauthorized := artifact
+	unauthorized.Changes = []Change{{Path: "other.php", Before: Digest(old), After: Digest(update), Data: update}}
+	if _, err := unauthorized.Sign(store.Policy, store.Key, now); !errors.Is(err, ErrScope) {
+		t.Fatalf("unreviewed file was signed: %v", err)
+	}
+
+	executed, err := store.Apply(artifact, signature, now)
+	if err != nil || executed.State != "applied" {
+		t.Fatalf("apply valid artifact: %+v %v", executed, err)
+	}
+	if err := store.locked(func(open *os.Root) error {
+		record := executed
+		record.State = "prepared"
+		return saveReceipt(open, record)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := store.Status(artifact.ID)
+	if err != nil || receipt != executed {
+		t.Fatalf("receipt did not recover after the pointer switch: %+v %v", receipt, err)
+	}
+	if replay, err := store.Apply(artifact, signature, now); err != nil || replay != receipt {
+		t.Fatalf("operation retry changed its receipt: %+v %v", replay, err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "current", "index.php"), []byte("independent change"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Restore(artifact.ID, receipt.Payload); !errors.Is(err, ErrConflict) {
+		t.Fatalf("rollback ignored a newer theme file change: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "current", "index.php")); err != nil || string(data) != "independent change" {
+		t.Fatalf("independent change was lost: %q %v", data, err)
+	}
+}

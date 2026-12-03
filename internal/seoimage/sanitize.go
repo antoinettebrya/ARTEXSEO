@@ -45,6 +45,29 @@ func acceptableDimensions(width, height int) bool {
 		width*height <= MaxPixels
 }
 
+// ValidateStaticWebP verifies a bounded single-frame raster without changing
+// the bytes frozen by the screenshot or image capture.
+func ValidateStaticWebP(raw []byte) error {
+	if len(raw) > MaxOutputBytes {
+		return ErrImageLimit
+	}
+	if _, err := chunkOrientationMetadata(raw, true); err != nil {
+		return err
+	}
+	config, err := webp.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return ErrImageFormat
+	}
+	if !acceptableDimensions(config.Width, config.Height) {
+		return ErrImageLimit
+	}
+	frame, err := webp.Decode(bytes.NewReader(raw))
+	if err != nil || frame.Bounds().Dx() != config.Width || frame.Bounds().Dy() != config.Height {
+		return ErrImageFormat
+	}
+	return nil
+}
+
 func imageHash(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])

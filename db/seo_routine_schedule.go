@@ -11,6 +11,9 @@ import (
 func (d *DB) SEORoutineLastRun(ctx context.Context, sites []string) (map[string]map[string]time.Time, error) {
 	rows, err := d.QueryContext(ctx, `SELECT site_id,kind,max(started) FROM (
  SELECT site_id,CASE WHEN kind='template' THEN 'template' ELSE 'catalog' END AS kind,created_at AS started FROM seo.page_catalog_runs WHERE site_id=ANY($1::text[])
+ UNION ALL SELECT r.site_id,'template_implementation',t.created_at
+ FROM seo.template_implementation_runs r JOIN seo.tasks t ON (t.site_id,t.id)=(r.site_id,r.task_id)
+ WHERE r.site_id=ANY($1::text[])
  UNION ALL SELECT site_id,'update',created_at FROM seo.page_update_admissions WHERE site_id=ANY($1::text[])
  UNION ALL SELECT site_id,'topic',created_at FROM seo.topic_admissions WHERE site_id=ANY($1::text[])
  UNION ALL SELECT site_id,'discover',created_at FROM seo.topic_research_runs WHERE site_id=ANY($1::text[])

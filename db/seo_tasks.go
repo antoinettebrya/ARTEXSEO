@@ -125,7 +125,8 @@ func (d *DB) CreateSEOAutonomousTask(ctx context.Context, request SEOTaskRequest
 }
 
 func (d *DB) createSEOSharedTask(ctx context.Context, request SEOTaskRequest, key, account, session string, monitor *SEOReleaseMonitorSchedule,
-	refresh *SEOSourceRecapture, search *SEOSearchTrigger, topic *SEOTopicAdmissionRequest, catalog *SEOPageCatalogRequest, update *SEOPageUpdateRequest) (string, *Task, error) {
+	refresh *SEOSourceRecapture, search *SEOSearchTrigger, topic *SEOTopicAdmissionRequest, catalog *SEOPageCatalogRequest, update *SEOPageUpdateRequest,
+	template ...*SEOTemplateImplementationRequest) (string, *Task, error) {
 	request.Goal = strings.TrimSpace(request.Goal)
 	if request.Kind == "" {
 		request.Kind = "analysis"
@@ -141,6 +142,9 @@ func (d *DB) createSEOSharedTask(ctx context.Context, request SEOTaskRequest, ke
 			SEOTaskRequest
 			Search SEOSearchTrigger `json:"search"`
 		}{request, *search})
+	}
+	if len(template) == 1 {
+		body, err = json.Marshal(template[0])
 	}
 	if err != nil {
 		return "", nil, err
@@ -234,9 +238,16 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 			return "", nil, err
 		}
 	}
+	var templateRun *SEOTemplateImplementationRun
+	if len(template) == 1 {
+		templateRun, err = prepareSEOTemplateImplementation(ctx, tx, *template[0])
+		if err != nil {
+			return "", nil, err
+		}
+	}
 	for _, page := range paths {
 		if !slices.Contains(site.Pages, page) && (topicAdmission == nil || page != topicAdmission.Path) &&
-			(pageAdmission == nil || page != pageAdmission.Path) &&
+			(pageAdmission == nil || page != pageAdmission.Path) && templateRun == nil &&
 			(monitor == nil || monitor.Replan || page != monitor.Path) {
 			return "", nil, ErrSEOTaskInput
 		}
@@ -289,7 +300,16 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 	var content *SEOContentRun
 	var workflowRevision, timeout int
 	description, summary := "SEO plan", "Prepare a read-only SEO plan"
-	if catalog != nil {
+	if templateRun != nil {
+		workflowRevision, timeout = 1, 1800
+		description, summary = "SEO 主题模板候选", "为已核验模板制定限定改动"
+		models, err = freezeSEOTemplateModels(ctx, tx, policy, templateRun.Preview)
+		if err != nil {
+			return "", nil, err
+		}
+		workflowJSON, err = json.Marshal(models)
+		snapshot = models[SEOContentRole]
+	} else if catalog != nil {
 		workflowRevision, timeout, workflowJSON = 1, 900, []byte("{}")
 		description, summary = "SEO 页面目录", "采集页面目录和检查页面证据"
 	} else if search != nil {
@@ -375,6 +395,21 @@ VALUES ($1,$2,$3,$10,'queued',1,now(),now(),
 		request.Kind, workflowJSON, workflowRevision)
 	if err != nil {
 		return "", nil, err
+	}
+	if templateRun != nil {
+		raw, err := json.Marshal(templateRun)
+		if err != nil {
+			return "", nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO seo.template_implementation_runs(site_id,task_id,policy_revision,record)
+VALUES($1,$2,$3,$4)`, request.SiteID, id, templateRun.PolicyRevision, raw); err != nil {
+			return "", nil, err
+		}
+		w := lockedSEOWorkflow{site: request.SiteID, task: id, shared: shared.ID, exploration: shared.ExplorationID, generation: 1}
+		if err := insertSEOTemplateCandidateStage(ctx, tx, w, SEOTemplateImplementationStage, 1, paths, nil, intentID, snapshot); err != nil {
+			return "", nil, err
+		}
+		return id, shared, tx.Commit()
 	}
 	if catalog != nil {
 		auth := SEOBridgeTx{q: tx, ctx: ctx, Site: SEOConsoleSite{ID: site.ID}}

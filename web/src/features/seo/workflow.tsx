@@ -21,6 +21,10 @@ interface Result {
   status?: string;
   reason?: string;
   kind?: string;
+  site_id?: string;
+  task_id?: string;
+  template_preview?: { candidate_sha256: string; target_manifest_sha256: string; frames: { route: string; width: number; sha256: string }[] };
+  template_release?: { operation_id?: string; receipt?: { operation_id: string; status: string } };
   count?: number;
   pagination_complete?: boolean;
   checks?: Record<string, number>;
@@ -67,6 +71,24 @@ export interface Workflow {
 }
 
 function ResultText({ result }: { result: Result }) {
+  if (result.template_preview && result.site_id && result.task_id) {
+    const base = `/api/seo/v1/sites/${encodeURIComponent(result.site_id)}/template-previews/${encodeURIComponent(result.task_id)}`;
+    return <div className="space-y-2 text-sm">
+      <p>隔离模板预览</p>
+      <p className="break-all text-xs text-muted-foreground">候选摘要 {result.template_preview.candidate_sha256}</p>
+      <ul className="grid gap-2 sm:grid-cols-2">
+        {result.template_preview.frames.map((frame) => <li key={frame.route + frame.width}>
+          <a className="underline" href={`${base}/${frame.width}?route=${encodeURIComponent(frame.route)}`} target="_blank" rel="noreferrer">
+            {frame.route} · {frame.width}px
+          </a>
+        </li>)}
+      </ul>
+    </div>;
+  }
+  if (result.template_release) {
+    const operation = result.template_release.operation_id || result.template_release.receipt?.operation_id;
+    return <p className="break-all text-sm">{pageCatalogStateLabel(result.status ?? "")}{operation && <> · {operation}</>}</p>;
+  }
   if (result.kind === "inventory") {
     return <p className="text-sm">{result.reason ? pageCatalogStateLabel(result.reason) :
       `已归档 ${result.count ?? 0} 个 WordPress 对象 · ${result.pagination_complete ? "本轮枚举结束" : "仍有下一批"}`}</p>;

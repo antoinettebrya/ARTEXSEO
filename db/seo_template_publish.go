@@ -1,0 +1,159 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+
+	"github.com/Autumn-27/artex/internal/wordpress"
+	"github.com/Autumn-27/artex/internal/wordpress/themeartifact"
+)
+
+const SEOTemplatePublishStage = "template_publish"
+
+type SEOTemplateFileRelease struct {
+	Artifact           themeartifact.Artifact `json:"artifact"`
+	Payload            string                 `json:"payload_sha256"`
+	Signed             string                 `json:"signature"`
+	Connection         string                 `json:"connection_id"`
+	ConnectionRevision int                    `json:"connection_revision"`
+}
+
+func (d *DB) SEOTemplateVisualEvidence(ctx context.Context, site, task, candidate string) (SEOProfileRef, SEOTemplateVisualResult, error) {
+	var model SEOProfileRef
+	var result SEOTemplateVisualResult
+	var ref, raw []byte
+	err := d.QueryRowContext(ctx, `SELECT a.profile,r.record FROM seo.template_visual_attempts a
+JOIN seo.template_visual_results r ON (r.site_id,r.attempt_id)=(a.site_id,a.id)
+WHERE (a.site_id,a.task_id,a.candidate_sha256)=($1,$2,$3) AND r.record->>'status'='passed'`, site, task, candidate).Scan(&ref, &raw)
+	if err == nil {
+		err = errors.Join(json.Unmarshal(ref, &model), json.Unmarshal(raw, &result))
+	}
+	return model, result, err
+}
+
+func (d *DB) SEOTemplateFileRelease(ctx context.Context, shared, intent int64, token string) (*SEOTemplateFileRelease, error) {
+	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Close()
+	var out SEOTemplateFileRelease
+	var raw []byte
+	err = tx.q.QueryRowContext(ctx, `SELECT record FROM seo.template_file_releases WHERE (site_id,task_id)=($1,$2)`, task.site, task.task).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, tx.Commit()
+}
+
+func (d *DB) AuthorizeSEOTemplateFileRelease(ctx context.Context, shared, intent int64, token string,
+	candidate string, op SEOTemplateFileRelease) error {
+	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)
+	if err != nil {
+		return err
+	}
+	defer tx.Close()
+	run, err := readSEOTemplateImplementationRun(ctx, tx.q, task.site, task.task)
+	if err != nil {
+		return err
+	}
+	if _, err := prepareSEOTemplateImplementation(ctx, tx.q, run.SEOTemplateImplementationRequest); err != nil {
+		return err
+	}
+	now, err := tx.Clock()
+	if err != nil {
+		return err
+	}
+	a := op.Artifact
+	policy := themeartifact.Policy{Site: task.site, Theme: run.Policy.Theme, Revision: run.PolicyRevision,
+		Routes: run.Policy.Routes, Files: run.Policy.Files}
+	if !run.Policy.AutoPublish || op.Connection != run.Connection || op.ConnectionRevision != run.ConnectionRevision || !wordpress.ValidHash(op.Signed) || a.Task != task.task || a.Source != run.SourceHash ||
+		!wordpress.ValidID(a.ID) || a.Validate(policy, now) != nil || op.Payload != wordpress.Digest(a) {
+		return ErrSEOReleaseAuthority
+	}
+	var revision int
+	err = tx.q.QueryRowContext(ctx, `SELECT c.revision FROM seo.template_candidates c
+JOIN seo.template_code_reviews review USING(site_id,task_id,revision)
+JOIN seo.template_preview_results preview USING(site_id,task_id,revision)
+JOIN seo.template_visual_attempts visual ON (visual.site_id,visual.task_id,visual.candidate_sha256)=(c.site_id,c.task_id,c.candidate_sha256)
+JOIN seo.template_visual_results result ON (result.site_id,result.attempt_id)=(visual.site_id,visual.id)
+WHERE (c.site_id,c.task_id,c.candidate_sha256)=($1,$2,$3) AND review.verdict='passed'
+AND result.record->>'status'='passed' AND c.record->>'target_manifest_sha256'=$4
+AND preview.record->>'static_validation_sha256'=$5 AND preview.created_at>clock_timestamp()-interval '20 minutes'
+AND c.revision=(SELECT max(x.revision) FROM seo.template_candidates x WHERE (x.site_id,x.task_id)=(c.site_id,c.task_id))`,
+		task.site, task.task, candidate, a.Target, a.Evidence.StaticCheck).Scan(&revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrSEOReleaseAuthority
+	}
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(op)
+	if err != nil {
+		return err
+	}
+	_, err = tx.q.ExecContext(ctx, `INSERT INTO seo.template_file_releases
+(site_id,task_id,revision,operation_id,record) VALUES($1,$2,$3,$4,$5)`, task.site, task.task, revision, a.ID, raw)
+	if err != nil {
+		return err
+	}
+	// This commit is the send fence. A later claim reads this same operation
+	// before it may run remote reconciliation, and never prepares a new send.
+	return tx.Commit()
+}
+
+func (d *DB) RecordSEOTemplateFileRelease(ctx context.Context, shared, intent int64, token string,
+	event string, detail any) error {
+	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)
+	if err != nil {
+		return err
+	}
+	defer tx.Close()
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		return err
+	}
+	_, err = tx.q.ExecContext(ctx, `INSERT INTO seo.template_file_release_events(site_id,task_id,event,record)
+VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, task.site, task.task, event, raw)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (d *DB) RestoreSEOTemplateFileRelease(ctx context.Context, shared, intent int64, token string, operation string, receipt themeartifact.Receipt) error {
+	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)
+	if err != nil {
+		return err
+	}
+	defer tx.Close()
+	run, err := readSEOTemplateImplementationRun(ctx, tx.q, task.site, task.task)
+	if err != nil {
+		return err
+	}
+	if _, err := prepareSEOTemplateImplementation(ctx, tx.q, run.SEOTemplateImplementationRequest); err != nil {
+		return err
+	}
+	if !run.Policy.AutoPublish || tx.Site.Status != "active" || receipt.Operation != operation || receipt.State != "applied" && receipt.State != "restoring" {
+		return ErrSEOReleaseAuthority
+	}
+	raw, err := json.Marshal(receipt)
+	if err != nil {
+		return err
+	}
+	_, err = tx.q.ExecContext(ctx, `INSERT INTO seo.template_file_release_events(site_id,task_id,event,record)
+SELECT site_id,task_id,'restore',$4 FROM seo.template_file_releases WHERE (site_id,task_id,operation_id)=($1,$2,$3)
+ON CONFLICT DO NOTHING`, task.site, task.task, operation, raw)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}

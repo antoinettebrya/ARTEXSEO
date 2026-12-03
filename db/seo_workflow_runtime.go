@@ -377,6 +377,16 @@ func (d *DB) FinishSEOWorkflowStage(ctx context.Context, shared, intent int64, t
 			out.Result = sealed
 		}
 	}
+	if IsSEOTemplateCandidateStage(stage.Type) && out.Error == "" {
+		sealed, err := sealSEOTemplateCandidate(ctx, tx, w, stage, out.Result)
+		if errors.Is(err, ErrSEOTaskInput) || errors.Is(err, ErrSEOReleaseAuthority) || errors.Is(err, ErrSEOModelIndependence) {
+			out.Error, out.Result = err.Error(), nil
+		} else if err != nil {
+			return nil, err
+		} else {
+			out.Result = sealed
+		}
+	}
 
 	state, node := "succeeded", "done"
 	if out.Error != "" {
@@ -410,6 +420,45 @@ output_hash=encode(sha256(convert_to(($3::jsonb)::text,'UTF8')),'hex'),completed
 	}
 	var terminal *SEOTerminalState
 	if isSEOHostStage(stage.Type) {
+		if out.Error != "" && (stage.Type == SEOTemplatePreviewStage || stage.Type == SEOTemplateVisualStage) {
+			repaired, err := continueSEOTemplateRenderRepair(ctx, tx, w, stage, out.Error)
+			if err != nil {
+				return nil, err
+			}
+			if repaired {
+				return nil, tx.Commit()
+			}
+		}
+
+		if stage.Type == SEOTemplateVisualStage && out.Error == "" {
+			run, err := readSEOTemplateImplementationRun(ctx, tx, w.site, w.task)
+			if err != nil {
+				return nil, err
+			}
+			if run.Policy.AutoPublish {
+				spec := workflowSystemStage(SEOTemplatePublishStage, SEOWordPressRole, "发布确切已核验主题版本并独立回读",
+					stage.Definition.Paths, 1, []string{stage.Key})
+				spec.ContractVersion, spec.TokenBudget = seoHostStageContract, 0
+				if err := insertSEOWorkflowStage(ctx, tx, w.site, w.task, w.shared, w.exploration, 0,
+					SEOTemplatePublishStage, w.generation, 1, spec, SEOModelSnapshot{}); err != nil {
+					return nil, err
+				}
+				return nil, tx.Commit()
+			}
+		}
+		if stage.Type == SEOTemplatePreviewStage && out.Error == "" {
+			revision, err := seoTemplateLatestCandidateRevision(ctx, tx, w.site, w.task)
+			if err != nil {
+				return nil, err
+			}
+			spec := workflowSystemStage(SEOTemplateVisualStage, SEOVisualQARole, "用实际截图独立审核页面展示", stage.Definition.Paths, revision, []string{stage.Key})
+			spec.ContractVersion, spec.TokenBudget = seoHostStageContract, 0
+			if err := insertSEOWorkflowStage(ctx, tx, w.site, w.task, w.shared, w.exploration, 0,
+				SEOTemplateVisualStage, w.generation, 1, spec, SEOModelSnapshot{}); err != nil {
+				return nil, err
+			}
+			return nil, tx.Commit()
+		}
 		if out.Retry && out.Error != "" && stage.Revision < SEOHostMaxAttempts {
 			if err := retrySEOHostStage(ctx, tx, w, stage, out); err != nil {
 				return nil, err
@@ -440,6 +489,8 @@ WHERE shared_task_id=$1 AND current_attempt AND $2=ANY(depends_on))`, shared, st
 		terminal, err = closeSEOWorkflow(ctx, tx, w, status, out.Error)
 	} else if IsSEOTopicStage(stage.Type) {
 		terminal, err = advanceSEOTopicWorkflow(ctx, tx, w, stage, out)
+	} else if IsSEOTemplateCandidateStage(stage.Type) {
+		terminal, err = advanceSEOTemplateCandidate(ctx, tx, w, stage, out)
 	} else if w.content != nil && (out.Error != "" || stage.Definition.ProposalRevision > 0) {
 		terminal, err = advanceSEOContent(ctx, tx, w, stage, out)
 	} else if stage.Type == "summary" && state == "succeeded" && !out.NeedsReplan {

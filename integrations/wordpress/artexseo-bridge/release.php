@@ -11,6 +11,12 @@ require_once __DIR__ . '/release-managed.php';
 require_once __DIR__ . '/release-managed-body.php';
 require_once __DIR__ . '/release-template-sources.php';
 require_once __DIR__ . '/release-template-probe.php';
+require_once __DIR__ . '/release-block-template.php';
+require_once __DIR__ . '/release-block-template-file.php';
+if (is_file(__DIR__ . '/release-elementor.php')) {
+    require_once __DIR__ . '/release-elementor.php';
+}
+require_once __DIR__ . '/release-template-deploy.php';
 
 const ARTEXSEO_PUBLISH_CONTRACT = 'WordPressPublish@1';
 const ARTEXSEO_DRAFT_CONTRACT = 'WordPressDraft@1';
@@ -104,6 +110,12 @@ function artexseo_release_identity_record(): array {
     if ($template !== '' && current_user_can('artexseo_discover_templates')) {
         $record['template_discovery_contract'] = ARTEXSEO_TEMPLATE_DISCOVERY_CONTRACT;
         $record['template_capability_version'] = $template;
+        $adapters = artexseo_template_deployment_adapters();
+        if ($adapters) {
+            $record['template_deployment_adapters'] = $adapters;
+            $record['template_deployment_capability_version'] = hash('sha256', wp_json_encode(array($adapters, $template,
+                artexseo_block_template_deployment_proof(), $record['managed_update_rules'] ?? array())));
+        }
     }
     $record['capability_version'] = hash('sha256', wp_json_encode(array($record, get_bloginfo('version'),
         get_option('permalink_structure'), defined('ARTEXSEO_BRIDGE_RELEASE_PATHS') ? ARTEXSEO_BRIDGE_RELEASE_PATHS : array(), 3)));

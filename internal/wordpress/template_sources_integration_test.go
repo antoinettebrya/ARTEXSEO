@@ -1,12 +1,21 @@
 package wordpress
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"os"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestWordPressR604TemplateSources(t *testing.T) {
@@ -16,7 +25,8 @@ func TestWordPressR604TemplateSources(t *testing.T) {
 	const site, origin = "wp-fixture", "https://wp.r4.test"
 	ctx := t.Context()
 	client, err := New(origin, site, Credential{Login: "fixture-release", Signing: os.Getenv("ARTEX_WP_FIXTURE_KEY"),
-		Password: strings.TrimSpace(string(managedFixtureFile(t, "ARTEX_WP_FIXTURE_RELEASE_PASSWORD")))}, newManagedFixtureTransport(t))
+		Password: strings.TrimSpace(string(managedFixtureFile(t, "ARTEX_WP_FIXTURE_RELEASE_PASSWORD")))},
+		templateFixtureTransport{inner: newManagedFixtureTransport(t), t: t})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +115,7 @@ file_put_contents($root . '/theme.json', '{"version":3}');
 $root_template = '<!-- wp:template-part {"slug":"header"} /--><!-- wp:paragraph --><p>主题文件首页</p><!-- /wp:paragraph --><!-- wp:template-part {"slug":"footer"} /-->';
 file_put_contents($root . '/templates/index.html', $root_template);
 file_put_contents($root . '/templates/front-page.html', $root_template);
-file_put_contents($root . '/parts/header.html', '<!-- wp:template-part {"slug":"nested"} /-->');
+file_put_contents($root . '/parts/header.html', '<!-- wp:navigation {"overlayMenu":"never"} --><!-- wp:navigation-link {"label":"首页","url":"/"} /--><!-- /wp:navigation --><!-- wp:template-part {"slug":"nested"} /-->');
 file_put_contents($root . '/parts/nested.html', '<!-- wp:paragraph --><p>嵌套页头</p><!-- /wp:paragraph -->');
 file_put_contents($root . '/parts/footer.html', '<!-- wp:paragraph --><p>站点页尾</p><!-- /wp:paragraph -->');
 wp_clean_themes_cache();
@@ -120,6 +130,11 @@ wp_clean_themes_cache();
 		if file.Source.Origin != "theme_file" || file.Source.RelativePath != "templates/front-page.html" || file.Source.Kind != "wp_template" ||
 			!slices.ContainsFunc(file.Parts, func(p TemplateSource) bool { return p.RelativePath == "parts/nested.html" }) {
 			t.Fatalf("active block source files: %+v", file)
+		}
+		if os.Getenv("ARTEX_WP_FIXTURE_FILE_TEMPLATE_DEPLOY_REQUIRED") == "1" && !t.Run("FileBackedOverrideLifecycle", func(t *testing.T) {
+			testFileBackedBlockTemplate(t, client, id, file)
+		}) {
+			return
 		}
 		ids := managedFixtureCLI(t, "eval", `
 $theme = 'artex-source-block';
@@ -153,5 +168,201 @@ echo $front . ' ' . $header . ' ' . $navigation;
 			!slices.ContainsFunc(active.Parts, func(p TemplateSource) bool { return p.Role == "footer" && p.RelativePath == "parts/footer.html" }) {
 			t.Fatalf("actual DB template and recursive dependencies: %+v", active)
 		}
+		if os.Getenv("ARTEX_WP_FIXTURE_TEMPLATE_DEPLOY_REQUIRED") == "1" {
+			t.Run("NativeBlockTemplateApplyAndRestore", func(t *testing.T) {
+				testNativeBlockTemplateDeployment(t, client, id, active)
+			})
+		}
 	})
+}
+
+type templateFixtureTransport struct {
+	inner http.RoundTripper
+	t     *testing.T
+}
+
+func (transport templateFixtureTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := transport.inner.RoundTrip(request)
+	if err != nil || response.StatusCode < 400 || !strings.Contains(request.URL.Path, "/template-deployments") {
+		return response, err
+	}
+	body, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	var failure struct{ Code string }
+	if json.Unmarshal(body, &failure) == nil {
+		transport.t.Logf("isolated template deployment WordPress status %d code %s", response.StatusCode, failure.Code)
+	}
+	response.Body = io.NopCloser(bytes.NewReader(body))
+	return response, nil
+}
+
+func testNativeBlockTemplateDeployment(t *testing.T, client Connector, identity ReleaseIdentity, initial TemplateEvidence) {
+	t.Helper()
+	const origin = "https://wp.r4.test"
+	ctx := t.Context()
+	if !slices.Contains(identity.TemplateAdapters, TemplateBlockAdapter) {
+		t.Fatalf("native block authorization absent: %+v", identity)
+	}
+	var targets []TemplateSource
+	targets = append(targets, initial.Source)
+	for _, source := range initial.Parts {
+		if source.Kind == "wp_template_part" && source.Role == "header" && source.Origin == "database" {
+			targets = append(targets, source)
+		}
+	}
+	if len(targets) != 2 {
+		t.Fatalf("active native root and header required: %+v", initial)
+	}
+	for _, target := range targets {
+		t.Run(target.Kind, func(t *testing.T) {
+			original := managedFixtureCLI(t, "post", "get", strconv.FormatInt(target.PostID, 10), "--field=post_content")
+			if Hash([]byte(original)) != target.Hash {
+				t.Fatalf("native block source changed for targeting: %+v", target)
+			}
+			addition := "\n\n<!-- wp:group -->\n<div class=\"wp-block-group\"><!-- wp:heading -->\n<h2 class=\"wp-block-heading\">结构更新验收</h2>\n<!-- /wp:heading --></div>\n<!-- /wp:group -->"
+			after := original + addition
+			patch := BlockTemplatePatch{Kind: target.Kind, BlockID: target.BlockID, PostID: target.PostID, SourceHash: target.Hash, Content: after}
+			paths := []string{"/"}
+			if target.Kind == "wp_template_part" {
+				paths = append(paths, "/filtered-route/")
+			}
+			evidence := TemplateDeploymentEvidence{CodeQA: uuid.NewString(), VisualQA: uuid.NewString(), Checks: []string{"block_schema"},
+				AffectedRoutes: paths}
+			for _, path := range paths {
+				for _, width := range []int{1440, 412} {
+					evidence.Preview = append(evidence.Preview, TemplatePreviewProof{Path: path, Width: width,
+						Hash: Hash([]byte(path + strconv.Itoa(width) + " isolated command proof"))})
+				}
+			}
+			browser := os.Getenv("ARTEX_WP_FIXTURE_REQUIRE_BROWSER") == "1"
+			if browser {
+				seedBlockTemplatePreview(t, target.BlockID, after)
+				evidence.Preview = runBlockTemplateBrowser(t, "preview", paths)
+			}
+			makeCommand := func(patch BlockTemplatePatch) TemplateDeployment {
+				raw, err := json.Marshal(patch)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return TemplateDeployment{Contract: TemplateDeploymentContract, Adapter: TemplateBlockAdapter, OperationID: uuid.NewString(),
+					Site: identity.Site, Remote: identity.Remote, Capability: identity.Revision, Task: uuid.NewString(), PolicyRevision: 1,
+					Theme: initial.Theme, ThemeVersion: initial.ThemeVersion, BaseVersion: target.Revision, TargetVersion: Hash([]byte(patch.Content)),
+					Patch: string(raw), PatchHash: Hash(raw), Evidence: evidence, Deadline: time.Now().Add(2 * time.Minute)}
+			}
+			dispatch := func(command TemplateDeployment) error {
+				now := time.Now()
+				return client.SendTemplateDeployment(ctx, command, "isolated-native-template-fence", now, now.Add(7*time.Second))
+			}
+			wrong := patch
+			wrong.Content = `<p>不可越过块模板合同</p>` + after
+			if err := dispatch(makeCommand(wrong)); !errors.Is(err, ErrConflict) {
+				t.Fatalf("unstructured candidate accepted: %v", err)
+			}
+			cmd := makeCommand(patch)
+			if err := dispatch(cmd); err != nil {
+				t.Fatalf("native %s deployment: %v", target.Kind, err)
+			}
+			receipt, err := client.LookupTemplateDeployment(ctx, cmd.OperationID)
+			if err != nil || !receipt.Matches(cmd) || receipt.BeforeState != target.Hash || receipt.AfterVersion == receipt.BeforeVersion ||
+				strings.Contains(string(receipt.Target), "private_restore") {
+				t.Fatalf("native deployment receipt: %+v %v", receipt, err)
+			}
+			_, html, err := client.publicGet(ctx, origin+"/")
+			if err != nil || !strings.Contains(string(html), "结构更新验收") {
+				t.Fatalf("actual public template remained stale: %v", err)
+			}
+			if browser {
+				runBlockTemplateBrowser(t, "active", paths)
+			}
+			if err := dispatch(cmd); err != nil {
+				t.Fatalf("native template idempotent replay: %v", err)
+			}
+			unchanged, err := client.LookupTemplateDeployment(ctx, cmd.OperationID)
+			if err != nil || unchanged.AfterVersion != receipt.AfterVersion {
+				t.Fatalf("idempotent replay changed native version: %+v %v", unchanged, err)
+			}
+			stale := makeCommand(patch)
+			if err := dispatch(stale); !errors.Is(err, ErrConflict) {
+				t.Fatalf("stale base accepted after write: %v", err)
+			}
+			restore := makeCommand(BlockTemplatePatch{Kind: target.Kind, BlockID: target.BlockID, PostID: target.PostID, SourceHash: receipt.AfterState})
+			restore.Task, restore.Parent = cmd.Task, cmd.OperationID
+			restore.BaseVersion, restore.TargetVersion = receipt.AfterVersion, receipt.BeforeState
+			if browser {
+				seedBlockTemplatePreview(t, target.BlockID, original)
+				restore.Evidence.Preview = runBlockTemplateBrowser(t, "restore-preview", paths)
+			}
+			if err := dispatch(restore); err != nil {
+				t.Fatalf("conditional native template restore: %v", err)
+			}
+			back, err := client.LookupTemplateDeployment(ctx, restore.OperationID)
+			_, html, publicErr := client.publicGet(ctx, origin+"/")
+			if err != nil || !back.Matches(restore) || back.AfterState != target.Hash || publicErr != nil || strings.Contains(string(html), "结构更新验收") {
+				t.Fatalf("conditional restore not independently visible: %+v, %v, %v", back, err, publicErr)
+			}
+			if browser {
+				runBlockTemplateBrowser(t, "restored", paths)
+			}
+		})
+	}
+}
+
+func runBlockTemplateBrowser(t *testing.T, mode string, paths []string) []TemplatePreviewProof {
+	t.Helper()
+	routes, err := json.Marshal(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := exec.CommandContext(t.Context(), "node", "../../integrations/wordpress/test/block-template-browser.cjs", mode, string(routes)).CombinedOutput()
+	var previews []TemplatePreviewProof
+	if err != nil || json.Unmarshal(output, &previews) != nil || len(previews) != 2*len(paths) {
+		t.Fatalf("native block Chromium %s failed: %s %v", mode, output, err)
+	}
+	return previews
+}
+
+func seedBlockTemplatePreview(t *testing.T, target, candidate string) {
+	t.Helper()
+	managedFixtureCLI(t, "eval", `
+$target = base64_decode('`+base64.StdEncoding.EncodeToString([]byte(target))+`', true);
+$candidate = base64_decode('`+base64.StdEncoding.EncodeToString([]byte(candidate))+`', true);
+$base = get_theme_root() . '/artex-source-block';
+$theme = 'artex-block-preview';
+$preview = get_theme_root() . '/' . $theme;
+if (!is_dir($preview)) { mkdir($preview); mkdir($preview . '/templates'); mkdir($preview . '/parts'); }
+foreach (array('style.css','theme.json','templates/index.html','templates/front-page.html',
+    'parts/header.html','parts/footer.html','parts/nested.html') as $file) { copy($base . '/' . $file, $preview . '/' . $file); }
+$mu = WP_CONTENT_DIR . '/mu-plugins';
+if (!is_dir($mu)) { mkdir($mu); }
+file_put_contents($mu . '/artex-block-preview.php', <<<'PHP'
+<?php
+if (($_SERVER['HTTP_X_ARTEX_FIXTURE_BLOCK_PREVIEW'] ?? '') === 'isolated-block-preview') {
+    add_filter('pre_option_stylesheet', static fn(): string => 'artex-block-preview');
+    add_filter('pre_option_template', static fn(): string => 'artex-block-preview');
+    add_action('wp_before_include_template', static function (): void {
+        global $_wp_current_template_id;
+        header('X-Artex-Fixture-Block-Source: ' . $_wp_current_template_id);
+    });
+}
+PHP);
+foreach (array('wp_template'=>'front-page','wp_template_part'=>'header') as $kind=>$slug) {
+    $live = get_block_template('artex-source-block//' . $slug, $kind);
+    $raw = $live->wp_id ? get_post_field('post_content', $live->wp_id, 'raw') : file_get_contents($base . '/' .
+        ($kind === 'wp_template' ? 'templates/' : 'parts/') . $slug . '.html');
+    if ($live->id === $target) { $raw = $candidate; }
+    $existing = get_block_template($theme . '//' . $slug, $kind);
+    $args = array('post_type'=>$kind,'post_status'=>'publish','post_title'=>'Isolated block preview','post_content'=>wp_slash($raw));
+    $args = $existing && $existing->wp_id ? $args + array('ID'=>$existing->wp_id) : $args + array('post_name'=>'fixture-preview-' . $slug);
+    $id = wp_insert_post($args, true);
+    if (is_wp_error($id) || !$id) { WP_CLI::error('Could not seed isolated preview'); }
+    wp_set_object_terms($id, $theme, 'wp_theme');
+    global $wpdb;
+    $wpdb->update($wpdb->posts, array('post_name'=>$slug), array('ID'=>$id));
+    clean_post_cache($id);
+}
+wp_clean_themes_cache();
+`)
 }

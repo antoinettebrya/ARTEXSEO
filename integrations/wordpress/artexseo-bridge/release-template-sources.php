@@ -21,7 +21,15 @@ function artexseo_template_discovery_capability(): string {
 }
 
 function artexseo_template_proof(array $identity): array {
-    return isset($identity['template_discovery_contract']) ? array(ARTEXSEO_TEMPLATE_DISCOVERY_CONTRACT, $identity['template_capability_version']) : array();
+    if (!isset($identity['template_discovery_contract'])) {
+        return array();
+    }
+    $proof = array(ARTEXSEO_TEMPLATE_DISCOVERY_CONTRACT, $identity['template_capability_version']);
+    if (isset($identity['template_deployment_adapters'])) {
+        array_push($proof, ARTEXSEO_TEMPLATE_DEPLOY_CONTRACT, $identity['template_deployment_capability_version'],
+            implode(',', $identity['template_deployment_adapters']));
+    }
+    return $proof;
 }
 
 function artexseo_template_safe_path(string $path): bool {

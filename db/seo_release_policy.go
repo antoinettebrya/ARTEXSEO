@@ -25,7 +25,7 @@ const (
 )
 
 func isSEOHostStage(kind string) bool {
-	return kind == SEOReleaseStage || kind == SEOMonitorStage || kind == SEOImageStage || kind == SEOSearchStage || kind == SEOPageCatalogStage
+	return kind == SEOReleaseStage || kind == SEOMonitorStage || kind == SEOImageStage || kind == SEOSearchStage || kind == SEOPageCatalogStage || kind == SEOTemplatePreviewStage || kind == SEOTemplateVisualStage || kind == SEOTemplatePublishStage
 }
 
 var ErrSEOReleaseAuthority = errors.New("autonomous release authority changed or is disabled")

@@ -14,8 +14,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Autumn-27/artex/config"
+	"github.com/Autumn-27/artex/internal/seoimage"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -241,27 +243,78 @@ type ImageReviewResult struct {
 	OutputTokens int
 }
 
+type ImageReviewFrame struct {
+	Label string
+	WebP  []byte
+}
+
+const (
+	MaxImageReviewFrames          = 24
+	MaxImageReviewFrameBytes      = seoimage.MaxOutputBytes
+	MaxImageReviewTotalFrameBytes = 8 << 20
+)
+
+type imageReviewURL struct {
+	URL    string `json:"url"`
+	Detail string `json:"detail"`
+}
+
+type imageReviewBlock struct {
+	Type     string          `json:"type"`
+	Text     string          `json:"text,omitempty"`
+	ImageURL *imageReviewURL `json:"image_url,omitempty"`
+}
+
+func imageReviewAssetBlock(asset []byte) imageReviewBlock {
+	return imageReviewBlock{Type: "image_url", ImageURL: &imageReviewURL{
+		Detail: "high", URL: "data:image/webp;base64," + base64.StdEncoding.EncodeToString(asset),
+	}}
+}
+
 func (p *ImageProvider) Review(ctx context.Context, requestID, instructions string, asset []byte, maxOutput int) (ImageReviewResult, error) {
-	type mediaURL struct {
-		URL    string `json:"url"`
-		Detail string `json:"detail"`
+	return p.reviewBlocks(ctx, requestID, []imageReviewBlock{
+		{Type: "text", Text: instructions},
+		imageReviewAssetBlock(asset),
+	}, maxOutput)
+}
+
+// ReviewFrames sends the labeled, immutable screenshot bytes together in one
+// request on the existing visual Profile. Validation precedes any provider call.
+func (p *ImageProvider) ReviewFrames(ctx context.Context, requestID, instructions string, frames []ImageReviewFrame, maxOutput int) (ImageReviewResult, error) {
+	invalid := &ImageCallError{Code: "image_visual_frame_input_invalid"}
+	if len(frames) < 1 || len(frames) > MaxImageReviewFrames || maxOutput < 1 || maxOutput > 4096 ||
+		strings.TrimSpace(instructions) == "" || len(instructions) > 16<<10 {
+		return ImageReviewResult{}, invalid
 	}
-	type block struct {
-		Type     string    `json:"type"`
-		Text     string    `json:"text,omitempty"`
-		ImageURL *mediaURL `json:"image_url,omitempty"`
+	var total int
+	labels := make(map[string]bool, len(frames))
+	blocks := make([]imageReviewBlock, 1, 1+2*len(frames))
+	blocks[0] = imageReviewBlock{Type: "text", Text: instructions}
+	for i, frame := range frames {
+		if err := ctx.Err(); err != nil {
+			return ImageReviewResult{}, err
+		}
+		total += len(frame.WebP)
+		if labels[frame.Label] || frame.Label == "" || strings.TrimSpace(frame.Label) != frame.Label ||
+			len(frame.Label) > 1024 || strings.ContainsFunc(frame.Label, unicode.IsControl) ||
+			len(frame.WebP) > MaxImageReviewFrameBytes || total > MaxImageReviewTotalFrameBytes || seoimage.ValidateStaticWebP(frame.WebP) != nil {
+			return ImageReviewResult{}, invalid
+		}
+		labels[frame.Label] = true
+		blocks = append(blocks, imageReviewBlock{Type: "text", Text: fmt.Sprintf("截图 %d（%s）", i+1, frame.Label)}, imageReviewAssetBlock(frame.WebP))
 	}
+	return p.reviewBlocks(ctx, requestID, blocks, maxOutput)
+}
+
+func (p *ImageProvider) reviewBlocks(ctx context.Context, requestID string, blocks []imageReviewBlock, maxOutput int) (ImageReviewResult, error) {
 	type message struct {
-		Role    string  `json:"role"`
-		Content []block `json:"content"`
+		Role    string             `json:"role"`
+		Content []imageReviewBlock `json:"content"`
 	}
 
 	job := map[string]any{
-		"model": p.model,
-		"messages": []message{{Role: "user", Content: []block{
-			{Type: "text", Text: instructions},
-			{Type: "image_url", ImageURL: &mediaURL{Detail: "high", URL: "data:image/webp;base64," + base64.StdEncoding.EncodeToString(asset)}},
-		}}},
+		"model":           p.model,
+		"messages":        []message{{Role: "user", Content: blocks}},
 		p.maxTokensField:  maxOutput,
 		"response_format": map[string]string{"type": "json_object"},
 	}

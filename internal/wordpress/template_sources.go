@@ -80,12 +80,24 @@ type TemplateBuilderNode struct {
 
 func (i ReleaseIdentity) templateProof() ([]string, bool) {
 	if i.TemplateDiscovery == "" && i.TemplateRevision == "" {
-		return nil, true
+		return nil, len(i.TemplateAdapters) == 0 && i.TemplateDeployRevision == ""
 	}
 	if i.TemplateDiscovery != TemplateDiscoveryContract || !ValidHash(i.TemplateRevision) {
 		return nil, false
 	}
-	return []string{i.TemplateDiscovery, i.TemplateRevision}, true
+	proof := []string{i.TemplateDiscovery, i.TemplateRevision}
+	if len(i.TemplateAdapters) == 0 {
+		return proof, i.TemplateDeployRevision == ""
+	}
+	if len(i.TemplateAdapters) > 2 || !ValidHash(i.TemplateDeployRevision) {
+		return nil, false
+	}
+	for index, adapter := range i.TemplateAdapters {
+		if !validTemplateDeploymentAdapter(adapter) || slices.Contains(i.TemplateAdapters[:index], adapter) {
+			return nil, false
+		}
+	}
+	return append(proof, TemplateDeploymentContract, i.TemplateDeployRevision, strings.Join(i.TemplateAdapters, ",")), true
 }
 
 func ValidTemplateProbePath(path string) bool {

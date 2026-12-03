@@ -102,6 +102,13 @@ if len(sys.argv) > 4 and sys.argv[4] == "template-sources":
     required.update(f"TestWordPressR604TemplateSources/{case}" for case in (
         "RealClassicThemeResolution", "BlockDatabasePrecedenceAndNavigation",
     ))
+    native = "TestWordPressR604TemplateSources/BlockDatabasePrecedenceAndNavigation/NativeBlockTemplateApplyAndRestore"
+    required.update({native, native + "/wp_template", native + "/wp_template_part"})
+    file_override = "TestWordPressR604TemplateSources/BlockDatabasePrecedenceAndNavigation/FileBackedOverrideLifecycle"
+    required.update({file_override, file_override + "/wp_template", file_override + "/wp_template_part"})
+
+if len(sys.argv) > 4 and sys.argv[4] == "theme-artifact":
+    required = {"TestWordPressThemeArtifactLifecycle"}
 
 with report.open("a") as dest:
     def record(status, name):

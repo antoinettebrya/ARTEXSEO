@@ -24,6 +24,9 @@ const workflowFindingsPrompt = `Return {"summary":"","observations":[{"path":"/"
 const workflowSpecialistRolesPrompt = "Research reports evidence and research gaps. Keyword classifies captured queries. Technical diagnoses recorded SEO signals. Content returns editorial briefs. On-page advises on title, description or H1. Internal Link recommends edges between approved captured paths. Image specifies requirements and alt text. WordPress reviews the recorded Bridge connection and object versions."
 
 func workflowSystemPrompt(stage db.SEOClaimedWorkflowStage) []string {
+	if db.IsSEOTemplateCandidateStage(stage.Type) {
+		return templateCandidatePrompt(stage.Type)
+	}
 	if db.IsSEOTopicStage(stage.Type) {
 		return topicSystemPrompt(stage)
 	}
@@ -115,7 +118,7 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 	}
 	failure := func(code string) (db.SEOWorkflowOutput, error) { return db.SEOWorkflowOutput{Error: code}, nil }
 	if stage.Type == db.SEOReleaseStage || stage.Type == db.SEOMonitorStage || stage.Type == db.SEOImageStage ||
-		stage.Type == db.SEOSearchStage || stage.Type == db.SEOPageCatalogStage {
+		stage.Type == db.SEOSearchStage || stage.Type == db.SEOPageCatalogStage || stage.Type == db.SEOTemplatePreviewStage || stage.Type == db.SEOTemplateVisualStage || stage.Type == db.SEOTemplatePublishStage {
 		if e.seoHostStage == nil {
 			return failure("host_stage_unavailable")
 		}
@@ -123,7 +126,7 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 		if stage.Type == db.SEOImageStage || stage.Type == db.SEOReleaseStage && stage.Content.HasImagePlan() {
 			timeout = 12 * time.Minute
 		}
-		if stage.Type == db.SEOSearchStage || stage.Type == db.SEOPageCatalogStage {
+		if stage.Type == db.SEOSearchStage || stage.Type == db.SEOPageCatalogStage || stage.Type == db.SEOTemplatePreviewStage || stage.Type == db.SEOTemplateVisualStage {
 			timeout = 8 * time.Minute
 		}
 		deadline := time.Now().Add(timeout)
@@ -144,6 +147,7 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 		return failure("invalid_workflow_snapshot")
 	}
 	if version := stage.Definition.ContractVersion; version != 0 && version != db.SEOSpecialistContractVersion &&
+		!(version == db.SEOTemplateCandidateContract && db.IsSEOTemplateCandidateStage(stage.Type)) &&
 		!(version == db.SEOTopicContractVersion && db.IsSEOTopicStage(stage.Type)) &&
 		(!db.IsSEOEditorialContract(version) || stage.Content == nil) {
 		return failure("invalid_workflow_snapshot")

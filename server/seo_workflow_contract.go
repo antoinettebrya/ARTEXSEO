@@ -240,6 +240,9 @@ func validWorkflowList(items []string, minItems, maxItems, maxBytes int) bool {
 }
 
 func parseWorkflowOutput(raw string, stage db.SEOClaimedWorkflowStage, input db.SEOWorkflowInput) (json.RawMessage, bool, error) {
+	if db.IsSEOTemplateCandidateStage(stage.Type) {
+		return parseTemplateCandidateOutput(raw, stage, input)
+	}
 	if db.IsSEOTopicStage(stage.Type) {
 		return parseSEOTopicOutput(raw, stage, input)
 	}

@@ -36,6 +36,7 @@ func (s *Server) scheduleSEORoutines(ctx context.Context) {
 		}})
 	}
 	if s.engine.seoPlanProvider != nil {
+		candidates = append(candidates, s.dueSEOTemplateImplementations(query)...)
 		topics, _ := s.m.pg.DueSEOTopicAdmissions(query)
 		for _, req := range topics {
 			candidates = append(candidates, seoRoutineCandidate{req.Site, "topic", func(ctx context.Context) bool {

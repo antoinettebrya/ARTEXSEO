@@ -16,7 +16,10 @@ import (
 
 const seoPageCatalogRoute = "/api/seo/v1/sites/{site}/page-catalog"
 
+const seoTemplatePreviewRoute = "/api/seo/v1/sites/{site}/template-previews/{task}/{width}"
+
 func (s *Server) registerSEOPageCatalog(mux *http.ServeMux) {
+	mux.HandleFunc("GET "+seoTemplatePreviewRoute, s.getSEOTemplatePreviewImage)
 	mux.HandleFunc("GET "+seoPageCatalogRoute, s.getSEOPageCatalog)
 	mux.HandleFunc("GET "+seoTemplateCatalogRoute, s.getSEOTemplateCatalog)
 	mux.HandleFunc("PUT "+seoTemplateCatalogRoute+"/policy", s.saveSEOTemplatePolicy)

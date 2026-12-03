@@ -59,6 +59,10 @@ const defaultSettings: Settings = {
 };
 
 const states: Record<string, string> = {
+  template_release_verified: "主题已发布并回读验证", template_release_restored: "主题已条件恢复并回读验证",
+  template_delivery_unknown: "主题发布待对账", template_readback_pending: "主题发布等待公开回读",
+  template_restore_pending: "等待原操作恢复", template_restore_readback_pending: "主题恢复等待公开回读",
+  template_release_conflict: "主题版本冲突",
   total: "总资产", checked: "已检查", pending: "待检查", recorded: "已归档", checked_page: "已检查", inventory_absent: "等待核实目录缺失",
   unchanged: "无需修改", opportunity: "待优化", executing: "执行中", verified: "已验证更新", verified_update: "已验证更新",
   waiting_evidence: "等待证据", unsupported: "暂不支持", out_of_scope: "范围外", conflict: "对象冲突",

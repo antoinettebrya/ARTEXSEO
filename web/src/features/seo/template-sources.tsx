@@ -20,6 +20,8 @@ interface Settings {
   asset_prefixes: string[];
   batch_size: number;
   interval_hours: number;
+  implementation?: { stylesheet: string; routes: string[]; files: string[]; max_repairs: number; auto_publish?: boolean };
+
 }
 
 interface Source {
@@ -129,6 +131,10 @@ function TemplatePolicyForm({ data, path, refresh }: { data: View; path: string;
   const [policy, setPolicy] = useState(initial);
   const [routes, setRoutes] = useState(initial.routes?.join("\n") ?? "/");
   const [prefixes, setPrefixes] = useState(initial.asset_prefixes?.join("\n") ?? "/");
+  const [implement, setImplement] = useState(Boolean(initial.implementation));
+  const [implementation, setImplementation] = useState(initial.implementation ?? { stylesheet: "", routes: ["/"], files: [], max_repairs: 1, auto_publish: false });
+  const [files, setFiles] = useState(initial.implementation?.files.join("\n") ?? "");
+  const [impact, setImpact] = useState(initial.implementation?.routes.join("\n") ?? "/");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   function lines(text: string) {
@@ -140,7 +146,8 @@ function TemplatePolicyForm({ data, path, refresh }: { data: View; path: string;
     setError("");
     try {
       await http(path + "/policy", { method: "PUT", body: JSON.stringify({ expected_revision: data.policy?.revision ?? 0,
-        settings: { ...policy, routes: lines(routes), asset_prefixes: lines(prefixes) } }) });
+        settings: { ...policy, routes: lines(routes), asset_prefixes: lines(prefixes),
+          implementation: policy.enabled && implement ? { ...implementation, files: lines(files), routes: lines(impact) } : undefined } }) });
       refresh();
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
@@ -159,6 +166,18 @@ function TemplatePolicyForm({ data, path, refresh }: { data: View; path: string;
           <label className="space-y-1">目录范围，每行一个<Textarea rows={4} value={prefixes} onChange={(e) => setPrefixes(e.target.value)} /></label>
           <label className="space-y-1">每批路径数<Input type="number" min={1} max={12} value={policy.batch_size} onChange={(e) => setPolicy({ ...policy, batch_size: Number(e.target.value) })} /></label>
           <label className="space-y-1">采集间隔（小时）<Input type="number" min={1} max={720} value={policy.interval_hours} onChange={(e) => setPolicy({ ...policy, interval_hours: Number(e.target.value) })} /></label>
+        </fieldset>
+        <fieldset className="grid gap-3 border-t pt-3 text-sm sm:grid-cols-2" disabled={!data.can_manage || busy}>
+          <label className="flex items-center gap-2"><input type="checkbox" checked={implement} onChange={(e) => setImplement(e.target.checked)} />允许自建经典主题生成候选</label>
+          <label className="flex items-center gap-2"><input type="checkbox" disabled={!implement} checked={Boolean(implementation.auto_publish)}
+            onChange={(e) => setImplementation({ ...implementation, auto_publish: e.target.checked })} />授权已验证候选自动发布</label>
+          {implement && <>
+            <label className="space-y-1">已登记主题标识<Input required value={implementation.stylesheet} onChange={(e) => setImplementation({ ...implementation, stylesheet: e.target.value })} /></label>
+            <label className="space-y-1">自动修复上限<Input type="number" min={0} max={2} value={implementation.max_repairs}
+              onChange={(e) => setImplementation({ ...implementation, max_repairs: Number(e.target.value) })} /></label>
+            <label className="space-y-1">受影响的公开路径，每行一个<Textarea rows={3} value={impact} onChange={(e) => setImpact(e.target.value)} /></label>
+            <label className="space-y-1">已发现并授权的 PHP 或 CSS 文件，每行一个<Textarea rows={3} value={files} onChange={(e) => setFiles(e.target.value)} /></label>
+          </>}
         </fieldset>
         {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
         {data.can_manage && <Button type="submit" disabled={busy}>保存模板采集策略</Button>}

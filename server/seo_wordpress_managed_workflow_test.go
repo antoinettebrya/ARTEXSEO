@@ -87,6 +87,11 @@ echo wp_insert_post(array('post_type'=>'page','post_name'=>$slug,'post_title'=>'
 		}()
 		wpFixtureCLI(t, "option", "update", "page_on_front", rawID)
 		wpFixtureCLI(t, "option", "update", "show_on_front", "page")
+		// Yoast created the object's indexable before WordPress made it the
+		// homepage. Reindex the disposable site using the newly active route.
+		if wpFixtureCLI(t, "eval", "echo defined('WPSEO_VERSION') ? 'yes' : 'no';") == "yes" {
+			wpFixtureCLI(t, "yoast", "index", "--reindex", "--skip-confirmation")
+		}
 	}
 	wpFixtureCLI(t, "eval", "sleep(1);")
 	credential := wordpress.Credential{Login: "fixture-release", Signing: wp.credential.Signing,
@@ -98,6 +103,13 @@ echo wp_insert_post(array('post_type'=>'page','post_name'=>$slug,'post_title'=>'
 		Pages: []string{"/", fixturePath}}
 	f := newSEOImageWorkflowTestForSite(t, seoImageWorkflowCase{}, site, fixturePath)
 	f.s.seoWordPressTransport = scope
+	if home {
+		public, err := wordpress.ProbePublicPage(ctx, site.Origin, "/", scope)
+		if err != nil || !sameSEOAssetPath(public.URL, site.Origin, "/") ||
+			public.Canonical != "" && !sameSEOAssetPath(public.Canonical, site.Origin, "/") {
+			t.Fatalf("isolated homepage public routing did not settle: URL=%q canonical=%q %v", public.URL, public.Canonical, err)
+		}
+	}
 	armSEOReleaseFixture(t, f.s, site, f.owner, seoReleaseWorkflowFixture{transport: scope, credential: credential})
 	policy := db.SEOAutonomousPolicyChange{Revision: 1, Enabled: true, Settings: db.SEOAutonomousSettings{
 		AllowedContentTypes: []string{"article"}, AllowedPaths: []string{fixturePath},

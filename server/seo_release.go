@@ -641,6 +641,15 @@ func (s *Server) executeSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 }
 
 func (s *Server) runSEOHostStage(ctx context.Context, stage db.SEOClaimedWorkflowStage, token string) (db.SEOWorkflowOutput, error) {
+	if stage.Type == db.SEOTemplatePublishStage {
+		return s.runSEOTemplatePublish(ctx, stage, token)
+	}
+	if stage.Type == db.SEOTemplateVisualStage {
+		return s.runSEOTemplateVisual(ctx, stage, token)
+	}
+	if stage.Type == db.SEOTemplatePreviewStage {
+		return s.runSEOTemplatePreview(ctx, stage, token)
+	}
 	if stage.Type == db.SEOPageCatalogStage {
 		return s.runSEOPageCatalog(ctx, stage, token)
 	}

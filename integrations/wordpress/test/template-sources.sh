@@ -1,10 +1,17 @@
 # shellcheck shell=bash
 # Runs after the regular Bridge fixture cases. Themes are changed only here.
-wp cap add artexseo-release artexseo_discover_templates
+wp cap add artexseo-release artexseo_discover_templates artexseo_deploy_block_templates
 set_bridge_config "define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');
 define('ARTEXSEO_PILOT_USER_ID', $release_user);
-define('ARTEXSEO_BRIDGE_TEMPLATE_DISCOVERY_ENABLED', true);"
+define('ARTEXSEO_BRIDGE_TEMPLATE_DISCOVERY_ENABLED', true);
+define('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_DEPLOY_ENABLED', true);
+define('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_TARGETS', array(
+  array('kind' => 'wp_template', 'block_id' => 'artex-source-block//front-page', 'create_override' => true),
+  array('kind' => 'wp_template_part', 'block_id' => 'artex-source-block//header', 'create_override' => true)
+));"
 export ARTEX_WP_FIXTURE_TEMPLATE_REQUIRED=1
+export ARTEX_WP_FIXTURE_TEMPLATE_DEPLOY_REQUIRED=1
+export ARTEX_WP_FIXTURE_FILE_TEMPLATE_DEPLOY_REQUIRED=1
 if go test -json -race -p 1 -count=1 ./internal/wordpress -run '^TestWordPressR604TemplateSources$' > "$fixture/template-tests.json"; then
   go_result=0
 else

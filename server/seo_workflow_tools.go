@@ -66,6 +66,7 @@ func (r *seoRegistry) workflowInputs(ctx context.Context, stage db.SEOClaimedWor
 	input := db.SEOWorkflowInput{SEOTaskDetails: stage.SEOTaskDetails, Definition: stage.Definition}
 	editorial := db.IsSEOEditorialContract(stage.Definition.ContractVersion)
 	topicStage := db.IsSEOTopicStage(stage.Type)
+	templateStage := db.IsSEOTemplateCandidateStage(stage.Type)
 	if !editorial {
 		input.Scope.Paths = stage.Definition.Paths
 	}
@@ -73,7 +74,7 @@ func (r *seoRegistry) workflowInputs(ctx context.Context, stage db.SEOClaimedWor
 	if err != nil {
 		return input, err
 	}
-	if stage.Role == db.SEOContentRole && !editorial {
+	if stage.Role == db.SEOContentRole && !editorial && !templateStage {
 		allowedSkills = []string{"content-brief"}
 	}
 	loaded, err := loadSkillsConfined(r.skillDir)
@@ -119,7 +120,7 @@ func (r *seoRegistry) workflowInputs(ctx context.Context, stage db.SEOClaimedWor
 		return input, err
 	}
 	switch {
-	case editorial || topicStage:
+	case editorial || topicStage || templateStage:
 		// Editorial and topic contracts already carry their own frozen evidence.
 	case stage.Role == db.SEOMasterRole || stage.Role == db.SEOPlanningRole:
 		input.Search = db.SummarizeSEOSearchEvidence(search, input.Scope, 2600)
@@ -142,6 +143,13 @@ func (r *seoRegistry) workflowInputs(ctx context.Context, stage db.SEOClaimedWor
 			return input, err
 		}
 		allowed, input.Search = nil, nil
+	}
+	if templateStage {
+		input.Template, err = r.pg.BuildSEOTemplateCandidateInput(ctx, stage)
+		if err != nil {
+			return input, err
+		}
+		allowed = nil
 	}
 	if editorial {
 		input.Editorial, err = r.pg.BuildSEOEditorialInput(ctx, stage)
