@@ -56,6 +56,16 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 	if err != nil {
 		return db.SEOWorkflowOutput{}, err
 	}
+	if op != nil {
+		operation := op.Artifact.ID
+		restored, err := ledger.ReconcileSEOTemplateFileRestore(ctx, stage.SharedTaskID, stage.Intent, token, operation)
+		if err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		if restored {
+			return state("template_release_restored", false, map[string]string{"operation_id": operation})
+		}
+	}
 	proof, exists, err := ledger.SEOTemplatePreview(ctx, stage.SiteID, stage.TaskID)
 	if err != nil {
 		return db.SEOWorkflowOutput{}, err
@@ -128,8 +138,10 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 		return db.SEOWorkflowOutput{}, err
 	}
 	switch dispatch.State {
-	case "verified", "restored":
+	case "verified":
 		return state("template_release_"+dispatch.State, false, detail)
+	case "restored":
+		return state("template_restore_evidence_missing", false, detail)
 	case "rejected", "not_executed", "conflict", "authority_changed":
 		return state(dispatch.Reason, false, detail)
 	}
@@ -209,13 +221,10 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 			}
 			return state("template_restore_readback_pending", true, receipt)
 		}
-		if err := record("restored", receipt); err != nil {
+		if err := ledger.CompleteSEOTemplateFileRestore(ctx, stage.SharedTaskID, stage.Intent, token, receipt); err != nil {
 			return db.SEOWorkflowOutput{}, err
 		}
-		if err := observe("apply", "restored", "template_release_restored"); err != nil {
-			return db.SEOWorkflowOutput{}, err
-		}
-		return finish("restore", "restored", "template_release_restored", receipt)
+		return state("template_release_restored", false, receipt)
 	}
 	if receipt.State == "restored" {
 		return verifyRestored(receipt)

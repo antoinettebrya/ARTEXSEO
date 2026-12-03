@@ -157,6 +157,30 @@ WHERE (site_id,task_id)=($1,$2) AND state IN `+templateDispatchPending+` AND rec
 	return pending, err
 }
 
+// settleSEOTemplateRestore runs in the same leased transaction as the
+// verified restore evidence. Either both dispatches reach restored or neither does.
+func settleSEOTemplateRestore(tx *SEOBridgeTx, task lockedSEOWorkflow, transport, parent, restore string) error {
+	var eligible int
+	err := tx.q.QueryRowContext(tx.ctx, `SELECT count(*) FROM seo.template_dispatches
+WHERE (site_id,task_id,transport)=($1,$2,$3)
+AND (action,operation_id) IN (('apply',$4::uuid),('restore',$5::uuid))
+AND (state='restored' OR state IN `+templateDispatchPending+`)`, task.site, task.task, transport, parent, restore).Scan(&eligible)
+	if err != nil {
+		return err
+	}
+	if eligible != 2 {
+		return ErrSEOReleaseAuthority
+	}
+	_, err = tx.q.ExecContext(tx.ctx, `WITH settled AS (
+UPDATE seo.template_dispatches SET state='restored',reason='template_release_restored',next_at=NULL
+WHERE (site_id,task_id,transport)=($1,$2,$3)
+AND (action,operation_id) IN (('apply',$4::uuid),('restore',$5::uuid))
+AND state IN `+templateDispatchPending+` RETURNING *)
+INSERT INTO seo.template_dispatch_events(site_id,operation_id,action,state,attempt,reason)
+SELECT site_id,operation_id,action,state,attempts,reason FROM settled`, task.site, task.task, transport, parent, restore)
+	return err
+}
+
 func stopSEOTemplateDispatches(ctx context.Context, tx *sql.Tx, shared int64, reason string) error {
 	_, err := tx.ExecContext(ctx, `WITH closed AS (
 UPDATE seo.template_dispatches dispatch SET state=CASE

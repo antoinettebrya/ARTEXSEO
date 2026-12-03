@@ -171,3 +171,60 @@ ON CONFLICT DO NOTHING`, task.site, task.task, operation, raw)
 	}
 	return tx.Commit()
 }
+
+func (d *DB) CompleteSEOTemplateFileRestore(ctx context.Context, shared, intent int64, token string, receipt themeartifact.Receipt) error {
+	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)
+	if err != nil {
+		return err
+	}
+	defer tx.Close()
+	body, err := json.Marshal(receipt)
+	if err != nil {
+		return err
+	}
+	_, err = tx.q.ExecContext(ctx, `INSERT INTO seo.template_file_release_events(site_id,task_id,event,record)
+SELECT site_id,task_id,'restored',$4::jsonb FROM seo.template_file_releases
+WHERE (site_id,task_id,operation_id)=($1,$2,$3)
+ON CONFLICT DO NOTHING`, task.site, task.task, receipt.Operation, body)
+	if err != nil {
+		return err
+	}
+	complete, err := reconcileSEOTemplateFileRestore(tx, task, receipt.Operation)
+	if err != nil {
+		return err
+	}
+	if !complete {
+		return ErrSEOReleaseAuthority
+	}
+	return tx.Commit()
+}
+
+// ReconcileSEOTemplateFileRestore completes an interrupted legacy settlement
+// using the already verified restore evidence. It performs no remote operation.
+func (d *DB) ReconcileSEOTemplateFileRestore(ctx context.Context, shared, intent int64, token, operation string) (bool, error) {
+	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Close()
+	complete, err := reconcileSEOTemplateFileRestore(tx, task, operation)
+	if err != nil || !complete {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+func reconcileSEOTemplateFileRestore(tx *SEOBridgeTx, task lockedSEOWorkflow, operation string) (bool, error) {
+	var verified bool
+	err := tx.q.QueryRowContext(tx.ctx, `SELECT EXISTS (
+SELECT 1 FROM seo.template_file_releases r JOIN seo.template_file_release_events e USING(site_id,task_id)
+WHERE (r.site_id,r.task_id,r.operation_id,e.event)=($1,$2,$3,'restored')
+AND e.record->>'operation_id'=r.operation_id::text AND e.record->>'status'='restored'
+AND e.record->>'payload_sha256'=r.record->>'payload_sha256'
+AND e.record->>'source_manifest_sha256'=r.record#>>'{artifact,source_manifest_sha256}'
+AND e.record->>'target_manifest_sha256'=r.record#>>'{artifact,target_manifest_sha256}')`, task.site, task.task, operation).Scan(&verified)
+	if err != nil || !verified {
+		return false, err
+	}
+	return true, settleSEOTemplateRestore(tx, task, "file", operation, operation)
+}
