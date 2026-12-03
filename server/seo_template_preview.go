@@ -21,16 +21,20 @@ import (
 )
 
 type seoTemplatePreviewRequest struct {
-	Contract   string               `json:"contract_version"`
-	Site       string               `json:"site_id"`
-	Task       string               `json:"task_id"`
-	Theme      string               `json:"stylesheet"`
-	Source     string               `json:"source_manifest_sha256"`
-	Target     string               `json:"target_manifest_sha256"`
-	Candidate  string               `json:"candidate_sha256"`
-	Generation string               `json:"candidate_directory"`
-	Routes     []string             `json:"routes"`
-	Changes    []themeartifact.File `json:"changed_files"`
+	Contract    string                         `json:"contract_version"`
+	Site        string                         `json:"site_id"`
+	Task        string                         `json:"task_id"`
+	Theme       string                         `json:"stylesheet"`
+	Source      string                         `json:"source_manifest_sha256"`
+	Target      string                         `json:"target_manifest_sha256"`
+	Candidate   string                         `json:"candidate_sha256"`
+	Generation  string                         `json:"candidate_directory"`
+	Routes      []string                       `json:"routes"`
+	Changes     []themeartifact.File           `json:"changed_files"`
+	Block       *wordpress.BlockTemplateSource `json:"native_block,omitempty"`
+	NativePatch string                         `json:"native_patch,omitempty"`
+	Elementor   *wordpress.ElementorDocument   `json:"native_elementor,omitempty"`
+	Attachments []int64                        `json:"approved_attachment_ids,omitempty"`
 }
 
 func executeSEOTemplatePreview(ctx context.Context, executable string, request seoTemplatePreviewRequest) (db.SEOTemplateRenderedPreview, error) {
@@ -74,7 +78,7 @@ func executeSEOTemplatePreview(ctx context.Context, executable string, request s
 	}
 	for _, finding := range result.Failures {
 		if finding.Route != "" && !slices.Contains(request.Routes, finding.Route) ||
-			!slices.Contains([]string{"php_syntax", "php_display_scope", "native_template", "content", "navigation", "indexing", "render"}, finding.Check) ||
+			!slices.Contains([]string{"php_syntax", "php_display_scope", "block_schema", "elementor_native_schema", "editor_reopen", "native_template", "content", "navigation", "indexing", "render"}, finding.Check) ||
 			strings.TrimSpace(finding.Detail) == "" || len(finding.Detail) > 700 || strings.ContainsFunc(finding.Detail, unicode.IsControl) {
 			return db.SEOTemplateRenderedPreview{}, db.ErrSEOTaskInput
 		}
@@ -100,19 +104,37 @@ func (s *Server) runSEOTemplatePreview(ctx context.Context, stage db.SEOClaimedW
 			return db.SEOWorkflowOutput{Error: "isolated_template_renderer_unavailable"}, nil
 		}
 		run, candidate := prepared.Run, prepared.Candidate
-		store := themeartifact.Store{Root: config.Root, Policy: themeartifact.Policy{
-			Site: stage.SiteID, Theme: run.Policy.Theme, Revision: run.PolicyRevision, Routes: run.Policy.Routes, Files: run.Policy.Files,
-		}}
-		generation, err := store.PreparePreview(run.SourceHash, candidate.TargetHash, candidate.Changes)
-		if errors.Is(err, themeartifact.ErrConflict) {
-			return db.SEOWorkflowOutput{Error: "template_source_changed"}, nil
-		}
-		if err != nil {
-			return db.SEOWorkflowOutput{Error: "template_preview_generation_failed"}, nil
-		}
 		request := seoTemplatePreviewRequest{Contract: "WordPressThemePreview@1", Site: stage.SiteID, Task: stage.TaskID,
-			Theme: run.Policy.Theme, Source: generation.Source, Target: generation.Target, Candidate: candidate.Hash,
-			Generation: generation.Directory, Routes: run.Policy.Routes}
+			Theme: run.Policy.Theme, Source: run.SourceHash, Target: candidate.TargetHash, Candidate: candidate.Hash, Routes: run.Policy.Routes}
+		if run.Elementor != nil {
+			if len(candidate.Changes) != 1 || candidate.Changes[0].Path != "document.json" {
+				return db.SEOWorkflowOutput{Error: "template_native_patch_unverified"}, nil
+			}
+			var edits wordpress.ElementorEdits
+			if json.Unmarshal(candidate.Changes[0].Data, &edits) != nil ||
+				!run.Elementor.AllowsEdits(edits, run.Policy.ElementorAttachments) {
+				return db.SEOWorkflowOutput{Error: "template_native_patch_unverified"}, nil
+			}
+			request.Elementor, request.NativePatch, request.Attachments = run.Elementor,
+				string(candidate.Changes[0].Data), run.Policy.ElementorAttachments
+		} else if run.Block != nil {
+			if len(candidate.Changes) != 1 || candidate.Changes[0].Path != "template.html" {
+				return db.SEOWorkflowOutput{Error: "template_native_patch_unverified"}, nil
+			}
+			request.Block, request.NativePatch = run.Block, string(candidate.Changes[0].Data)
+		} else {
+			store := themeartifact.Store{Root: config.Root, Policy: themeartifact.Policy{
+				Site: stage.SiteID, Theme: run.Policy.Theme, Revision: run.PolicyRevision, Routes: run.Policy.Routes, Files: run.Policy.Files,
+			}}
+			generation, err := store.PreparePreview(run.SourceHash, candidate.TargetHash, candidate.Changes)
+			if errors.Is(err, themeartifact.ErrConflict) {
+				return db.SEOWorkflowOutput{Error: "template_source_changed"}, nil
+			}
+			if err != nil {
+				return db.SEOWorkflowOutput{Error: "template_preview_generation_failed"}, nil
+			}
+			request.Generation = generation.Directory
+		}
 		hashes := map[string]bool{}
 		for _, source := range run.SourceManifest {
 			hashes[source.Hash] = true
@@ -128,6 +150,9 @@ func (s *Server) runSEOTemplatePreview(ctx context.Context, stage db.SEOClaimedW
 		if len(packet.Failures) > 0 {
 			out, err := json.Marshal(map[string]any{"failures": packet.Failures})
 			return db.SEOWorkflowOutput{Result: out, Error: "template_preview_failed"}, err
+		}
+		if run.Elementor != nil && wordpress.ValidHash(packet.NativeTarget) {
+			hashes[packet.NativeTarget] = true
 		}
 		for i := range packet.Captures {
 			frame := &packet.Captures[i]

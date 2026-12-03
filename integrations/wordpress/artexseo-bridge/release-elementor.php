@@ -5,6 +5,7 @@ if (!defined('ABSPATH')) {
 
 const ARTEXSEO_ELEMENTOR_DOCUMENT = 'ElementorDocument@1';
 const ARTEXSEO_ELEMENTOR_EDITS = 'ElementorEdits@1';
+const ARTEXSEO_ELEMENTOR_PLAN = 'ElementorDeploymentPlan@1';
 const ARTEXSEO_ELEMENTOR_VERSION = '4.4.2';
 
 // Hash the native settings as well as the complete element tree. Defaults,
@@ -356,6 +357,72 @@ function artexseo_elementor_deployment_snapshot(array $target): array {
     return $current;
 }
 
+function artexseo_elementor_read_document(WP_REST_Request $request): WP_REST_Response|WP_Error {
+    $identity = artexseo_release_identity_record();
+    $secret = artexseo_bridge_secret();
+    $nonce = $request->get_param('challenge');
+    $id = (int) $request['id'];
+    $kind = $request->get_param('kind');
+    $path = $request->get_param('path');
+    if (!in_array('elementor_document', $identity['template_deployment_adapters'] ?? array(), true) ||
+        !in_array($kind, array('post', 'page'), true) || !is_string($path) || !artexseo_elementor_local_path($path) ||
+        !artexseo_release_managed_authorized($identity, $kind, $path, false, true) ||
+        !artexseo_inventory_valid_proof($nonce, $request->get_param('expires_ms'), $request->get_param('proof'), $identity, $secret,
+            array(ARTEXSEO_TEMPLATE_DEPLOY_CONTRACT, 'elementor-read'), array($kind, $id, $path))) {
+        return artexseo_bridge_error('elementor_document_permit', 403);
+    }
+    try {
+        $current = artexseo_elementor_deployment_snapshot(array('object_id' => $id, 'object_type' => $kind,
+            'document_type' => 'wp-' . $kind, 'path' => $path));
+        return artexseo_inventory_signed($current['snapshot'], 'elementor-document', ARTEXSEO_TEMPLATE_DEPLOY_CONTRACT, $nonce, $identity, $secret);
+    } catch (DomainException $error) {
+        return artexseo_bridge_error($error->getMessage(), 409);
+    } catch (Throwable $error) {
+        return artexseo_bridge_error('elementor_document_unavailable', 503);
+    }
+}
+
+function artexseo_elementor_preflight(WP_REST_Request $request): WP_REST_Response|WP_Error {
+    $identity = artexseo_release_identity_record();
+    $secret = artexseo_bridge_secret();
+    $packet = $request->get_json_params();
+    $id = (int) $request['id'];
+    if (!in_array('elementor_document', $identity['template_deployment_adapters'] ?? array(), true) ||
+        !is_array($packet) || !artexseo_bridge_keys($packet, array('challenge', 'expires_ms', 'proof', 'patch')) ||
+        !is_string($packet['patch']) || strlen($packet['patch']) > 512 * 1024 ||
+        !artexseo_inventory_valid_proof($packet['challenge'], $packet['expires_ms'], $packet['proof'], $identity, $secret,
+            array(ARTEXSEO_TEMPLATE_DEPLOY_CONTRACT, 'elementor-preflight'), array($id, hash('sha256', $packet['patch'])))) {
+        return artexseo_bridge_error('elementor_preflight_permit', 403);
+    }
+    try {
+        $patch = json_decode($packet['patch'], true, 32, JSON_THROW_ON_ERROR);
+        if (!is_array($patch) || !artexseo_bridge_keys($patch, array('object_id', 'object_type', 'document_type', 'path', 'edits',
+            'approved_attachment_ids')) || ($patch['object_id'] ?? null) !== $id) {
+            throw new DomainException('elementor_deployment_patch_shape');
+        }
+        $target = artexseo_elementor_deployment_target($patch);
+        $current = artexseo_elementor_deployment_snapshot($target);
+        $plan = artexseo_elementor_plan($current, artexseo_elementor_approved_edits($patch));
+        return artexseo_inventory_signed($target + array('contract_version' => ARTEXSEO_ELEMENTOR_PLAN,
+            'source_hash' => $current['snapshot']['source_hash'], 'target_hash' => $plan['target_hash'],
+            'patch_sha256' => hash('sha256', $packet['patch'])), 'elementor-plan',
+            ARTEXSEO_TEMPLATE_DEPLOY_CONTRACT, $packet['challenge'], $identity, $secret);
+    } catch (DomainException|JsonException $error) {
+        return artexseo_bridge_error($error instanceof JsonException ? 'elementor_deployment_patch_shape' : $error->getMessage(), 409);
+    } catch (Throwable $error) {
+        return artexseo_bridge_error('elementor_preflight_unavailable', 503);
+    }
+}
+
+add_action('rest_api_init', static function (): void {
+    register_rest_route('artexseo/v3', '/template-deployments/elementor/(?P<id>[1-9][0-9]{0,18})', array(
+        'methods' => 'GET', 'callback' => 'artexseo_elementor_read_document', 'permission_callback' => 'artexseo_release_auth',
+    ));
+    register_rest_route('artexseo/v3', '/template-deployments/elementor/(?P<id>[1-9][0-9]{0,18})/preflight', array(
+        'methods' => 'POST', 'callback' => 'artexseo_elementor_preflight', 'permission_callback' => 'artexseo_release_auth',
+    ));
+});
+
 function artexseo_elementor_deployment_apply(mysqli $db, array $wire, array $patch, ?array $parent): array {
     $keys = array('object_id', 'object_type', 'document_type', 'path');
     if ($parent === null) {
@@ -414,22 +481,7 @@ function artexseo_elementor_deployment_save(mysqli $db, array $wire, array $patc
         }
         $edits = $stored['rollback_patch'];
     } else {
-        $assets = $patch['approved_attachment_ids'];
-        $edits = $patch['edits'];
-        if (!is_array($assets) || !array_is_list($assets) || count($assets) > 24 ||
-            !is_array($edits) || !is_array($edits['changes'] ?? null)) {
-            throw new DomainException('elementor_deployment_assets');
-        }
-        foreach ($assets as $asset) {
-            if (!is_int($asset) || $asset <= 0) {
-                throw new DomainException('elementor_deployment_assets');
-            }
-        }
-        foreach ($edits['changes'] as $change) {
-            if (is_array($change) && ($change['field'] ?? '') === 'image' && !in_array($change['value'] ?? 0, $assets, true)) {
-                throw new DomainException('elementor_deployment_asset_not_approved');
-            }
-        }
+        $edits = artexseo_elementor_approved_edits($patch);
     }
     $plan = artexseo_elementor_plan($current, $edits);
     if ($plan['target_hash'] !== $wire['target_version']) {
@@ -438,6 +490,26 @@ function artexseo_elementor_deployment_save(mysqli $db, array $wire, array $patc
     $saved = artexseo_elementor_save_native($current, $plan);
     return array('target' => $target, 'before_version' => $wire['base_version'], 'after_version' => $saved['source_hash'],
         'private_restore' => array('rollback_patch' => $plan['rollback_patch']));
+}
+
+function artexseo_elementor_approved_edits(array $patch): array {
+    $assets = $patch['approved_attachment_ids'];
+    $edits = $patch['edits'];
+    if (!is_array($assets) || !array_is_list($assets) || count($assets) > 24 ||
+        !is_array($edits) || !is_array($edits['changes'] ?? null)) {
+        throw new DomainException('elementor_deployment_assets');
+    }
+    foreach ($assets as $asset) {
+        if (!is_int($asset) || $asset <= 0) {
+            throw new DomainException('elementor_deployment_assets');
+        }
+    }
+    foreach ($edits['changes'] as $change) {
+        if (is_array($change) && ($change['field'] ?? '') === 'image' && !in_array($change['value'] ?? 0, $assets, true)) {
+            throw new DomainException('elementor_deployment_asset_not_approved');
+        }
+    }
+    return $edits;
 }
 
 function artexseo_elementor_deployment_after_commit(array $target): void {

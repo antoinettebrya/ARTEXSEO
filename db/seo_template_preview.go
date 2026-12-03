@@ -30,6 +30,7 @@ type SEOTemplateRenderedPreview struct {
 	Checks           []string                    `json:"checks"`
 	Captures         []SEOTemplateRenderCapture  `json:"captures"`
 	Failures         []SEOTemplatePreviewFailure `json:"failures,omitempty"`
+	NativeTarget     string                      `json:"native_target_sha256,omitempty"`
 }
 
 type SEOTemplatePreviewFailure struct {
@@ -45,6 +46,7 @@ type SEOTemplatePreviewProof struct {
 	StaticProof      string                   `json:"static_validation_sha256"`
 	Checks           []string                 `json:"checks"`
 	Frames           []SEOTemplateFrameDigest `json:"frames"`
+	NativeTarget     string                   `json:"native_target_sha256,omitempty"`
 }
 
 type SEOTemplateFrameDigest struct {
@@ -80,13 +82,21 @@ ORDER BY c.revision DESC LIMIT 1`, task.site, task.task).Scan(&revision, &approv
 		return proof, err
 	}
 	proof = SEOTemplatePreviewProof{Candidate: approved, Target: target, StaticProof: packet.StaticProof,
-		WordPressVersion: packet.WordPressVersion, Checks: packet.Checks}
+		WordPressVersion: packet.WordPressVersion, Checks: packet.Checks, NativeTarget: packet.NativeTarget}
 	if packet.Contract != "WordPressThemePreview@1" || packet.Candidate != approved || packet.Target != target ||
 		!wordpress.ValidHash(packet.StaticProof) || packet.WordPressVersion == "" || len(packet.WordPressVersion) > 24 ||
-		len(packet.Captures) != 2*len(run.Policy.Routes) || len(packet.Checks) > 16 {
+		run.Elementor != nil && !wordpress.ValidHash(packet.NativeTarget) || len(packet.Captures) != 2*len(run.Policy.Routes) || len(packet.Checks) > 16 {
 		return proof, ErrSEOTaskInput
 	}
-	for _, check := range []string{"php_syntax", "php_display_scope", "native_template", "content", "navigation", "indexing"} {
+	checks := []string{"native_template", "content", "navigation", "indexing"}
+	if run.Block != nil {
+		checks = append(checks, "block_schema")
+	} else if run.Elementor != nil {
+		checks = append(checks, "elementor_native_schema", "editor_reopen")
+	} else {
+		checks = append(checks, "php_syntax", "php_display_scope")
+	}
+	for _, check := range checks {
 		if !slices.Contains(packet.Checks, check) {
 			return proof, ErrSEOTaskInput
 		}

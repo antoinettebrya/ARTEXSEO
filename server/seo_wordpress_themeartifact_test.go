@@ -130,6 +130,9 @@ func TestWordPressThemeArtifactLifecycle(t *testing.T) {
 	if readback := themeArtifactScreens(t, "active", deployedLabel); !slices.Equal(readback, previews) {
 		t.Fatal("out-of-process restore did not restore the exact verified render")
 	}
+	t.Run("SharedRuntimePreviewVisualAndPublish", func(t *testing.T) {
+		assertSharedWordPressTemplateRuntime(t, root, driver, socket, store.Policy, candidate)
+	})
 }
 
 func themeArtifactDriver(t *testing.T, driver, action string) {

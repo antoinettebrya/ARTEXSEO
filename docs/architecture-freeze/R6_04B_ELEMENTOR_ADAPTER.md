@@ -5,6 +5,8 @@
 ## 合同
 
 - `ElementorDocument@1` 绑定 Elementor 版本、文档类型、WordPress 对象 ID、作者、公开 URL 和原生树及文档设置的摘要。对外仅投影经过验证的编辑槽位。公开页面的模板发现证据单独记录。
+- 已发布的受管普通文档可以从 Bridge 的 `/wp-json/artexseo/v3/template-deployments/elementor/<id>` 读取编辑槽位。读取要求有效应用密码和 HMAC，绑定站点、当前能力、文档类型、对象 ID 和确切路径。
+- 同一路径下的 `/preflight` 对已签名的原始补丁计算 `ElementorDeploymentPlan@1`。计划包含确切对象范围、当前原生摘要、目标原生摘要和原始补丁摘要。预检期间原生保存次数为 0。发布仍需独立 QA、实际预览证据和统一部署许可。
 - `ElementorEdits@1` 每次允许最多 24 个槽位编辑。支持标题、受限正文、替换同站已批准图片、修改自定义图注、按钮文本及同站链接，以及容器的四种 flex 方向。
 - 动态绑定和全局绑定槽位不可编辑。保留未列入白名单的组件、字段、节点顺序及其原生设置。Elementor Library、Theme Builder 公共模板、Atomic 元素和第三方组件没有独立写入能力。
 - 原生预检根据冻结摘要计算目标摘要与补丁摘要。原 Bridge 托管锁、授权和回执时，可调用原生保存函数。适配器在同一个连接上锁定目标及其元数据，复核编辑权限、编辑器锁及 CAS，再通过 Elementor Document 保存。原生保存会重建 WordPress 的内容投影，并失效页面 CSS 和文档缓存。适配器重开原生文档，核对新摘要后才允许调用方提交事务。 [Elementor 保存行为](https://plugins.svn.wordpress.org/elementor/tags/4.4.2/core/base/document.php) · [保存后的 WordPress 钩子](https://developers.elementor.com/docs/hooks/save-editor-data.html)
@@ -22,6 +24,14 @@ bash integrations/wordpress/test/elementor-isolated.sh
 
 测试在 WordPress 7.1.5、PHP 8.3.37、MariaDB 11.4.13 和 Elementor 4.4.2 中用原生编辑器 API 创建样本。Chromium 先验证原页面并预热 CSS。随后一次提交七个槽位的变化，验证公开正文、媒体及 Alt、按钮和计算样式，再登录 WordPress 原生后台重开编辑器，验证 Elementor 当前文档、预览 iframe 和保留组件。条件恢复重新得到初始原生摘要，Chromium 再次验证编辑器和公开页面。夹具还覆盖过期来源、外站链接、保护槽位，以及原生钩子改变保护数据时的事务回滚。
 
-独立 Elementor 夹具为 14 PASS、0 FAIL、0 SKIPPED。真实 HTTPS、受限应用密码和已签名 Bridge 请求贯穿部署及恢复。首次成功响应丢失且原生 CSS 暂时失败后，原回执 GET 自动补齐资源，原生文档保存计数保持为 1。条件恢复后总计 2 次原生文档保存。部署前后均确认该应用密码不能通过常规 WordPress REST 修改已发布页面。生产 WordPress 写入为 0。外部站点和其他 Elementor 版本资格按实际样本站验收。
+独立 Elementor 夹具为 17 PASS、0 FAIL、0 SKIPPED。真实 HTTPS、受限应用密码和已签名 Bridge 请求贯穿部署及恢复。签名原生读取拒绝错配路径，应用密码不足以读取已授权的编辑槽位。签名预检拒绝过期来源，并以零次原生保存算出后续发布使用的目标。首次成功响应丢失且原生 CSS 暂时失败后，原回执 GET 自动补齐资源，原生文档保存计数保持为 1。条件恢复后总计 2 次 Bridge 原生文档保存。部署前后均确认该应用密码不能通过常规 WordPress REST 修改已发布页面。生产 WordPress 写入为 0。外部站点和其他 Elementor 版本资格按实际样本站验收。
 
-当前交付覆盖通过原 Bridge 的 Elementor 文档执行、回读及恢复。Elementor 从原 Scheduler 自动发现优化需求、生成结构化提案和通过独立 QA 后启动该适配器的完整工作流，尚未形成端到端验收。共享公共模板另需建立实际引用和影响范围证据。
+当前交付覆盖通过原 Bridge 的 Elementor 文档执行、回读及恢复。Elementor 从原 Scheduler 自动发现优化需求、生成结构化提案和通过独立 QA 后启动该适配器的完整工作流，尚未形成端到端验收。
+
+## 共享库来源
+
+Elementor Core 4.4.2 的库插入流程将元素复制到目标文档。已授权站点的 PHP 集成也可以直接调用 Elementor 提供的公开渲染接口，在多个页面实时嵌入同一个库文档。原匿名签名探测只在 Elementor 渲染该库对象并将其原生文档标记输出到当前公开响应时，记录 `elementor_library` 的对象 ID、版本摘要和 `observe_only` 能力。 [Core 库读取与复制](https://plugins.svn.wordpress.org/elementor/tags/4.4.2/includes/template-library/sources/local.php) · [Core 原生渲染接口](https://plugins.svn.wordpress.org/elementor/tags/4.4.2/includes/frontend.php)
+
+隔离站的两个实际嵌入页追踪到同一原生来源，且随隔离管理员调用 Elementor 原生保存和恢复一起变化。原生导入产生的副本保留原内容，渲染结果被丢弃的路径也未出现活跃来源。共享库对象的 Bridge 签名写入被拒绝。对给定 URL 的实际来源观察无法枚举任意主题、插件、动态条件和缓存下的完整影响范围。Pro Template Widget 和 Atomic 共享组件的写入资格仍待双方授权的实样验收。 [Pro Template Widget](https://elementor.com/help/template-widget-pro/) · [共享组件权限](https://elementor.com/help/components-2/)
+
+共享 Runtime 的受管 Elementor 路径已接入签名读取、零写入预检、相同候选的视觉证据和原 Bridge 执行。独立原生验收已验证签名执行、资源续接和恢复。共享 Runtime 端到端发布仍以专门隔离运行证据为准。

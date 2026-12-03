@@ -131,6 +131,9 @@ wp_clean_themes_cache();
 			!slices.ContainsFunc(file.Parts, func(p TemplateSource) bool { return p.RelativePath == "parts/nested.html" }) {
 			t.Fatalf("active block source files: %+v", file)
 		}
+		t.Run("SignedFileSourceRead", func(t *testing.T) {
+			testSignedBlockTemplateSource(t, client, id, file)
+		})
 		if os.Getenv("ARTEX_WP_FIXTURE_FILE_TEMPLATE_DEPLOY_REQUIRED") == "1" && !t.Run("FileBackedOverrideLifecycle", func(t *testing.T) {
 			testFileBackedBlockTemplate(t, client, id, file)
 		}) {
@@ -168,12 +171,52 @@ echo $front . ' ' . $header . ' ' . $navigation;
 			!slices.ContainsFunc(active.Parts, func(p TemplateSource) bool { return p.Role == "footer" && p.RelativePath == "parts/footer.html" }) {
 			t.Fatalf("actual DB template and recursive dependencies: %+v", active)
 		}
+		t.Run("SignedDatabaseSourceRead", func(t *testing.T) {
+			testSignedBlockTemplateSource(t, client, id, active)
+		})
 		if os.Getenv("ARTEX_WP_FIXTURE_TEMPLATE_DEPLOY_REQUIRED") == "1" {
 			t.Run("NativeBlockTemplateApplyAndRestore", func(t *testing.T) {
 				testNativeBlockTemplateDeployment(t, client, id, active)
 			})
 		}
 	})
+}
+
+func testSignedBlockTemplateSource(t *testing.T, client Connector, identity ReleaseIdentity, evidence TemplateEvidence) {
+	t.Helper()
+	ctx := t.Context()
+	checked, ruledOut := 0, false
+	for _, part := range append([]TemplateSource{evidence.Source}, evidence.Parts...) {
+		if part.RelativePath == "parts/nested.html" {
+			_, err := client.ReadBlockTemplateSource(ctx, identity, part)
+			if !errors.Is(err, ErrAuth) {
+				t.Fatalf("unsigned approval scope returned private nested markup: %v", err)
+			}
+			ruledOut = true
+		}
+		if part.Role != "root" && part.Role != "header" {
+			continue
+		}
+		packet, err := client.ReadBlockTemplateSource(ctx, identity, part)
+		if err != nil || packet.Value == "" || packet.ThemeVersion != evidence.ThemeVersion || packet.Version != part.Revision ||
+			Hash([]byte(packet.Value)) != part.Hash || packet.EffectiveHash != part.EffectiveHash || packet.Origin != part.Origin {
+			t.Fatalf("scoped block source does not match active route evidence: kind=%s id=%s err=%v", part.Kind, part.BlockID, err)
+		}
+		wrong := part
+		wrong.Revision = Hash([]byte("wrong active revision"))
+		if _, err := client.ReadBlockTemplateSource(ctx, identity, wrong); !errors.Is(err, ErrConflict) {
+			t.Fatalf("signed request returned a source outside the exact revision: %v", err)
+		}
+		checked++
+	}
+	foreign := identity
+	foreign.Remote = uuid.NewString()
+	if _, err := client.ReadBlockTemplateSource(ctx, foreign, evidence.Source); !errors.Is(err, ErrAuth) {
+		t.Fatalf("source proof accepted for another WordPress installation: %v", err)
+	}
+	if checked != 2 || !ruledOut {
+		t.Fatalf("source read coverage missing scoped root, header or unapproved dependency: checked=%d ruledOut=%v", checked, ruledOut)
+	}
 }
 
 type templateFixtureTransport struct {

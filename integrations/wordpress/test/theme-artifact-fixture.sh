@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # Sourced by isolated.sh after the WordPress CLI and HTTPS fixture are available.
 
+wp cap add artexseo-release artexseo_discover_templates
+set_bridge_config "define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');
+define('ARTEXSEO_PILOT_USER_ID', $release_user);
+define('ARTEXSEO_BRIDGE_TEMPLATE_DISCOVERY_ENABLED', true);
+define('ARTEXSEO_BRIDGE_RELEASE_ENABLED', true);
+define('ARTEXSEO_BRIDGE_RELEASE_PATHS', array('/artex-theme-article/'));"
+
 # Both the writer and the PHP reader use the same native Docker filesystem.
 # Cross-kernel desktop file sharing does not provide coherent symlink renames.
 classic_worker_arch="$(docker image inspect "$wp_image" --format '{{.Architecture}}')"
@@ -68,8 +75,10 @@ PHP
 check PHP_theme_artifact_loader docker exec "$prefix-wp" php -l /var/www/html/wp-content/mu-plugins/artifact-loader/theme-loader.php
 docker exec "$prefix-wp" ln -s /artex-theme-store/active/current /var/www/html/wp-content/themes/artex-managed
 docker exec "$prefix-wp" ln -s /artex-theme-store/preview /var/www/html/wp-content/themes/artex-preview
+docker cp integrations/wordpress/theme-artifact-check.php "$prefix-wp:/tmp/artex-theme-artifact-check.php"
 {
   printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+  printf 'if [ "${1:-}" = display ]; then exec docker exec %q php /tmp/artex-theme-artifact-check.php /artex-theme-store/preview/index.php; fi\n' "$prefix-wp"
   printf 'docker exec %q php -l /artex-theme-store/preview/index.php\n' "$prefix-wp"
 } > "$fixture/theme-lint"
 chmod 700 "$fixture/theme-lint"

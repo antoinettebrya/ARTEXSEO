@@ -58,6 +58,43 @@ function fixture_elementor_seed(): void {
     echo $id . PHP_EOL;
 }
 
+function fixture_elementor_shared(): void {
+    fixture_elementor_assert(!shortcode_exists('elementor-template'), 'Elementor Core unexpectedly registered the Pro template shortcode');
+    fixture_elementor_assert(!\Elementor\Modules\Components\Components_Access_Controller::can_create(),
+        'Elementor Core unexpectedly supports creating an Atomic shared component');
+    $manager = \Elementor\Plugin::$instance;
+    $local = $manager->templates_manager->get_source('local');
+    $elements = array(array('id' => 'daaa001', 'elType' => 'container', 'settings' => array(), 'elements' => array(
+        fixture_elementor_widget('daaa002', 'heading', array('title' => 'Shared Elementor baseline')),
+    )));
+    $library = $local->save_item(array('title' => 'Shared source test', 'type' => 'container', 'content' => $elements));
+    fixture_elementor_assert(is_int($library) && $library > 0 && get_post_type($library) === 'elementor_library', 'native library save failed');
+    $source = $local->get_data(array('template_id' => $library));
+    fixture_elementor_assert(!is_wp_error($source) && !empty($source['content']), 'native library import read failed');
+    foreach (array('alpha', 'beta', 'copy', 'discard') as $consumer) {
+        $id = wp_insert_post(array('post_type' => 'page', 'post_status' => 'publish', 'post_author' => 1,
+            'post_name' => 'native-shared-' . $consumer, 'post_title' => 'Shared renderer consumer ' . $consumer,
+            'post_content' => '<p>Separate page content</p>'), true);
+        fixture_elementor_assert(is_int($id) && $id > 0, 'published consumer creation failed');
+        if ($consumer === 'copy') {
+            $document = $manager->documents->get($id, false);
+            $document->set_is_built_with_elementor(true);
+            fixture_elementor_assert($document->save(array('elements' => $source['content'])), 'native library copy failed');
+        }
+    }
+    update_option('artexseo_fixture_elementor_library', $library, false);
+    echo $library . PHP_EOL;
+}
+
+function fixture_elementor_shared_edit(int $id, string $phase): void {
+    fixture_elementor_assert(in_array($phase, array('updated', 'restored'), true)
+        && $id === (int) get_option('artexseo_fixture_elementor_library'), 'unexpected library fixture edit');
+    $document = \Elementor\Plugin::$instance->documents->get($id, false);
+    $elements = $document->get_elements_data();
+    $elements[0]['elements'][0]['settings']['title'] = $phase === 'updated' ? 'Shared Elementor changed' : 'Shared Elementor baseline';
+    fixture_elementor_assert($document->save(array('elements' => $elements)), 'native fixture library edit failed');
+}
+
 function fixture_elementor_preview(int $id): void {
     global $wpdb;
     $current = artexseo_elementor_snapshot($id);
@@ -127,6 +164,12 @@ case 'seed':
     break;
 case 'plan':
     fixture_elementor_preview((int) ($args[1] ?? 0));
+    break;
+case 'shared':
+    fixture_elementor_shared();
+    break;
+case 'shared-edit':
+    fixture_elementor_shared_edit((int) ($args[1] ?? 0), $args[2] ?? '');
     break;
 case 'unlock':
     delete_post_meta((int) ($args[1] ?? 0), '_edit_lock');

@@ -36,6 +36,13 @@ func seoThemeWorkerKey(path string) ([]byte, error) {
 
 func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedWorkflowStage, token string) (db.SEOWorkflowOutput, error) {
 	ledger := s.m.pg
+	native, err := ledger.SEOTemplateIsNative(ctx, stage.SiteID, stage.TaskID)
+	if err != nil {
+		return db.SEOWorkflowOutput{}, err
+	}
+	if native {
+		return s.runSEONativeTemplatePublish(ctx, stage, token)
+	}
 	state := func(status string, retry bool, details any) (db.SEOWorkflowOutput, error) {
 		raw, err := json.Marshal(map[string]any{"status": status, "template_release": details})
 		out := db.SEOWorkflowOutput{Result: raw, Retry: retry}

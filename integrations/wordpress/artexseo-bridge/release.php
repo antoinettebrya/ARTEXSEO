@@ -13,6 +13,7 @@ require_once __DIR__ . '/release-template-sources.php';
 require_once __DIR__ . '/release-template-probe.php';
 require_once __DIR__ . '/release-block-template.php';
 require_once __DIR__ . '/release-block-template-file.php';
+require_once __DIR__ . '/release-block-template-source.php';
 if (is_file(__DIR__ . '/release-elementor.php')) {
     require_once __DIR__ . '/release-elementor.php';
 }

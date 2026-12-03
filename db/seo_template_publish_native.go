@@ -1,0 +1,146 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+
+	"github.com/Autumn-27/artex/internal/wordpress"
+)
+
+func (d *DB) SEOTemplateIsNative(ctx context.Context, site, task string) (bool, error) {
+	var native bool
+	err := d.QueryRowContext(ctx, `SELECT record ?| ARRAY['native_block','native_elementor'] FROM seo.template_implementation_runs
+WHERE (site_id,task_id)=($1,$2)`, site, task).Scan(&native)
+	return native, err
+}
+
+func (d *DB) SEONativeTemplateRelease(ctx context.Context, shared, intent int64, token, action string) (*wordpress.TemplateDeployment, error) {
+	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Close()
+	var record []byte
+	err = tx.q.QueryRowContext(ctx, `SELECT record FROM seo.template_native_releases
+WHERE (site_id,task_id,action)=($1,$2,$3)`, task.site, task.task, action).Scan(&record)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out wordpress.TemplateDeployment
+	if err := json.Unmarshal(record, &out); err != nil {
+		return nil, err
+	}
+	return &out, tx.Commit()
+}
+
+func (d *DB) PrepareSEONativeTemplateRelease(ctx context.Context, shared, intent int64, token, candidate string,
+	op wordpress.TemplateDeployment) error {
+	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)
+	if err != nil {
+		return err
+	}
+	defer tx.Close()
+	run, err := readSEOTemplateImplementationRun(ctx, tx.q, task.site, task.task)
+	if err != nil {
+		return err
+	}
+	if _, err := prepareSEOTemplateImplementation(ctx, tx.q, run.SEOTemplateImplementationRequest); err != nil {
+		return err
+	}
+	if !run.Policy.AutoPublish || run.Block == nil && run.Elementor == nil || op.Site != task.site || op.Task != task.task ||
+		op.PolicyRevision != run.PolicyRevision || op.Theme != run.Policy.Theme ||
+		!wordpress.ValidID(op.OperationID) || tx.Site.Status != "active" {
+		return ErrSEOReleaseAuthority
+	}
+	var sourceVersion string
+	if run.Block != nil {
+		if op.ThemeVersion != run.Block.ThemeVersion || op.Adapter != wordpress.TemplateBlockAdapter {
+			return ErrSEOReleaseAuthority
+		}
+		sourceVersion = run.Block.Version
+	} else {
+		if op.Adapter != wordpress.TemplateElementorAdapter {
+			return ErrSEOReleaseAuthority
+		}
+		sourceVersion = run.Elementor.SourceHash
+	}
+	var revision int
+	var expected, previewNative string
+	err = tx.q.QueryRowContext(ctx, `SELECT c.revision,c.record#>>'{changes,0,target_sha256}',COALESCE(preview.record->>'native_target_sha256','')
+FROM seo.template_candidates c JOIN seo.template_code_reviews review USING(site_id,task_id,revision)
+JOIN seo.template_preview_results preview USING(site_id,task_id,revision)
+JOIN seo.template_visual_attempts visual ON (visual.site_id,visual.task_id,visual.candidate_sha256)=(c.site_id,c.task_id,c.candidate_sha256)
+JOIN seo.template_visual_results result ON (result.site_id,result.attempt_id)=(visual.site_id,visual.id)
+WHERE (c.site_id,c.task_id,c.candidate_sha256)=($1,$2,$3) AND review.verdict='passed'
+AND result.record->>'status'='passed'
+AND 3=(SELECT count(*) FROM public.llm_profiles p WHERE p.seo_revoked_at IS NULL AND p.id IN (
+ NULLIF(c.record#>>'{writer_profile,profile_id}','')::bigint,
+ NULLIF(review.record#>>'{reviewer_profile,profile_id}','')::bigint,
+ NULLIF(visual.profile->>'profile_id','')::bigint)) AND preview.created_at>clock_timestamp()-interval '20 minutes'
+AND c.revision=(SELECT max(x.revision) FROM seo.template_candidates x WHERE (x.site_id,x.task_id)=(c.site_id,c.task_id))`,
+		task.site, task.task, candidate).Scan(&revision, &expected, &previewNative)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrSEOReleaseAuthority
+	}
+	if err != nil {
+		return err
+	}
+	if run.Elementor != nil {
+		expected = previewNative
+	}
+	action := "apply"
+	if op.Parent == "" {
+		if op.TargetVersion != expected || op.BaseVersion != sourceVersion {
+			return ErrSEOReleaseAuthority
+		}
+	} else {
+		action = "restore"
+		var allowed bool
+		err := tx.q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seo.template_native_releases WHERE
+(site_id,task_id,action,operation_id)=($1,$2,'apply',$3))`, task.site, task.task, op.Parent).Scan(&allowed)
+		if err != nil {
+			return err
+		}
+		before := sourceVersion
+		if run.Block != nil {
+			before = run.Block.RawHash
+		}
+		if !allowed || op.TargetVersion != before {
+			return ErrSEOReleaseAuthority
+		}
+	}
+	body, err := json.Marshal(op)
+	if err != nil {
+		return err
+	}
+	_, err = tx.q.ExecContext(ctx, `INSERT INTO seo.template_native_releases
+(site_id,task_id,revision,operation_id,action,record) VALUES($1,$2,$3,$4,$5,$6)`, task.site, task.task, revision, op.OperationID, action, body)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (d *DB) RecordSEONativeTemplateRelease(ctx context.Context, shared, intent int64, token, operation, event string, detail any) error {
+	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)
+	if err != nil {
+		return err
+	}
+	defer tx.Close()
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		return err
+	}
+	_, err = tx.q.ExecContext(ctx, `INSERT INTO seo.template_native_release_events(site_id,operation_id,event,record)
+SELECT site_id,operation_id,$4,$5 FROM seo.template_native_releases WHERE (site_id,task_id,operation_id)=($1,$2,$3)
+ON CONFLICT DO NOTHING`, task.site, task.task, operation, event, raw)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}

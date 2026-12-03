@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/wordpress"
 	"github.com/Autumn-27/artex/internal/wordpress/themeartifact"
 )
 
@@ -39,7 +40,7 @@ func seoMountedThemes() map[string]seoMountedTheme {
 	}
 	out := make(map[string]seoMountedTheme, len(configured))
 	for _, item := range configured {
-		if item.Site == "" || !filepath.IsAbs(item.Root) || item.Preview != "" && !filepath.IsAbs(item.Preview) || (item.Socket != "" || item.KeyFile != "") && (!filepath.IsAbs(item.Socket) || !filepath.IsAbs(item.KeyFile)) || out[item.Site].Root != "" {
+		if item.Site == "" || item.Root != "" && !filepath.IsAbs(item.Root) || item.Preview != "" && !filepath.IsAbs(item.Preview) || (item.Socket != "" || item.KeyFile != "") && (!filepath.IsAbs(item.Socket) || !filepath.IsAbs(item.KeyFile)) || out[item.Site].Site != "" {
 			return nil
 		}
 		out[item.Site] = item
@@ -72,32 +73,125 @@ func (s *Server) dueSEOTemplateImplementations(ctx context.Context) []seoRoutine
 func (s *Server) startSEOTemplateImplementation(ctx context.Context, due db.SEOTemplateImplementationDue, config seoMountedTheme) bool {
 	p := due.Policy
 	implementation := p.Settings.Implementation
-	if implementation == nil || implementation.AutoPublish && (config.Preview == "" || config.KeyFile == "" || config.Socket == "") {
+	if implementation == nil {
 		return false
 	}
-	paths := due.Paths()
-	slices.Sort(paths)
-	store := themeartifact.Store{Root: config.Root, Policy: themeartifact.Policy{Site: p.Site, Theme: implementation.Theme, Revision: p.Revision, Files: paths}}
-	source, err := store.Source(paths)
-	if err != nil {
+	classic := implementation.BlockID == "" && implementation.ElementorID == 0
+	if classic && config.Root == "" || !classic && config.Preview == "" ||
+		implementation.AutoPublish && (config.Preview == "" || classic && (config.KeyFile == "" || config.Socket == "")) {
 		return false
 	}
 	task := db.SEOTemplateImplementationRequest{Site: p.Site, Connection: due.Connection, ConnectionRevision: due.ConnectionRevision,
 		Goal: "检查已授权模板的页面展示与 SEO 信息，提出可以通过隔离验证的必要改动。", PolicyRevision: p.Revision,
-		Evidence: due.Evidence, SourceManifest: source.Manifest, Preview: config.Preview != ""}
-	for _, path := range paths {
-		body := source.Sources[path]
-		if strings.TrimSpace(body) == "" {
+		Evidence: due.Evidence, Preview: config.Preview != ""}
+	var sourceVersion string
+	if implementation.ElementorID > 0 {
+		doc, err := s.collectSEONativeElementorSource(ctx, due, implementation.ElementorID)
+		if err != nil {
 			return false
 		}
-		task.Files = append(task.Files, db.SEOTemplateSourceFile{Path: path, Hash: themeartifact.Digest([]byte(body)), Text: body})
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			return false
+		}
+		task.Elementor = &doc
+		const path = "document.json"
+		task.Files = []db.SEOTemplateSourceFile{{Path: path, Hash: wordpress.Hash(raw), Text: string(raw)}}
+		task.SourceManifest = []themeartifact.File{{Path: path, Hash: wordpress.Hash(raw)}}
+		sourceVersion = doc.SourceHash
+	} else if implementation.BlockID != "" {
+		source, err := s.collectSEONativeBlockSource(ctx, due, implementation.BlockID)
+		if err != nil || strings.TrimSpace(source.Value) == "" {
+			return false
+		}
+		task.Block = &source
+		const path = "template.html"
+		task.Files = []db.SEOTemplateSourceFile{{Path: path, Hash: source.RawHash, Text: source.Value}}
+		task.SourceManifest = []themeartifact.File{{Path: path, Hash: source.RawHash}}
+		sourceVersion = source.Version
+	} else {
+		paths := due.Paths()
+		slices.Sort(paths)
+		store := themeartifact.Store{Root: config.Root, Policy: themeartifact.Policy{Site: p.Site, Theme: implementation.Theme, Revision: p.Revision, Files: paths}}
+		source, err := store.Source(paths)
+		if err != nil {
+			return false
+		}
+		sourceVersion, task.SourceManifest = source.Version, source.Manifest
+		for _, path := range paths {
+			body := source.Sources[path]
+			if strings.TrimSpace(body) == "" {
+				return false
+			}
+			task.Files = append(task.Files, db.SEOTemplateSourceFile{Path: path, Hash: themeartifact.Digest([]byte(body)), Text: body})
+		}
 	}
+
 	s.concMu.Lock()
 	defer s.concMu.Unlock()
-	_, shared, err := s.m.pg.CreateSEOTemplateImplementation(ctx, task, due.IdempotencyKey(source.Version))
+	_, shared, err := s.m.pg.CreateSEOTemplateImplementation(ctx, task, due.IdempotencyKey(sourceVersion))
 	if err != nil || shared == nil {
 		return false
 	}
 	s.m.registerTask(shared)
 	return true
+}
+
+func (s *Server) readSEONativeTemplateSource(ctx context.Context, due db.SEOTemplateImplementationDue) (wordpress.Connector, wordpress.ReleaseIdentity, *wordpress.TemplateEvidence, error) {
+	var empty wordpress.Connector
+	var none wordpress.ReleaseIdentity
+	p := due.Policy
+	tx, err := s.m.pg.BeginSEOBridge(ctx, p.Site, "")
+	if err != nil {
+		return empty, none, nil, err
+	}
+	connection, err := tx.Connection("")
+	tx.Close()
+	if err != nil {
+		return empty, none, nil, err
+	}
+	if connection.ID != due.Connection || connection.Revision != due.ConnectionRevision || connection.Status != "verified" {
+		return empty, none, nil, db.ErrSEOReleaseAuthority
+	}
+	route := p.Settings.Implementation.Routes[0]
+	var raw []byte
+	err = s.m.pg.QueryRowContext(ctx, `SELECT record FROM seo.template_source_versions
+WHERE (site_id,id,connection_id,route)=($1,$2,$3,$4) AND status='resolved'`,
+		p.Site, due.Evidence[route], connection.ID, route).Scan(&raw)
+	if err != nil {
+		return empty, none, nil, err
+	}
+	var observation db.SEOTemplateObservation
+	if json.Unmarshal(raw, &observation) != nil || observation.Evidence == nil {
+		return empty, none, nil, db.ErrSEOTaskInput
+	}
+	client, identity, err := s.releaseClient(ctx, connection)
+	return client, identity, observation.Evidence, err
+}
+
+func (s *Server) collectSEONativeBlockSource(ctx context.Context, due db.SEOTemplateImplementationDue, blockID string) (wordpress.BlockTemplateSource, error) {
+	var empty wordpress.BlockTemplateSource
+	client, identity, evidence, err := s.readSEONativeTemplateSource(ctx, due)
+	if err != nil {
+		return empty, err
+	}
+	source, ok := db.FindSEOTemplateBlock(*evidence, blockID)
+	if !ok {
+		return empty, db.ErrSEOReleaseAuthority
+	}
+	return client.ReadBlockTemplateSource(ctx, identity, source)
+}
+
+func (s *Server) collectSEONativeElementorSource(ctx context.Context, due db.SEOTemplateImplementationDue, objectID int64) (wordpress.ElementorDocument, error) {
+	var empty wordpress.ElementorDocument
+	client, identity, evidence, err := s.readSEONativeTemplateSource(ctx, due)
+	if err != nil {
+		return empty, err
+	}
+	if evidence.ObjectID != objectID || evidence.Builder == nil || evidence.Builder.Type != "elementor" ||
+		evidence.ObjectType != "post" && evidence.ObjectType != "page" {
+		return empty, db.ErrSEOReleaseAuthority
+	}
+	return client.ReadElementorDocument(ctx, identity, wordpress.ElementorDeploymentTarget{ObjectID: objectID,
+		ObjectType: evidence.ObjectType, DocumentType: "wp-" + evidence.ObjectType, Path: evidence.Path})
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -24,11 +25,14 @@ const (
 var seoClassicThemeSlug = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
 
 type SEOTemplateImplementationSettings struct {
-	Theme       string   `json:"stylesheet"`
-	Routes      []string `json:"routes"`
-	Files       []string `json:"files"`
-	MaxRepairs  int      `json:"max_repairs"`
-	AutoPublish bool     `json:"auto_publish,omitempty"`
+	Theme                string   `json:"stylesheet"`
+	Routes               []string `json:"routes"`
+	Files                []string `json:"files"`
+	MaxRepairs           int      `json:"max_repairs"`
+	AutoPublish          bool     `json:"auto_publish,omitempty"`
+	BlockID              string   `json:"block_id,omitempty"`
+	ElementorID          int64    `json:"elementor_object_id,omitempty"`
+	ElementorAttachments []int64  `json:"elementor_attachment_ids,omitempty"`
 }
 
 type SEOTemplateSourceFile struct {
@@ -40,15 +44,17 @@ type SEOTemplateSourceFile struct {
 // This is the trusted source worker's snapshot. The DB rechecks its file
 // hashes against the latest signed WordPress source ledger before admission.
 type SEOTemplateImplementationRequest struct {
-	Preview            bool                    `json:"isolated_preview_enabled,omitempty"`
-	Site               string                  `json:"site_id"`
-	Goal               string                  `json:"goal"`
-	Connection         string                  `json:"connection_id"`
-	ConnectionRevision int                     `json:"connection_revision"`
-	PolicyRevision     int                     `json:"policy_revision"`
-	SourceManifest     []themeartifact.File    `json:"source_manifest"`
-	Files              []SEOTemplateSourceFile `json:"files"`
-	Evidence           map[string]string       `json:"evidence_versions"`
+	Preview            bool                           `json:"isolated_preview_enabled,omitempty"`
+	Site               string                         `json:"site_id"`
+	Goal               string                         `json:"goal"`
+	Connection         string                         `json:"connection_id"`
+	ConnectionRevision int                            `json:"connection_revision"`
+	PolicyRevision     int                            `json:"policy_revision"`
+	SourceManifest     []themeartifact.File           `json:"source_manifest"`
+	Files              []SEOTemplateSourceFile        `json:"files"`
+	Evidence           map[string]string              `json:"evidence_versions"`
+	Block              *wordpress.BlockTemplateSource `json:"native_block,omitempty"`
+	Elementor          *wordpress.ElementorDocument   `json:"native_elementor,omitempty"`
 }
 
 type SEOTemplateImplementationRun struct {
@@ -103,6 +109,19 @@ func (s SEOTemplateImplementationSettings) valid(discoveryRoutes []string) bool 
 		s.MaxRepairs < 0 || s.MaxRepairs > 2 {
 		return false
 	}
+	if s.ElementorID < 0 || s.ElementorID > 0 && (s.BlockID != "" || len(s.Routes) != 1 ||
+		!slices.Equal(s.Files, []string{"document.json"}) || len(s.ElementorAttachments) > 24) {
+		return false
+	}
+	for i, id := range s.ElementorAttachments {
+		if id < 1 || slices.Contains(s.ElementorAttachments[:i], id) {
+			return false
+		}
+	}
+	if s.BlockID != "" && (len(s.BlockID) > 160 || !strings.HasPrefix(s.BlockID, s.Theme+"//") ||
+		!slices.Equal(s.Files, []string{"template.html"})) {
+		return false
+	}
 	for _, route := range s.Routes {
 		if !slices.Contains(discoveryRoutes, route) {
 			return false
@@ -110,7 +129,7 @@ func (s SEOTemplateImplementationSettings) valid(discoveryRoutes []string) bool 
 	}
 	proof := make([]themeartifact.File, 0, len(s.Files))
 	for _, path := range s.Files {
-		if !strings.HasSuffix(path, ".php") && !strings.HasSuffix(path, ".css") {
+		if !strings.HasSuffix(path, ".php") && !strings.HasSuffix(path, ".css") && (s.BlockID == "" || path != "template.html") && (s.ElementorID == 0 || path != "document.json") {
 			return false
 		}
 		proof = append(proof, themeartifact.File{Path: path, Hash: themeartifact.Digest(nil)})
@@ -146,6 +165,16 @@ func prepareSEOTemplateImplementation(ctx context.Context, tx *sql.Tx, req SEOTe
 	if err != nil {
 		return nil, ErrSEOTaskInput
 	}
+	native := p.Settings.Implementation.BlockID != ""
+	if native != (req.Block != nil) || native && (req.Block.Contract != wordpress.BlockTemplateSourceContract || req.Block.BlockID != p.Settings.Implementation.BlockID ||
+		req.Block.Theme != p.Settings.Implementation.Theme || !wordpress.ValidHash(req.Block.Version) ||
+		!wordpress.ValidHash(req.Block.EffectiveHash) || wordpress.Hash([]byte(req.Block.Value)) != req.Block.RawHash) {
+		return nil, ErrSEOReleaseAuthority
+	}
+	elementor := p.Settings.Implementation.ElementorID > 0
+	if elementor != (req.Elementor != nil) || elementor && req.Elementor.ObjectID != p.Settings.Implementation.ElementorID {
+		return nil, ErrSEOReleaseAuthority
+	}
 	available := map[string]bool{}
 	var impacts []string
 	var resolved []SEOTemplateResolvedRoute
@@ -170,12 +199,34 @@ AND v.observed_at>=statement_timestamp()-make_interval(hours=>$7)`,
 		}
 		var observation SEOTemplateObservation
 		if json.Unmarshal(raw, &observation) != nil || observation.Evidence == nil || observation.Evidence.Theme != p.Settings.Implementation.Theme ||
-			observation.Evidence.Source.Adapter != "classic_theme" ||
-			observation.Evidence.ParentTheme != observation.Evidence.Theme || observation.Evidence.Builder != nil {
+			!elementor && observation.Evidence.Builder != nil {
 			return nil, ErrSEOReleaseAuthority
 		}
-		resolved = append(resolved, SEOTemplateResolvedRoute{Route: path, Context: observation.Evidence.Context, Evidence: id,
-			Source: observation.Evidence.Source.RelativePath, TemplateHash: observation.Evidence.Source.Hash})
+		if elementor {
+			buf, err := json.Marshal(req.Elementor)
+			builder := observation.Evidence.Builder
+			if err != nil || builder == nil || builder.Type != "elementor" || builder.Version != req.Elementor.Engine ||
+				observation.Evidence.ObjectID != req.Elementor.ObjectID || observation.Evidence.ObjectType != req.Elementor.ObjectType ||
+				observation.Evidence.URL != req.Elementor.URL || !req.Elementor.Valid(strings.TrimSuffix(observation.Evidence.URL, (&url.URL{Path: path}).EscapedPath())) {
+				return nil, ErrSEOReleaseAuthority
+			}
+			available["document.json\n"+wordpress.Hash(buf)] = true
+			continue
+		}
+		if native {
+			source, ok := FindSEOTemplateBlock(*observation.Evidence, p.Settings.Implementation.BlockID)
+			if !ok || source.Revision != req.Block.Version || source.Hash != req.Block.RawHash ||
+				source.EffectiveHash != req.Block.EffectiveHash || source.PostID != req.Block.PostID || source.Kind != req.Block.Kind ||
+				source.Origin != req.Block.Origin || observation.Evidence.ThemeVersion != req.Block.ThemeVersion {
+				return nil, ErrSEOReleaseAuthority
+			}
+			available["template.html\n"+source.Hash] = true
+			impacts = append(impacts, source.ID)
+			continue
+		}
+		if observation.Evidence.Source.Adapter != "classic_theme" || observation.Evidence.ParentTheme != observation.Evidence.Theme {
+			return nil, ErrSEOReleaseAuthority
+		}
 		for _, source := range append([]wordpress.TemplateSource{observation.Evidence.Source}, observation.Evidence.Parts...) {
 			if slices.Contains(p.Settings.Implementation.Files, source.RelativePath) && source.Theme == p.Settings.Implementation.Theme {
 				available[source.RelativePath+"\n"+source.Hash] = true
@@ -207,6 +258,16 @@ AND i.source_id=ANY($4::text[]) AND NOT(i.route=ANY($5::text[])))`,
 	}
 	return &SEOTemplateImplementationRun{SEOTemplateImplementationRequest: req, Policy: *p.Settings.Implementation,
 		SourceHash: sourceHash, Native: resolved}, nil
+}
+
+func FindSEOTemplateBlock(evidence wordpress.TemplateEvidence, blockID string) (wordpress.TemplateSource, bool) {
+	for _, source := range append([]wordpress.TemplateSource{evidence.Source}, evidence.Parts...) {
+		if source.BlockID == blockID && source.Adapter == "block_theme" &&
+			(source.Kind == "wp_template" || source.Kind == "wp_template_part") {
+			return source, true
+		}
+	}
+	return wordpress.TemplateSource{}, false
 }
 
 func freezeSEOTemplateModels(ctx context.Context, tx *sql.Tx, retry LLMRetryPolicy, visual bool) (map[string]SEOModelSnapshot, error) {
@@ -277,6 +338,16 @@ func (d *DB) BuildSEOTemplateCandidateInput(ctx context.Context, stage SEOClaime
 		return nil, err
 	}
 	input := &SEOTemplateCandidateInput{Run: *run}
+	if run.Elementor != nil {
+		header := *run.Elementor
+		header.Slots = nil
+		input.Run.Elementor = &header
+	}
+	if run.Block != nil {
+		reference := *run.Block
+		reference.Value = ""
+		input.Run.Block = &reference
+	}
 	input.Run.SourceManifest = nil
 	revision := stage.Definition.ProposalRevision
 	if stage.Type == SEOTemplateCodeReviewStage || revision > 1 {
@@ -347,7 +418,13 @@ func sealSEOTemplateCandidate(ctx context.Context, tx *sql.Tx, w lockedSEOWorkfl
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO seo.template_candidates(site_id,task_id,revision,candidate_sha256,record)
 VALUES($1,$2,$3,$4,$5)`, w.site, w.task, revision, candidate.Hash, record)
-		return record, err
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(struct {
+			SEOTemplateCandidate
+			Diff []seoTemplateDiff `json:"template_diff"`
+		}{candidate, seoTemplateDiffs(run.Files, candidate.Changes)})
 	}
 
 	var review SEOTemplateCodeReview
@@ -374,6 +451,49 @@ WHERE (site_id,task_id,revision)=($1,$2,$3)`, w.site, w.task, revision).Scan(&ca
 	_, err = tx.ExecContext(ctx, `INSERT INTO seo.template_code_reviews(site_id,task_id,revision,verdict,record)
 VALUES($1,$2,$3,$4,$5)`, w.site, w.task, revision, review.Verdict, record)
 	return record, err
+}
+
+type seoTemplateDiff struct {
+	Path      string   `json:"path"`
+	FirstLine int      `json:"first_line"`
+	Before    []string `json:"before"`
+	After     []string `json:"after"`
+	Truncated bool     `json:"truncated,omitempty"`
+}
+
+func seoTemplateDiffs(original []SEOTemplateSourceFile, changes []themeartifact.Change) []seoTemplateDiff {
+	var result []seoTemplateDiff
+	for _, change := range changes {
+		i := slices.IndexFunc(original, func(file SEOTemplateSourceFile) bool { return file.Path == change.Path })
+		if i < 0 {
+			continue
+		}
+		old, updated := strings.Split(original[i].Text, "\n"), strings.Split(string(change.Data), "\n")
+		start := 0
+		for start < min(len(old), len(updated)) && old[start] == updated[start] {
+			start++
+		}
+		left, right := len(old), len(updated)
+		for left > start && right > start && old[left-1] == updated[right-1] {
+			left--
+			right--
+		}
+		previous, beforeCut := boundedSEOTemplateDiffLines(old[start:left])
+		next, afterCut := boundedSEOTemplateDiffLines(updated[start:right])
+		result = append(result, seoTemplateDiff{change.Path, start + 1, previous, next, beforeCut || afterCut})
+	}
+	return result
+}
+
+func boundedSEOTemplateDiffLines(lines []string) ([]string, bool) {
+	out := make([]string, 0, min(len(lines), 36))
+	truncated := len(lines) > 36
+	for _, line := range lines[:min(len(lines), 36)] {
+		runes := []rune(line)
+		truncated = truncated || len(runes) > 140
+		out = append(out, string(runes[:min(len(runes), 140)]))
+	}
+	return out, truncated
 }
 
 func compileSEOTemplateCandidate(run SEOTemplateImplementationRun, changes []SEOTemplateProposedChange, revision int,

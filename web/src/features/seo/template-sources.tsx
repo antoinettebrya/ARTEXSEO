@@ -20,7 +20,7 @@ interface Settings {
   asset_prefixes: string[];
   batch_size: number;
   interval_hours: number;
-  implementation?: { stylesheet: string; routes: string[]; files: string[]; max_repairs: number; auto_publish?: boolean };
+  implementation?: { stylesheet: string; routes: string[]; files: string[]; max_repairs: number; auto_publish?: boolean; block_id?: string; elementor_object_id?: number; elementor_attachment_ids?: number[] };
 
 }
 
@@ -132,9 +132,10 @@ function TemplatePolicyForm({ data, path, refresh }: { data: View; path: string;
   const [routes, setRoutes] = useState(initial.routes?.join("\n") ?? "/");
   const [prefixes, setPrefixes] = useState(initial.asset_prefixes?.join("\n") ?? "/");
   const [implement, setImplement] = useState(Boolean(initial.implementation));
-  const [implementation, setImplementation] = useState(initial.implementation ?? { stylesheet: "", routes: ["/"], files: [], max_repairs: 1, auto_publish: false });
+  const [implementation, setImplementation] = useState(initial.implementation ?? { stylesheet: "", routes: ["/"], files: [], max_repairs: 1, auto_publish: false, block_id: "", elementor_object_id: 0, elementor_attachment_ids: [] });
   const [files, setFiles] = useState(initial.implementation?.files.join("\n") ?? "");
   const [impact, setImpact] = useState(initial.implementation?.routes.join("\n") ?? "/");
+  const [attachments, setAttachments] = useState(initial.implementation?.elementor_attachment_ids?.join("\n") ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   function lines(text: string) {
@@ -147,7 +148,10 @@ function TemplatePolicyForm({ data, path, refresh }: { data: View; path: string;
     try {
       await http(path + "/policy", { method: "PUT", body: JSON.stringify({ expected_revision: data.policy?.revision ?? 0,
         settings: { ...policy, routes: lines(routes), asset_prefixes: lines(prefixes),
-          implementation: policy.enabled && implement ? { ...implementation, files: lines(files), routes: lines(impact) } : undefined } }) });
+          implementation: policy.enabled && implement ? { ...implementation,
+            block_id: implementation.block_id?.trim() || undefined,
+            files: implementation.elementor_object_id ? ["document.json"] : implementation.block_id?.trim() ? ["template.html"] : lines(files),
+            elementor_attachment_ids: implementation.elementor_object_id ? lines(attachments).map(Number) : undefined, routes: lines(impact) } : undefined } }) });
       refresh();
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
@@ -168,7 +172,7 @@ function TemplatePolicyForm({ data, path, refresh }: { data: View; path: string;
           <label className="space-y-1">采集间隔（小时）<Input type="number" min={1} max={720} value={policy.interval_hours} onChange={(e) => setPolicy({ ...policy, interval_hours: Number(e.target.value) })} /></label>
         </fieldset>
         <fieldset className="grid gap-3 border-t pt-3 text-sm sm:grid-cols-2" disabled={!data.can_manage || busy}>
-          <label className="flex items-center gap-2"><input type="checkbox" checked={implement} onChange={(e) => setImplement(e.target.checked)} />允许自建经典主题生成候选</label>
+          <label className="flex items-center gap-2"><input type="checkbox" checked={implement} onChange={(e) => setImplement(e.target.checked)} />允许主题或受管构建器文档生成候选</label>
           <label className="flex items-center gap-2"><input type="checkbox" disabled={!implement} checked={Boolean(implementation.auto_publish)}
             onChange={(e) => setImplementation({ ...implementation, auto_publish: e.target.checked })} />授权已验证候选自动发布</label>
           {implement && <>
@@ -176,7 +180,14 @@ function TemplatePolicyForm({ data, path, refresh }: { data: View; path: string;
             <label className="space-y-1">自动修复上限<Input type="number" min={0} max={2} value={implementation.max_repairs}
               onChange={(e) => setImplementation({ ...implementation, max_repairs: Number(e.target.value) })} /></label>
             <label className="space-y-1">受影响的公开路径，每行一个<Textarea rows={3} value={impact} onChange={(e) => setImpact(e.target.value)} /></label>
-            <label className="space-y-1">已发现并授权的 PHP 或 CSS 文件，每行一个<Textarea rows={3} value={files} onChange={(e) => setFiles(e.target.value)} /></label>
+            <label className="space-y-1">区块模板原生标识<Input placeholder="主题//模板名称" value={implementation.block_id ?? ""}
+              disabled={Boolean(implementation.elementor_object_id)} onChange={(e) => setImplementation({ ...implementation, block_id: e.target.value })} /></label>
+            <label className="space-y-1">Elementor 受管文档 ID<Input type="number" min={0} disabled={Boolean(implementation.block_id?.trim())}
+              value={implementation.elementor_object_id || ""} onChange={(e) => setImplementation({ ...implementation, elementor_object_id: Number(e.target.value) })} /></label>
+            {Boolean(implementation.elementor_object_id) && <label className="space-y-1">批准用于替换图片的现有附件 ID，每行一个
+              <Textarea rows={3} value={attachments} onChange={(e) => setAttachments(e.target.value)} /></label>}
+            {!implementation.block_id?.trim() && !implementation.elementor_object_id && <label className="space-y-1">已发现并授权的 PHP 或 CSS 文件，每行一个
+              <Textarea rows={3} value={files} onChange={(e) => setFiles(e.target.value)} /></label>}
           </>}
         </fieldset>
         {error && <p className="text-sm text-destructive" role="alert">{error}</p>}

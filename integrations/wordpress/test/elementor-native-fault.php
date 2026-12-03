@@ -12,3 +12,15 @@ add_action('elementor/document/after_save', static function (): void {
         update_option('artexseo_fixture_elementor_native_saves', $prior + 1, false);
     }
 });
+// Model an installed site's explicit PHP integration using the official
+// Elementor front-end renderer. This is not a stock Core template widget.
+add_filter('the_content', static function (string $content): string {
+    $post = get_post();
+    $library = (int) get_option('artexseo_fixture_elementor_library');
+    if ($library <= 0 || !$post instanceof WP_Post || !is_main_query() || !in_the_loop() ||
+        !in_array($post->post_name, array('native-shared-alpha', 'native-shared-beta', 'native-shared-discard'), true)) {
+        return $content;
+    }
+    $library_html = \Elementor\Plugin::$instance->frontend->get_builder_content_for_display($library);
+    return $post->post_name === 'native-shared-discard' ? $content : $content . $library_html;
+}, 50);

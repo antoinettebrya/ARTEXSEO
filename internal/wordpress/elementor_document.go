@@ -2,17 +2,25 @@ package wordpress
 
 import (
 	"bytes"
+	"context"
+	"crypto/hmac"
 	"encoding/json"
+	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 	"unicode"
+
+	"github.com/google/uuid"
 )
 
 const (
 	ElementorDocumentContract = "ElementorDocument@1"
 	ElementorEditContract     = "ElementorEdits@1"
+	ElementorPlanContract     = "ElementorDeploymentPlan@1"
 	ElementorVerifiedVersion  = "4.4.2"
 )
 
@@ -64,6 +72,94 @@ type ElementorDeploymentPatch struct {
 	ElementorDeploymentTarget
 	Edits                 ElementorEdits `json:"edits"`
 	ApprovedAttachmentIDs []int64        `json:"approved_attachment_ids"`
+}
+
+type ElementorDeploymentPlan struct {
+	ElementorDeploymentTarget
+	Contract   string `json:"contract_version"`
+	SourceHash string `json:"source_hash"`
+	TargetHash string `json:"target_hash"`
+	PatchHash  string `json:"patch_sha256"`
+	Patch      string `json:"-"`
+}
+
+type signedElementorDocument struct {
+	Payload string `json:"payload"`
+	Proof   string `json:"proof"`
+}
+
+func (c Connector) allowsElementorTarget(id ReleaseIdentity, target ElementorDeploymentTarget) bool {
+	return id.Site == c.site && id.Origin == c.origin && ValidID(id.Remote) && ValidHash(id.Revision) &&
+		slices.Contains(id.TemplateAdapters, TemplateElementorAdapter) && target.ObjectID > 0 &&
+		target.DocumentType == "wp-"+target.ObjectType && elementorPath.MatchString(target.Path) &&
+		id.AllowsManagedUpdate(target.ObjectType, target.Path, false, true)
+}
+
+// ReadElementorDocument projects the native, scoped source for a published
+// document. Public library dependencies remain in the discovery evidence.
+func (c Connector) ReadElementorDocument(ctx context.Context, id ReleaseIdentity, target ElementorDeploymentTarget) (ElementorDocument, error) {
+	var doc ElementorDocument
+	if !c.allowsElementorTarget(id, target) {
+		return doc, ErrInvalid
+	}
+	object := strconv.FormatInt(target.ObjectID, 10)
+	nonce := uuid.NewString()
+	until := strconv.FormatInt(time.Now().Add(8*time.Second).UnixMilli(), 10)
+	query := url.Values{"challenge": {nonce}, "expires_ms": {until}, "kind": {target.ObjectType}, "path": {target.Path},
+		"proof": {signature(c.key, TemplateDeploymentContract, "elementor-read", nonce, until, id.Site, id.Remote, id.Revision,
+			target.ObjectType, object, target.Path)}}
+	var response signedElementorDocument
+	if _, err := c.request(ctx, http.MethodGet, "/artexseo/v3/template-deployments/elementor/"+object, query, nil, &response); err != nil {
+		return doc, err
+	}
+	expected := signature(c.key, TemplateDeploymentContract, "elementor-document", nonce, id.Site, id.Remote, id.Revision, Hash([]byte(response.Payload)))
+	if !hmac.Equal([]byte(expected), []byte(response.Proof)) || json.Unmarshal([]byte(response.Payload), &doc) != nil ||
+		!doc.Valid(c.origin) || doc.ObjectID != target.ObjectID || doc.ObjectType != target.ObjectType ||
+		doc.DocumentType != target.DocumentType || !c.MatchesPath(doc.URL, target.Path) {
+		return ElementorDocument{}, ErrIdentity
+	}
+	return doc, nil
+}
+
+// PlanElementorDeployment derives the native after digest without saving the
+// document. Patch carries the exact bytes bound to the returned PatchHash.
+func (c Connector) PlanElementorDeployment(ctx context.Context, id ReleaseIdentity, source ElementorDocument,
+	patch ElementorDeploymentPatch) (ElementorDeploymentPlan, error) {
+	var plan ElementorDeploymentPlan
+	if !c.allowsElementorTarget(id, patch.ElementorDeploymentTarget) || !patch.ValidFor(source, c.origin) {
+		return plan, ErrInvalid
+	}
+	raw, err := json.Marshal(patch)
+	if err != nil || len(raw) > 512<<10 {
+		return plan, ErrInvalid
+	}
+	nonce := uuid.NewString()
+	until := strconv.FormatInt(time.Now().Add(8*time.Second).UnixMilli(), 10)
+	object := strconv.FormatInt(patch.ObjectID, 10)
+	digest := Hash(raw)
+	packet, err := json.Marshal(struct {
+		Nonce string `json:"challenge"`
+		Until string `json:"expires_ms"`
+		Proof string `json:"proof"`
+		Patch string `json:"patch"`
+	}{nonce, until, signature(c.key, TemplateDeploymentContract, "elementor-preflight", nonce, until,
+		id.Site, id.Remote, id.Revision, object, digest), string(raw)})
+	if err != nil {
+		return plan, ErrInvalid
+	}
+	var response signedElementorDocument
+	if _, err := c.request(ctx, http.MethodPost, "/artexseo/v3/template-deployments/elementor/"+object+"/preflight",
+		nil, packet, &response); err != nil {
+		return plan, err
+	}
+	expected := signature(c.key, TemplateDeploymentContract, "elementor-plan", nonce, id.Site, id.Remote, id.Revision, Hash([]byte(response.Payload)))
+	if !hmac.Equal([]byte(expected), []byte(response.Proof)) || json.Unmarshal([]byte(response.Payload), &plan) != nil ||
+		plan.Contract != ElementorPlanContract || plan.ElementorDeploymentTarget != patch.ElementorDeploymentTarget ||
+		plan.SourceHash != source.SourceHash || plan.PatchHash != digest || !ValidHash(plan.TargetHash) || plan.TargetHash == plan.SourceHash {
+		return ElementorDeploymentPlan{}, ErrIdentity
+	}
+	plan.Patch = string(raw)
+	return plan, nil
 }
 
 func (p ElementorDeploymentPatch) ValidFor(d ElementorDocument, origin string) bool {

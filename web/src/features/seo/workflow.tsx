@@ -24,6 +24,8 @@ interface Result {
   site_id?: string;
   task_id?: string;
   template_preview?: { candidate_sha256: string; target_manifest_sha256: string; frames: { route: string; width: number; sha256: string }[] };
+  template_diff?: { path: string; first_line: number; before: string[]; after: string[]; truncated?: boolean }[];
+  review?: { verdict: string; findings: string[] };
   template_release?: { operation_id?: string; receipt?: { operation_id: string; status: string } };
   count?: number;
   pagination_complete?: boolean;
@@ -71,6 +73,25 @@ export interface Workflow {
 }
 
 function ResultText({ result }: { result: Result }) {
+  if (result.template_diff?.length) {
+    return <div className="space-y-2 text-sm">
+      {result.template_diff.map((change) => <details key={change.path}>
+        <summary className="cursor-pointer break-all">候选改动 {change.path} · 第 {change.first_line} 行</summary>
+        <div className="mt-2 grid gap-2 sm:grid-cols-2">
+          <div className="min-w-0"><p>原内容</p><pre className="overflow-auto rounded border p-2 text-xs">{change.before.join("\n")}</pre></div>
+          <div className="min-w-0"><p>候选内容</p><pre className="overflow-auto rounded border p-2 text-xs">{change.after.join("\n")}</pre></div>
+        </div>
+        {change.truncated && <p className="text-xs text-muted-foreground">此处显示已归档差异的节选。</p>}
+      </details>)}
+    </div>;
+  }
+  if (result.review) {
+    const verdict = { passed: "独立代码审核通过", repair: "需修复后重新审核", blocked: "独立代码审核阻止发布" } as Record<string, string>;
+    return <div className="space-y-2 text-sm">
+      <p>{verdict[result.review.verdict] ?? result.review.verdict}</p>
+      {result.review.findings?.map((finding, i) => <p className="break-words" key={i}>{finding}</p>)}
+    </div>;
+  }
   if (result.template_preview && result.site_id && result.task_id) {
     const base = `/api/seo/v1/sites/${encodeURIComponent(result.site_id)}/template-previews/${encodeURIComponent(result.task_id)}`;
     return <div className="space-y-2 text-sm">

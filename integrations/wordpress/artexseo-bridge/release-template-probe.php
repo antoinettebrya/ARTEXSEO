@@ -37,6 +37,8 @@ function artexseo_template_probe_claim(): array {
 final class Artexseo_Template_Observation {
     private array $sources = array();
     private array $included = array();
+    private array $elementorLibraries = array();
+    private string $elementorMarkupTail = '';
     private array $details;
     private bool $finished = false;
     private bool $incomplete = false;
@@ -138,6 +140,48 @@ final class Artexseo_Template_Observation {
         return $items;
     }
 
+    public function elementorLibrary(mixed $document, mixed $excerpt): void {
+        if ($excerpt || !$document instanceof \Elementor\Core\Base\Document) {
+            return;
+        }
+        $post = $document->get_post();
+        if (!$post instanceof WP_Post || $post->post_type !== 'elementor_library' ||
+            $post->post_status !== 'publish' || $post->post_password !== '') {
+            return;
+        }
+        $id = (int) $post->ID;
+        if (isset($this->elementorLibraries[$id]) || isset($this->sources['elementor_library:' . $id])) {
+            return;
+        }
+        $builder = artexseo_template_builder($id);
+        if (count($this->elementorLibraries) >= 64 || ($builder['status'] ?? '') !== 'discovered') {
+            $this->incomplete = true;
+            return;
+        }
+        $last = wp_get_latest_revision_id_and_total_count($id);
+        $this->elementorLibraries[$id] = artexseo_template_source('elementor_library:' . $id, 'elementor_library',
+            'builder_dependency', 'database', $builder['sha256'], array(
+                'post_id' => $id, 'modified_gmt' => $post->post_modified_gmt,
+                'native_revision_id' => is_array($last) ? (int) $last['latest_id'] : 0,
+            ));
+    }
+
+    private function observeElementorMarkup(string $html): void {
+        if (!$this->elementorLibraries) {
+            return;
+        }
+        $chunk = $this->elementorMarkupTail . $html;
+        foreach ($this->elementorLibraries as $id => $source) {
+            // The native renderer may be called by a theme that discards its
+            // output. Require the native document wrapper in the real response.
+            if (str_contains($chunk, 'data-elementor-id="' . $id . '"')) {
+                $this->record($source);
+                unset($this->elementorLibraries[$id]);
+            }
+        }
+        $this->elementorMarkupTail = substr($chunk, -64);
+    }
+
     public function finish(): void {
         foreach (array_diff(get_included_files(), $this->included) as $file) {
             $this->classicPart($file);
@@ -147,6 +191,7 @@ final class Artexseo_Template_Observation {
     }
 
     public function buffer(string $html, int $phase): string {
+        $this->observeElementorMarkup($html);
         if (!($phase & PHP_OUTPUT_HANDLER_FINAL)) {
             return '';
         }
@@ -195,6 +240,7 @@ add_action('template_redirect', static function (): void {
         add_filter('render_block_core/navigation', array($observer, 'navigation'), PHP_INT_MAX, 2);
         add_filter('wp_nav_menu_objects', array($observer, 'classicMenu'), PHP_INT_MAX, 2);
         add_action('wp_before_load_template', array($observer, 'classicPart'));
+        add_action('elementor/frontend/get_builder_content', array($observer, 'elementorLibrary'), 10, 2);
         add_action('shutdown', array($observer, 'finish'), 0);
         ob_start(array($observer, 'buffer'), 65536);
     }, PHP_INT_MIN);

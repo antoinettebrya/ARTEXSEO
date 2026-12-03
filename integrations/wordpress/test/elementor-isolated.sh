@@ -74,7 +74,8 @@ PHP
   wp cap add artexseo-elementor-fixture read edit_posts edit_pages artexseo_discover_templates artexseo_update_managed_objects || return
   wp user set-role fixture-pilot artexseo-elementor-fixture || return
   docker exec "$prefix-wp" mkdir -p /var/www/html/wp-content/mu-plugins || return
-  docker cp integrations/wordpress/test/elementor-native-fault.php "$prefix-wp:/var/www/html/wp-content/mu-plugins/elementor-native-fault.php"
+  docker cp integrations/wordpress/test/elementor-native-fault.php "$prefix-wp:/var/www/html/wp-content/mu-plugins/elementor-native-fault.php" || return
+  wp option update artexseo_fixture_elementor_native_saves 0
 }
 preview_elementor() {
   wp eval-file /var/www/html/wp-content/elementor-fixture.php plan "$1" > "$fixture/elementor-plan.log" || return
@@ -84,12 +85,25 @@ preview_elementor() {
 signed_elementor() {
   ARTEX_WP_ELEMENTOR_PHASE="$1" go test -race ./internal/wordpress -run '^TestWordPressR604ElementorDeployment$' -count=1 -v
 }
+observe_shared_elementor() {
+  local library
+  library="$(wp eval-file /var/www/html/wp-content/elementor-fixture.php shared | awk '/^[1-9][0-9]*$/ {print}')" || return
+  test -n "$library" || return
+  export ARTEX_WP_ELEMENTOR_LIBRARY_ID="$library"
+  export ARTEX_WP_ELEMENTOR_LIBRARY_BASE="$fixture/elementor-library-base"
+  ARTEX_WP_ELEMENTOR_LIBRARY_PHASE=baseline signed_elementor shared || return
+  wp eval-file /var/www/html/wp-content/elementor-fixture.php shared-edit "$library" updated || return
+  ARTEX_WP_ELEMENTOR_LIBRARY_PHASE=updated signed_elementor shared || return
+  wp eval-file /var/www/html/wp-content/elementor-fixture.php shared-edit "$library" restored || return
+  ARTEX_WP_ELEMENTOR_LIBRARY_PHASE=restored signed_elementor shared
+}
 native_save_count() {
   local count
   count="$(wp option get artexseo_fixture_elementor_native_saves | awk '/^[0-9]+$/ {print; exit}')" || return
   test "$count" = "$1"
 }
 export ARTEX_WP_ELEMENTOR_PLAN="$fixture/elementor-plan.json"
+export ARTEX_WP_ELEMENTOR_WIRE_PLAN="$fixture/elementor-wire-plan.json"
 export ARTEX_WP_ELEMENTOR_ORIGINAL="$fixture/elementor-original.json"
 check_elementor Elementor_package_digest download_elementor
 check_elementor Elementor_PHP_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-elementor.php
@@ -100,6 +114,8 @@ object="$(awk '/^[1-9][0-9]*$/ {print; exit}' "$fixture/elementor-seed.log")"
 test -n "$object"
 check_elementor Elementor_public_baseline node integrations/wordpress/test/elementor-browser.cjs "$object" original
 check_elementor Elementor_native_preflight_and_conflicts preview_elementor "$object"
+check_elementor Elementor_signed_read_and_preflight signed_elementor plan
+check_elementor Elementor_no_save_during_preflight native_save_count 0
 wp option update artexseo_fixture_elementor_css_unavailable 1
 check_elementor Elementor_signed_deployment_and_pending_resources signed_elementor publish
 wp option delete artexseo_fixture_elementor_css_unavailable
@@ -110,3 +126,4 @@ wp eval-file /var/www/html/wp-content/elementor-fixture.php unlock "$object"
 check_elementor Elementor_signed_native_restore signed_elementor restore
 check_elementor Elementor_one_native_restore native_save_count 2
 check_elementor Elementor_restored_editor_and_public node integrations/wordpress/test/elementor-browser.cjs "$object" restored
+check_elementor Elementor_Core_library_read_only_dependencies observe_shared_elementor

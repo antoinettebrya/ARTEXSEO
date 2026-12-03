@@ -34,6 +34,12 @@ function artexseo_block_template_deployment_proof(): string {
     return hash('sha256', wp_json_encode(artexseo_block_template_rules()));
 }
 
+function artexseo_block_template_rule(string $kind, string $block): array {
+    $rules = array_values(array_filter(artexseo_block_template_rules(),
+        static fn(array $rule): bool => $rule['kind'] === $kind && $rule['block_id'] === $block));
+    return count($rules) === 1 ? $rules[0] : array();
+}
+
 function artexseo_block_template_supported(string $name): bool {
     return in_array($name, array('core/group','core/columns','core/column','core/paragraph','core/heading','core/separator',
         'core/list','core/list-item','core/buttons','core/button'), true);
@@ -177,14 +183,13 @@ function artexseo_block_template_deployment_apply(mysqli $db, array $wire, array
         throw new DomainException('block_template_scope');
     }
     $target = array('kind' => $patch['kind'], 'block_id' => $patch['block_id'], 'post_id' => $patch['post_id']);
-    $rules = array_values(array_filter(artexseo_block_template_rules(), static fn(array $rule): bool =>
-        $rule['kind'] === $target['kind'] && $rule['block_id'] === $target['block_id']));
-    if (count($rules) !== 1) {
+    $rule = artexseo_block_template_rule($target['kind'], $target['block_id']);
+    if (!$rule) {
         throw new DomainException('block_template_scope');
     }
     $file_restore = $parent !== null && isset($parent['private_restore']['file']);
     if ($target['post_id'] === 0 || $file_restore) {
-        if (($rules[0]['create_override'] ?? false) !== true || $target['post_id'] === 0 && $parent !== null) {
+        if (($rule['create_override'] ?? false) !== true || $target['post_id'] === 0 && $parent !== null) {
             throw new DomainException('block_template_file_scope');
         }
         return $file_restore ? artexseo_block_template_restore_file($db, $wire, $patch, $parent, $target) :

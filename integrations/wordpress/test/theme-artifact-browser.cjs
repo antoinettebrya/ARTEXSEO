@@ -7,7 +7,8 @@ async function main() {
   const address = process.env.ARTEX_WP_FIXTURE_ADDR;
   const origin = "https://wp.r4.test";
   assert.match(address || "", /^127\.0\.0\.1:\d+$/);
-  assert.ok(["preview", "active"].includes(mode));
+  assert.ok(["preview", "preview-frames", "active"].includes(mode));
+  const captureFrames = mode === "preview-frames";
   const browser = await chromium.launch({
     executablePath: process.env.ARTEX_WP_CHROMIUM || undefined,
     args: ["--no-sandbox", "--disable-background-networking", "--proxy-server=direct://",
@@ -20,7 +21,7 @@ async function main() {
       for (const width of [1440, 412]) {
         const context = await browser.newContext({
           viewport: { width, height: 920 }, deviceScaleFactor: 1, ignoreHTTPSErrors: true,
-          extraHTTPHeaders: mode === "preview" ? { "X-Artex-Fixture-Theme-Preview": "isolated-preview" } : {},
+          extraHTTPHeaders: mode !== "active" ? { "X-Artex-Fixture-Theme-Preview": "isolated-preview" } : {},
         });
         try {
           await context.route("**/*", (request) => new URL(request.request().url()).origin === origin ?
@@ -43,13 +44,25 @@ async function main() {
           assert.equal(await page.locator("main").evaluate((el) => getComputedStyle(el).flexDirection), width > 600 ? "row" : "column");
           assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
           const screenshot = await page.screenshot({ fullPage: true, animations: "disabled" });
+          if (captureFrames) {
+            const publicBody = await page.locator("main").evaluate((element) => {
+              const text = [];
+              const nodes = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+              while (nodes.nextNode()) text.push(nodes.currentNode.textContent);
+              return text.join(" ").trim().split(/\s+/u).join(" ");
+            });
+            assert.ok(publicBody);
+            assert.equal(await page.locator('meta[name="robots"][content*="noindex"]').count(), 0);
+            evidence.push({ route, width, template_sha256: source, screenshot: screenshot.toString("base64"),
+              public_body_sha256: createHash("sha256").update(publicBody).digest("hex") });
+          }
           result[width === 1440 ? "desktop_render_sha256" : "mobile_render_sha256"] =
             createHash("sha256").update(screenshot).digest("hex");
         } finally {
           await context.close();
         }
       }
-      evidence.push(result);
+      if (!captureFrames) evidence.push(result);
     }
     process.stdout.write(JSON.stringify(evidence));
   } finally {

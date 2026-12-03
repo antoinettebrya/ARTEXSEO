@@ -86,7 +86,11 @@ JOIN seo.template_preview_results preview USING(site_id,task_id,revision)
 JOIN seo.template_visual_attempts visual ON (visual.site_id,visual.task_id,visual.candidate_sha256)=(c.site_id,c.task_id,c.candidate_sha256)
 JOIN seo.template_visual_results result ON (result.site_id,result.attempt_id)=(visual.site_id,visual.id)
 WHERE (c.site_id,c.task_id,c.candidate_sha256)=($1,$2,$3) AND review.verdict='passed'
-AND result.record->>'status'='passed' AND c.record->>'target_manifest_sha256'=$4
+AND result.record->>'status'='passed'
+AND 3=(SELECT count(*) FROM public.llm_profiles p WHERE p.seo_revoked_at IS NULL AND p.id IN (
+ NULLIF(c.record#>>'{writer_profile,profile_id}','')::bigint,
+ NULLIF(review.record#>>'{reviewer_profile,profile_id}','')::bigint,
+ NULLIF(visual.profile->>'profile_id','')::bigint)) AND c.record->>'target_manifest_sha256'=$4
 AND preview.record->>'static_validation_sha256'=$5 AND preview.created_at>clock_timestamp()-interval '20 minutes'
 AND c.revision=(SELECT max(x.revision) FROM seo.template_candidates x WHERE (x.site_id,x.task_id)=(c.site_id,c.task_id))`,
 		task.site, task.task, candidate, a.Target, a.Evidence.StaticCheck).Scan(&revision)
