@@ -27,21 +27,25 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-func assertSharedWordPressTemplateRuntime(t *testing.T, staging, driver, socket string, policy themeartifact.Policy, original map[string][]byte, fault *themeFixtureDispatchFault) {
+func assertSharedWordPressTemplateRuntime(t *testing.T, staging, driver, socket string, policy themeartifact.Policy, original map[string][]byte, fault *themeFixtureDispatchFault, remote bool) (string, string) {
 	t.Helper()
 	ctx := t.Context()
 	site := db.SEOSite{ID: wpFixtureSite, Name: "共享主题验收", Origin: wpFixtureOrigin,
 		Pages: policy.Routes, Language: "zh-cn"}
 	f := newSEOImageWorkflowTestForSite(t, seoImageWorkflowCase{}, site, "/artex-theme-article/")
 	wp := newWPFixture(t)
-	staleCSS := &themeStaleCSSFixture{base: wp.transport.base, css: string(original["style.css"]), dispatch: fault}
+	staleCSS := &themeStaleCSSFixture{base: wp.transport.base, css: string(original["style.css"])}
 	scope := &wpReleaseFixtureTransport{base: staleCSS}
 	f.s.seoWordPressTransport = scope
 	credential := wordpress.Credential{Login: "fixture-release", Signing: wp.credential.Signing,
 		Password: strings.TrimSpace(string(wpFixtureFile(t, "ARTEX_WP_FIXTURE_RELEASE_PASSWORD")))}
 	armSEOReleaseFixture(t, f.s, site, f.owner, seoReleaseWorkflowFixture{transport: scope, credential: credential})
-	storeRoot := filepath.Join(staging, "runtime")
-	sourceRoot := filepath.Join(staging, "runtime-source")
+	runtime := "runtime"
+	if remote {
+		runtime = "runtime-remote"
+	}
+	storeRoot := filepath.Join(staging, runtime)
+	sourceRoot := filepath.Join(staging, runtime+"-source")
 	if err := os.MkdirAll(storeRoot, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -59,13 +63,21 @@ func assertSharedWordPressTemplateRuntime(t *testing.T, staging, driver, socket 
 		t.Fatal(err)
 	}
 	runner := writeSharedThemePreviewRunner(t, staging, driver, storeRoot)
-	config, err := json.Marshal([]seoMountedTheme{{Site: site.ID, Root: storeRoot, Preview: runner,
-		Socket: socket, KeyFile: filepath.Join(staging, "key")}})
+	config := seoMountedTheme{Site: site.ID, Root: storeRoot, Preview: runner}
+	var replica *isolatedClusterPeer
+	if remote {
+		config.RemoteWorkers, replica = sharedThemeRemoteWorkers(t, staging, sourceRoot, driver, policy)
+		staleCSS.applied = func() bool { return replica.sends.Load() > 0 }
+	} else {
+		config.Socket, config.KeyFile = socket, filepath.Join(staging, "key")
+		staleCSS.applied = func() bool { return fault.applies.Load() > 0 }
+	}
+	configData, err := json.Marshal([]seoMountedTheme{config})
 	if err != nil {
 		t.Fatal(err)
 	}
 	mount := filepath.Join(staging, "runtime-config.json")
-	if err := os.WriteFile(mount, config, 0600); err != nil {
+	if err := os.WriteFile(mount, configData, 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("ARTEX_SEO_THEME_SOURCE_CONFIG", mount)
@@ -159,31 +171,48 @@ FROM seo.template_source_versions WHERE site_id=$1`, site.ID).Scan(&routes); err
 		t.Fatalf("expected one verified file operation after stale CSS cache: releases=%d verified=%d pending=%d stale=%v err=%v",
 			releases, verified, pending, staleCSS.served.Load(), err)
 	}
-	var operation, state string
+	var operation, payload, state string
 	var attempts int
-	err = f.pg.QueryRowContext(ctx, `SELECT operation_id,state,attempts FROM seo.template_dispatches
-WHERE (site_id,task_id,action)=($1,$2,'apply')`, site.ID, taskID).Scan(&operation, &state, &attempts)
-	interrupted := fault.interruption.Load()
-	if err != nil || interrupted == nil || *interrupted != operation || state != "verified" ||
-		attempts != 1 || fault.applies.Load() != 1 || fault.statusRequests.Load() < 2 {
-		t.Fatalf("pre-send restart did not reconcile the original reservation: state=%s attempts=%d apply=%d status=%d err=%v",
-			state, attempts, fault.applies.Load(), fault.statusRequests.Load(), err)
+	err = f.pg.QueryRowContext(ctx, `SELECT d.operation_id,r.record->>'payload_sha256',d.state,d.attempts
+FROM seo.template_dispatches d JOIN seo.template_file_releases r USING(site_id,task_id,operation_id)
+WHERE (d.site_id,d.task_id,d.action)=($1,$2,'apply')`, site.ID, taskID).Scan(&operation, &payload, &state, &attempts)
+	if err != nil || state != "verified" {
+		t.Fatalf("public readback failed to verify the original operation: state=%s err=%v", state, err)
 	}
-	t.Logf("isolated classic template: reserved=%s apply=%d status=%d css_pending=%d verified=%d",
-		operation, fault.applies.Load(), fault.statusRequests.Load(), pending, verified)
+	if remote {
+		nodes, err := f.pg.SEOTemplateWorkerViews(ctx, site.ID, taskID)
+		if err != nil || len(nodes) != 2 || attempts != 2 || replica.sends.Load() != 2 ||
+			nodes[0].Scope.Worker != "replica-worker" || nodes[0].State != "applied" || nodes[0].ApplyAttempts != 2 ||
+			nodes[1].Scope.Worker != "wordpress-node" || nodes[1].State != "applied" || nodes[1].ApplyAttempts != 1 ||
+			nodes[0].CurrentVersion != proof.Target || nodes[1].CurrentVersion != proof.Target {
+			t.Fatalf("two-node runtime did not verify one deployment after replica outage: attempts=%d replica_requests=%d nodes=%+v err=%v",
+				attempts, replica.sends.Load(), nodes, err)
+		}
+		t.Logf("isolated multi-node Classic runtime: operation=%s replica_requests=%d wordpress_node_writes=%d verified=%d",
+			operation, replica.sends.Load(), nodes[1].ApplyAttempts, verified)
+	} else {
+		interrupted := fault.interruption.Load()
+		if interrupted == nil || *interrupted != operation || attempts != 1 || fault.applies.Load() != 1 || fault.statusRequests.Load() < 2 {
+			t.Fatalf("pre-send restart did not reconcile the original reservation: state=%s attempts=%d apply=%d status=%d",
+				state, attempts, fault.applies.Load(), fault.statusRequests.Load())
+		}
+		t.Logf("isolated classic template: reserved=%s apply=%d status=%d css_pending=%d verified=%d",
+			operation, fault.applies.Load(), fault.statusRequests.Load(), pending, verified)
+	}
+	return operation, payload
 }
 
 type themeStaleCSSFixture struct {
-	base     http.RoundTripper
-	css      string
-	dispatch *themeFixtureDispatchFault
-	served   atomic.Bool
+	base    http.RoundTripper
+	css     string
+	applied func() bool
+	served  atomic.Bool
 }
 
 func (f *themeStaleCSSFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 	response, err := f.base.RoundTrip(r)
 	if err == nil && response.StatusCode == http.StatusOK && r.URL.Path == "/wp-content/themes/artex-managed/style.css" &&
-		f.dispatch.applies.Load() > 0 && f.served.CompareAndSwap(false, true) {
+		f.applied() && f.served.CompareAndSwap(false, true) {
 		response.Body.Close()
 		response.Body = io.NopCloser(strings.NewReader(f.css))
 		response.ContentLength = int64(len(f.css))

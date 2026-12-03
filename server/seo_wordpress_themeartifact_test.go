@@ -134,7 +134,15 @@ func TestWordPressThemeArtifactLifecycle(t *testing.T) {
 	}
 	t.Run("SharedRuntimePreviewVisualAndPublish", func(t *testing.T) {
 		fault.armed.Store(true)
-		assertSharedWordPressTemplateRuntime(t, root, driver, socket, store.Policy, candidate, fault)
+		operation, payload := assertSharedWordPressTemplateRuntime(t, root, driver, socket, store.Policy, candidate, fault, false)
+		// Restore the isolated WordPress baseline so the independent remote
+		// scenario starts with the exact same source, through the original ID.
+		if receipt, err := control.Restore(t.Context(), operation, payload); err != nil || receipt.State != "restored" {
+			t.Fatalf("reset disposable Classic theme baseline: %+v %v", receipt, err)
+		}
+	})
+	t.Run("SharedRuntimeRemoteWorkers", func(t *testing.T) {
+		assertSharedWordPressTemplateRuntime(t, root, driver, "", store.Policy, candidate, nil, true)
 	})
 }
 

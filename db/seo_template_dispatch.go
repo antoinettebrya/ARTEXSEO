@@ -114,25 +114,8 @@ AND (NOT $7 OR $4='restore' OR (record#>>'{evidence,batch_evidence,valid_until_m
 			return false, ErrSEOReleaseAuthority
 		}
 	}
-	var withinDeadline, profilesActive bool
-	err = tx.q.QueryRowContext(ctx, `SELECT COALESCE(task.deadline_at>clock_timestamp(),true),
-EXISTS(SELECT 1 FROM seo.template_candidates c JOIN seo.template_code_reviews review USING(site_id,task_id,revision)
-JOIN seo.template_visual_attempts vision ON (vision.site_id,vision.task_id,vision.candidate_sha256)=(c.site_id,c.task_id,c.candidate_sha256) AND vision.batch_number=0
-JOIN seo.template_visual_results result ON (result.site_id,result.attempt_id)=(vision.site_id,vision.id)
-WHERE (c.site_id,c.task_id)=($2,$3) AND review.verdict='passed' AND result.record->>'status'='passed'
-AND COALESCE(c.record->>'impact_manifest_sha256','')=$4
-AND COALESCE(result.record->>'impact_manifest_sha256','')=$4
-AND c.revision=(SELECT max(revision) FROM seo.template_candidates WHERE (site_id,task_id)=($2,$3))
-AND 3=(SELECT count(*) FROM public.llm_profiles p WHERE p.seo_revoked_at IS NULL AND p.id IN (
- NULLIF(c.record#>>'{writer_profile,profile_id}','')::bigint,
- NULLIF(review.record#>>'{reviewer_profile,profile_id}','')::bigint,
- NULLIF(vision.profile->>'profile_id','')::bigint)))
-FROM public.tasks task WHERE task.id=$1`, shared, task.site, task.task, impact).Scan(&withinDeadline, &profilesActive)
-	if err != nil {
+	if err := checkSEOTemplateDispatchAuthority(tx, task, shared, impact); err != nil {
 		return false, err
-	}
-	if !withinDeadline || !profilesActive {
-		return false, ErrSEOReleaseAuthority
 	}
 	if _, err := tx.q.ExecContext(ctx, `SET LOCAL synchronous_commit = on`); err != nil {
 		return false, err
@@ -154,18 +137,49 @@ SELECT site_id,operation_id,action,state,attempts,reason FROM started`, task.sit
 	return true, tx.Commit()
 }
 
+func checkSEOTemplateDispatchAuthority(tx *SEOBridgeTx, task lockedSEOWorkflow, shared int64, impact string) error {
+	var withinDeadline, profilesActive bool
+	err := tx.q.QueryRowContext(tx.ctx, `SELECT COALESCE(task.deadline_at>clock_timestamp(),true),
+EXISTS(SELECT 1 FROM seo.template_candidates c JOIN seo.template_code_reviews review USING(site_id,task_id,revision)
+JOIN seo.template_visual_attempts vision ON (vision.site_id,vision.task_id,vision.candidate_sha256)=(c.site_id,c.task_id,c.candidate_sha256) AND vision.batch_number=0
+JOIN seo.template_visual_results result ON (result.site_id,result.attempt_id)=(vision.site_id,vision.id)
+WHERE (c.site_id,c.task_id)=($2,$3) AND review.verdict='passed' AND result.record->>'status'='passed'
+AND COALESCE(c.record->>'impact_manifest_sha256','')=$4
+AND COALESCE(result.record->>'impact_manifest_sha256','')=$4
+AND c.revision=(SELECT max(revision) FROM seo.template_candidates WHERE (site_id,task_id)=($2,$3))
+AND 3=(SELECT count(*) FROM public.llm_profiles p WHERE p.seo_revoked_at IS NULL AND p.id IN (
+ NULLIF(c.record#>>'{writer_profile,profile_id}','')::bigint,
+ NULLIF(review.record#>>'{reviewer_profile,profile_id}','')::bigint,
+ NULLIF(vision.profile->>'profile_id','')::bigint)))
+FROM public.tasks task WHERE task.id=$1`, shared, task.site, task.task, impact).Scan(&withinDeadline, &profilesActive)
+	if err != nil {
+		return err
+	}
+	if !withinDeadline || !profilesActive {
+		return ErrSEOReleaseAuthority
+	}
+	return nil
+}
+
 func (d *DB) RecordSEOTemplateDispatch(ctx context.Context, shared, intent int64, token, op, action, state, reason string) error {
+	return d.recordSEOTemplateDispatch(ctx, shared, intent, token, op, action, state, reason, nil)
+}
+
+func (d *DB) recordSEOTemplateDispatch(ctx context.Context, shared, intent int64, token, op, action, state, reason string, fileReport []byte) error {
 	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)
 	if err != nil {
 		return err
 	}
 	defer tx.Close()
 	if state == "verified" {
+		if err := requireSEOTemplateWorkerTerminal(tx, task, op, action); err != nil {
+			return err
+		}
 		if err := requireCompleteSEOTemplateReadback(tx, task, op, action); err != nil {
 			return err
 		}
 	}
-	_, err = tx.q.ExecContext(ctx, `WITH observed AS (
+	updated, err := tx.q.ExecContext(ctx, `WITH observed AS (
 UPDATE seo.template_dispatches SET state=$5,reason=$6,next_at=NULL
 WHERE (site_id,task_id,operation_id,action)=($1,$2,$3,$4) AND state IN `+templateDispatchPending+`
 AND (state,reason) IS DISTINCT FROM ($5,$6) RETURNING *)
@@ -173,6 +187,19 @@ INSERT INTO seo.template_dispatch_events(site_id,operation_id,action,state,attem
 SELECT site_id,operation_id,action,state,attempts,reason FROM observed`, task.site, task.task, op, action, state, reason)
 	if err != nil {
 		return err
+	}
+	if len(fileReport) > 0 {
+		count, err := updated.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count != 1 {
+			return ErrSEOReleaseAuthority
+		}
+		if _, err := tx.q.ExecContext(ctx, `INSERT INTO seo.template_file_release_events(site_id,task_id,event,record)
+VALUES($1,$2,'verified',$3) ON CONFLICT DO NOTHING`, task.site, task.task, fileReport); err != nil {
+			return err
+		}
 	}
 	if state == "conflict" || state == "verified" {
 		if err := scheduleSEOTemplateImpactRecapture(tx, task, state == "conflict"); err != nil {
@@ -203,19 +230,25 @@ WHERE (site_id,task_id)=($1,$2) AND state IN `+templateDispatchPending+` AND rec
 // settleSEOTemplateRestore runs in the same leased transaction as the
 // verified restore evidence. Either both dispatches reach restored or neither does.
 func settleSEOTemplateRestore(tx *SEOBridgeTx, task lockedSEOWorkflow, transport, parent, restore string) error {
-	if err := requireCompleteSEOTemplateReadback(tx, task, restore, "restore"); err != nil {
-		return err
-	}
-	var eligible int
-	err := tx.q.QueryRowContext(tx.ctx, `SELECT count(*) FROM seo.template_dispatches
+	var eligible, settled int
+	err := tx.q.QueryRowContext(tx.ctx, `SELECT count(*),count(*) FILTER (WHERE state='restored') FROM seo.template_dispatches
 WHERE (site_id,task_id,transport)=($1,$2,$3)
 AND (action,operation_id) IN (('apply',$4::uuid),('restore',$5::uuid))
-AND (state='restored' OR state IN `+templateDispatchPending+`)`, task.site, task.task, transport, parent, restore).Scan(&eligible)
+AND (state='restored' OR state IN `+templateDispatchPending+`)`, task.site, task.task, transport, parent, restore).Scan(&eligible, &settled)
 	if err != nil {
 		return err
 	}
 	if eligible != 2 {
 		return ErrSEOReleaseAuthority
+	}
+	if settled == 2 {
+		return nil
+	}
+	if err := requireSEOTemplateWorkerTerminal(tx, task, parent, "restore"); err != nil {
+		return err
+	}
+	if err := requireCompleteSEOTemplateReadback(tx, task, restore, "restore"); err != nil {
+		return err
 	}
 	_, err = tx.q.ExecContext(tx.ctx, `WITH settled AS (
 UPDATE seo.template_dispatches SET state='restored',reason='template_release_restored',next_at=NULL

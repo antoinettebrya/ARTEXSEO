@@ -43,6 +43,7 @@ type WorkerInfo struct {
 	Theme          string      `json:"stylesheet"`
 	Revision       int         `json:"policy_revision"`
 	CurrentVersion string      `json:"current_manifest_sha256"`
+	ObservedAt     time.Time   `json:"observed_at,omitempty"`
 }
 
 // RemoteSigningKey allows an explicit, time-bounded HMAC rotation overlap.
@@ -187,12 +188,16 @@ func (s Store) RemoteHandler(scope RemoteScope, previous ...RemoteSigningKey) (h
 		now := time.Now().UTC()
 		worker := s
 		err := packet.authorize(worker.Policy, scope, worker.Key, now)
-		if err != nil && now.Before(prior.ValidUntil) {
+		if errors.Is(err, ErrIdentity) && now.Before(prior.ValidUntil) {
 			worker.Key = prior.Key
 			err = packet.authorize(worker.Policy, scope, worker.Key, now)
 		}
 		if err != nil {
-			writeControlError(w, http.StatusForbidden, "invalid_authorization")
+			reason := "invalid_authorization"
+			if errors.Is(err, ErrScope) {
+				reason = "remote_scope_rejected"
+			}
+			writeControlError(w, http.StatusForbidden, reason)
 			return
 		}
 		if !replay.accept(packet.ID, packet.Control.Expires, now) {
@@ -202,13 +207,13 @@ func (s Store) RemoteHandler(scope RemoteScope, previous ...RemoteSigningKey) (h
 		response := remoteResponse{Contract: RemoteControlContract, ID: packet.ID, Scope: scope}
 		switch packet.Control.Action {
 		case "info":
-			version, err := worker.activeVersion()
+			version, observedAt, err := worker.activeVersion()
 			if err != nil {
 				writeControlResult(w, Receipt{}, err)
 				return
 			}
 			response.Info = &WorkerInfo{Contract: RemoteControlContract, Scope: scope, Site: s.Policy.Site,
-				Theme: s.Policy.Theme, Revision: s.Policy.Revision, CurrentVersion: version}
+				Theme: s.Policy.Theme, Revision: s.Policy.Revision, CurrentVersion: version, ObservedAt: observedAt}
 		case "source":
 			source, err := worker.Source(packet.Paths)
 			if err != nil {
@@ -268,8 +273,9 @@ func (s Store) bindRemoteScope(scope RemoteScope) error {
 	})
 }
 
-func (s Store) activeVersion() (string, error) {
+func (s Store) activeVersion() (string, time.Time, error) {
 	var version string
+	var observedAt time.Time
 	err := s.locked(func(root *os.Root) error {
 		var err error
 		version, err = current(root)
@@ -277,9 +283,10 @@ func (s Store) activeVersion() (string, error) {
 			return err
 		}
 		_, err = verifyVersion(root, version)
+		observedAt = time.Now().UTC()
 		return err
 	})
-	return version, err
+	return version, observedAt, err
 }
 
 func NewRemoteControlClient(endpoint string, policy Policy, key []byte, scope RemoteScope, config *tls.Config) (ControlClient, error) {
@@ -374,6 +381,20 @@ func (c ControlClient) remoteCall(ctx context.Context, control ControlRequest, p
 		return response, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusForbidden {
+		var failure struct {
+			Reason string `json:"reason"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&failure)
+		switch {
+		case resp.StatusCode == http.StatusForbidden && failure.Reason == "remote_scope_rejected":
+			return response, ErrScope
+		case resp.StatusCode == http.StatusConflict && failure.Reason == "source_changed":
+			return response, ErrConflict
+		case resp.StatusCode == http.StatusConflict:
+			return response, errors.New("theme worker did not accept the control request")
+		}
+	}
 	if err := controlHTTPError(resp.StatusCode); err != nil {
 		return response, err
 	}

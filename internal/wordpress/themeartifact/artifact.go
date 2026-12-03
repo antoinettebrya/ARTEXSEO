@@ -213,7 +213,10 @@ func (a Artifact) Validate(p Policy, now time.Time) error {
 	routes := make([]string, 0, routeCount)
 	for i, check := range e.Checks {
 		_, allowed := allowedRoutes[check.Route]
-		if !validRoute(check.Route) || !allowed || i > 0 && check.Route <= e.Checks[i-1].Route ||
+		if !allowed {
+			return ErrScope
+		}
+		if !validRoute(check.Route) || i > 0 && check.Route <= e.Checks[i-1].Route ||
 			!validDigest(check.Source) || !validDigest(check.At1440) || !validDigest(check.At412) {
 			return ErrIdentity
 		}

@@ -79,9 +79,6 @@ func (s *Server) collectSEOClassicThemeSource(ctx context.Context, config seoMou
 	}
 	var source themeartifact.SourceSnapshot
 	scopes := config.remoteScopes()
-	if len(scopes) != 1 {
-		return source, nil, themeartifact.ErrScope
-	}
 	tx, err := s.m.pg.BeginSEOBridge(ctx, policy.Site, "")
 	if err != nil {
 		return source, nil, err
@@ -102,6 +99,19 @@ func (s *Server) collectSEOClassicThemeSource(ctx context.Context, config seoMou
 	source, err = client.Source(ctx, paths)
 	if err != nil {
 		return source, nil, err
+	}
+	for _, scope := range scopes[1:] {
+		peer, _, err := newSEOThemeWorker(config, policy, scope)
+		if err != nil {
+			return source, nil, err
+		}
+		info, err := peer.Info(ctx)
+		if err != nil {
+			return source, nil, err
+		}
+		if info.CurrentVersion != source.Version {
+			return source, nil, themeartifact.ErrConflict
+		}
 	}
 	if err := store.CheckPreviewSource(source.Version); err != nil {
 		return source, nil, errors.Join(errSEOThemePreviewMirror, err)

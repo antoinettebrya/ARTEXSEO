@@ -87,6 +87,9 @@ WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.
 	}
 	if templatePublish {
 		view.TemplateDispatch, err = d.templateDispatchView(ctx, task.SiteID, task.ID)
+		if err == nil {
+			view.TemplateWorkers, err = d.SEOTemplateWorkerViews(ctx, task.SiteID, task.ID)
+		}
 	}
 	if err == nil && templateImplementation {
 		view.TemplateBatches, err = d.seoTemplateBatchView(ctx, task, view)

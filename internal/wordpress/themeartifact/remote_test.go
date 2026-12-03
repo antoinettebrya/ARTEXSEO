@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -269,10 +270,17 @@ func TestRemoteThemeWorkerRejectsCrossScopeAndReplayedPackets(t *testing.T) {
 	wider, wrongSite := store, store
 	wider.Policy.Files = []string{"index.php", "archive.php"}
 	wrongSite.Policy.Site = "other-site"
-	artifact, signature, _ := fixtureRemoteArtifact(t, wider, "archive.php", "<?php echo 'scope fixture';")
+	artifact, signature, payload := fixtureRemoteArtifact(t, wider, "archive.php", "<?php echo 'scope fixture';")
 	widerClient := fixtureRemoteClient(t, server, wider, scope, tlsFixture)
-	if _, err := widerClient.Apply(ctx, artifact, signature); !errors.Is(err, ErrIdentity) {
-		t.Fatalf("worker accepted a file signed outside its own ACL: %v", err)
+	if _, err := widerClient.Apply(ctx, artifact, signature); !errors.Is(err, ErrScope) {
+		t.Fatalf("worker did not return a definite scope rejection: %v", err)
+	}
+	if _, err := widerClient.Status(ctx, artifact.ID, payload); !errors.Is(err, ErrAbsent) {
+		t.Fatalf("rejected package left an operation receipt: %v", err)
+	}
+	observedAfter := time.Now()
+	if info, err := widerClient.Info(ctx); err != nil || info.ObservedAt.Before(observedAfter) {
+		t.Fatalf("worker did not attest when it read the active generation: %+v %v", info, err)
 	}
 	if _, err := widerClient.Source(ctx, []string{"archive.php"}); !errors.Is(err, ErrIdentity) {
 		t.Fatalf("worker returned a file outside its own ACL: %v", err)
@@ -392,5 +400,22 @@ func TestRemoteThemeWorkerSigningAndTLSTrustRotation(t *testing.T) {
 	insecure := &tls.Config{InsecureSkipVerify: true} // Deliberately rejected by the constructor.
 	if _, err := NewRemoteControlClient(current.URL, rotated.Policy, rotated.Key, scope, insecure); !errors.Is(err, ErrIdentity) {
 		t.Fatalf("insecure client configuration was accepted: %v", err)
+	}
+}
+
+func TestRemoteThemeWorkerDistinguishesReplayRejectionFromVersionConflict(t *testing.T) {
+	store, scope := remoteStoreFixture(t)
+	files := newRemoteTLSFixture(t)
+	server := startRemoteWorkerFixture(t, store, scope, files)
+	client := fixtureRemoteClient(t, server, store, scope, files)
+	for _, reason := range []string{"request_replay_or_window_full", "source_changed"} {
+		client.client.Transport = remoteFixtureTransport(func(_ *http.Request) (*http.Response, error) {
+			raw, _ := json.Marshal(map[string]string{"reason": reason})
+			return &http.Response{StatusCode: http.StatusConflict, Body: io.NopCloser(bytes.NewReader(raw))}, nil
+		})
+		_, err := client.Status(t.Context(), uuid.NewString(), Digest([]byte("bound candidate")))
+		if err == nil || errors.Is(err, ErrConflict) != (reason == "source_changed") {
+			t.Fatalf("unexpected conflict classification for %s: %v", reason, err)
+		}
 	}
 }

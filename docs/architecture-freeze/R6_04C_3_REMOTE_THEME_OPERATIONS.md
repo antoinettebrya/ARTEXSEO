@@ -4,7 +4,7 @@
 
 ## 站点侧 Worker
 
-`artexseo-theme-worker` 使用原主题代际存储、原子切换、操作回执与条件恢复。将 Worker 的代际存储与它负责的 WordPress 主题放在同一文件系统。Worker 配置固定安装 UUID、节点身份、站点、主题、策略修订、允许路径与文件。远程入口使用 HTTPS 双向 TLS。中心端另以每个 Worker 的 HMAC 密钥签名请求，并冻结安装、节点、任务、版本及操作身份。上传包使用原审核和文件摘要合同。
+`artexseo-theme-worker` 使用原主题代际存储、原子切换、操作回执与条件恢复。将 Worker 的代际存储与它负责的 WordPress 主题放在同一文件系统。Worker 配置固定安装 UUID、节点身份、站点、主题、策略修订、允许路径与文件。中心端和全部节点需保持时钟同步。远程入口使用 HTTPS 双向 TLS。中心端另以每个 Worker 的 HMAC 密钥签名请求，并冻结安装、节点、任务、版本及操作身份。上传包使用原审核和文件摘要合同。
 
 在中心端的 `ARTEX_SEO_THEME_SOURCE_CONFIG` 站点配置中登记 `remote_workers`。每个元素填写 HTTPS 源地址 `endpoint`、`scope.installation_id`、`scope.worker_id`、`key_file` 和 `tls`。TLS 配置提供客户端证书、私钥和受信 CA 文件，可用 `peer_sha256` 绑定对端证书指纹。站点侧配置使用对应的 Worker 服务端证书和客户端受信 CA。密钥与私钥存放在各服务器的受限文件中。启用受信证书或 HMAC 密钥的轮换重叠后，再更新另一端信任并收回旧凭据。
 
@@ -27,3 +27,15 @@ Worker 的 JSON 配置继续使用 `root`、`key_file` 和 `policy`。远程模�
 `batch_window_minutes` 默认为 20 分钟，最高 180 分钟。超过 100 条路由时至少配置 60 分钟。最终准入受最早批次截止时间约束。进程恢复使用已持久化的有效进度，证据过期时按原退避策略重新取证。新版发布仍在原任务期限内执行。取证或源版本复核超时会保留安全等待或进入明确终态。
 
 `0062_seo_template_batch_capacity.sql` 扩展批次持久化的编号范围。旧固定目标、原单批发布和旧签名证据继续使用原合同。使用 `ARTEX_WP_LARGE_TEMPLATE_CASES=1 ARTEX_WP_FIXTURE_REQUIRE_BROWSER=1 bash integrations/wordpress/test/isolated.sh` 触发 257/512 路由的真实隔离 WordPress 和 Chromium 扩展验收，模型调用使用隔离夹具。
+
+## 多节点发布和恢复
+
+同一站点可在 `remote_workers` 登记最多八个必需节点。每个节点使用独立节点 ID、mTLS 身份及 HMAC 密钥，并绑定同一经验证的 WordPress 逻辑安装。中心端在候选任务中冻结节点清单。更新节点清单后，当前任务等待对账或结束，后续任务使用新清单。
+
+一次准入生成一个主题发布包和操作 ID。每个节点核对同一源版本、目标版本和包摘要，并使用独立签名。中心端在原 Site Task 的 Intent 租约下记录节点派发，读取每个节点的真实回执和主题版本。已经完成的节点继续提供回执，暂时失败的节点沿用原操作续接。全部必需节点回读符合目标版本，且完整公开验证通过后，任务进入已验证状态。
+
+明确部分发布时，中心端按原操作和当前授权恢复仍处于本次目标版本的节点。存在独立改动的节点保留其新版本并显示冲突。结果未知时继续查询原操作。在已有恢复账本中，只有已核对所有必需节点的原版本状态且公开回读通过时，父操作与恢复操作才同时记为已恢复。节点不可用时保留最近成功回读和当前等待原因。
+
+Migration `0063_template_deployment_workers.sql` 新增节点状态和追加式事件表。单节点远程、旧 Unix Socket Worker 和已有回执继续使用原单节点路径。现有模板工作流页面展示节点进度、最近回读、失败原因和发布恢复尝试。现有导航及 WordPress Bridge 保持原路径。
+
+标准 WordPress 隔离验收需要通过原 Unix Socket 工作流和双节点 HTTPS 工作流。双节点夹具使用一个与隔离 WordPress 共用主题文件系统的 Worker，以及一个独立代际存储。真实 VPS、远端负载均衡和生产资格需要单独验收。

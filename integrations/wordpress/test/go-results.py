@@ -111,7 +111,11 @@ if len(sys.argv) > 4 and sys.argv[4] == "template-sources":
     required.update({sources + "SignedFileSourceRead", sources + "SignedDatabaseSourceRead", sources + "StyledAttributesLifecycle"})
 
 if len(sys.argv) > 4 and sys.argv[4] == "theme-artifact":
-    required = {"TestWordPressThemeArtifactLifecycle", "TestWordPressThemeArtifactLifecycle/SharedRuntimePreviewVisualAndPublish"}
+    required = {
+        "TestWordPressThemeArtifactLifecycle",
+        "TestWordPressThemeArtifactLifecycle/SharedRuntimePreviewVisualAndPublish",
+        "TestWordPressThemeArtifactLifecycle/SharedRuntimeRemoteWorkers",
+    }
 
 if len(sys.argv) > 4 and sys.argv[4] == "template-directory-runtime":
     required = {"TestWordPressTemplateDirectoryRuntime"}

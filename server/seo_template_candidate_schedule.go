@@ -97,7 +97,7 @@ func (s *Server) startSEOTemplateImplementation(ctx context.Context, due db.SEOT
 		}()
 	}
 	classic := implementation.BlockID == "" && implementation.ElementorID == 0
-	workerAvailable := len(config.RemoteWorkers) == 1 || config.KeyFile != "" && config.Socket != ""
+	workerAvailable := len(config.RemoteWorkers) > 0 || config.KeyFile != "" && config.Socket != ""
 	if classic && config.Root == "" || !classic && config.Preview == "" ||
 		implementation.AutoPublish && (config.Preview == "" || classic && !workerAvailable) {
 		waitReason = "template_directory_runner_unavailable"

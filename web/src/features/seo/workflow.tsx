@@ -78,6 +78,9 @@ export interface Workflow {
     total_batches: number;
     phases: { phase: string; completed_batches: number; state: string; reason?: string; next_attempt_at?: string }[];
   };
+  template_workers?: { scope: { installation_id: string; worker_id: string }; state: string;
+    current_version?: string; target_version?: string; reason?: string; observed_at?: string;
+    apply_attempts: number; restore_attempts: number }[];
   template_dispatch?: { operation_id: string; action: string; state: string; attempts: number; next_at?: string; reason?: string }[];
 }
 
@@ -86,6 +89,12 @@ const templateDispatchStatus: Record<string, string> = {
   readback_pending: "等待独立回读", rejected: "发布端明确拒绝", not_executed: "已确认未执行", verified: "已公开验证",
   restored: "已完成恢复并回读", conflict: "当前版本冲突", expired: "许可过期", authority_changed: "当前授权已变更",
   exhausted: "对账时限已用完", cancelled: "任务已取消",
+};
+
+const templateWorkerStates: Record<string, string> = {
+  reserved: "等待核对", unapplied: "等待发布", applying: "发布派发中", apply_unknown: "等待核对发布回执",
+  applied: "目标版本已回读", restoring: "恢复中", restore_unknown: "等待核对恢复回执",
+  restored: "原版本已回读", expired: "发布许可已过期", rejected: "节点拒绝发布", restore_rejected: "节点拒绝恢复", conflict: "节点版本冲突",
 };
 
 const templateBatchLabels: Record<string, string> = {
@@ -236,6 +245,21 @@ export function WorkflowDetails({
           <p className="break-all">目录水位 {workflow.template_batches.directory_version}</p>
           <p>覆盖状态 {workflow.template_batches.coverage === "complete" ? "授权范围已确认" : "仍有关系待核对"}</p>
         </details>
+      </section>}
+      {Boolean(workflow.template_workers?.length) && <section className="space-y-2 rounded-md border p-3 text-sm">
+        <p className="font-medium">主题部署节点</p>
+        {workflow.template_workers?.map((node) => <div className="space-y-1 border-t pt-2" key={node.scope.worker_id}>
+          <p>{node.scope.worker_id} · {templateWorkerStates[node.state] ?? node.state}</p>
+          {node.reason && <p className="text-muted-foreground">{pageCatalogStateLabel(node.reason)}</p>}
+          {node.observed_at && <p className="text-muted-foreground">最近回读 {new Date(node.observed_at).toLocaleString("zh-CN", { hour12: false })}</p>}
+          <details className="text-xs text-muted-foreground">
+            <summary className="cursor-pointer">版本与发送记录</summary>
+            <p className="break-all">安装 {node.scope.installation_id}</p>
+            {node.current_version && <p className="break-all">当前 {node.current_version}</p>}
+            {node.target_version && <p className="break-all">目标 {node.target_version}</p>}
+            <p>发布尝试 {node.apply_attempts} 次 · 恢复尝试 {node.restore_attempts} 次</p>
+          </details>
+        </div>)}
       </section>}
       {Boolean(workflow.template_dispatch?.length) && <ul className="space-y-2 rounded-md border p-3 text-sm">
         {workflow.template_dispatch?.map((dispatch) => <li key={dispatch.action} className="break-words">

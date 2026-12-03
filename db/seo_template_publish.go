@@ -169,6 +169,11 @@ AND c.revision=(SELECT max(x.revision) FROM seo.template_candidates x WHERE (x.s
 	if err := reserveSEOTemplateDispatch(tx, task, a.ID, "file", "apply"); err != nil {
 		return err
 	}
+	if len(op.Workers) > 1 {
+		if err := reserveSEOTemplateWorkers(tx, task, a.ID, op.Workers); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -191,6 +196,16 @@ VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, task.site, task.task, event, raw)
 	return tx.Commit()
 }
 
+// CompleteSEOTemplateFileApply records final evidence in the same leased
+// transaction as the dispatch status and required-node readback gate.
+func (d *DB) CompleteSEOTemplateFileApply(ctx context.Context, shared, intent int64, token, operation string, report any) error {
+	raw, err := json.Marshal(report)
+	if err != nil {
+		return err
+	}
+	return d.recordSEOTemplateDispatch(ctx, shared, intent, token, operation, "apply", "verified", "template_release_verified", raw)
+}
+
 func (d *DB) RestoreSEOTemplateFileRelease(ctx context.Context, shared, intent int64, token string, operation string, receipt themeartifact.Receipt) error {
 	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)
 	if err != nil {
@@ -204,7 +219,16 @@ func (d *DB) RestoreSEOTemplateFileRelease(ctx context.Context, shared, intent i
 	if _, err := prepareSEOTemplateImplementation(ctx, tx.q, run.SEOTemplateImplementationRequest); err != nil {
 		return err
 	}
-	if !run.Policy.AutoPublish || tx.Site.Status != "active" || receipt.Operation != operation || receipt.State != "applied" && receipt.State != "restoring" {
+	if !run.Policy.AutoPublish || tx.Site.Status != "active" || receipt.Operation != operation {
+		return ErrSEOReleaseAuthority
+	}
+	switch receipt.State {
+	case "applied", "restoring":
+	case "partial":
+		if err := requireSEOTemplateWorkerPartial(tx, task, operation, receipt); err != nil {
+			return err
+		}
+	default:
 		return ErrSEOReleaseAuthority
 	}
 	raw, err := json.Marshal(receipt)
