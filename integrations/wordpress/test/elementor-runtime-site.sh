@@ -56,7 +56,13 @@ test -x "$runtime_dir/preview"
 check_elementor Elementor_runtime_baseline node "$renderer" baseline
 wp eval-file /var/www/html/wp-content/elementor-fixture.php unlock "$object"
 wp eval-file /var/www/html/wp-content/elementor-fixture.php runtime-fail-published "$object"
-check_elementor Elementor_shared_automatic_restore go test -race -p 1 ./server -run '^TestSEOElementorSharedRecovery$' -count=1 -v
+run_elementor_shared_runtime() {
+  local status=0
+  go test -json -race -p 1 ./server -run '^TestSEOElementorSharedRecovery$' -count=1 \
+    > "$runtime_dir/target-go.json" || status=$?
+  python3 integrations/wordpress/test/go-results.py "$runtime_dir/target-go.json" "$runtime_dir/target-go-results" "$status" elementor-runtime
+}
+check_elementor Elementor_shared_automatic_restore run_elementor_shared_runtime
 check_elementor Elementor_runtime_public_fault test "$(wp option get artexseo_fixture_elementor_runtime_public_fault)" = 1
 check_elementor Elementor_runtime_one_apply_one_restore native_save_count 2
 check_elementor Elementor_runtime_preflight_zero_saves test "$(wp option get artexseo_fixture_elementor_preflight_saved_count)" = 0

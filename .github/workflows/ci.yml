@@ -231,3 +231,5 @@ jobs:
         run: |
           export ARTEX_WP_FIXTURE_WEB="$PWD/web/out"
           bash integrations/wordpress/test/isolated.sh
+      - name: Shared Elementor Runtime acceptance
+        run: bash integrations/wordpress/test/elementor-runtime.sh

@@ -115,6 +115,9 @@ if len(sys.argv) > 4 and sys.argv[4] == "theme-artifact":
 if len(sys.argv) > 4 and sys.argv[4] == "shared-native-block-runtime":
     required = {"TestWordPressNativeBlockSharedRuntime"}
 
+if len(sys.argv) > 4 and sys.argv[4] == "elementor-runtime":
+    required = {"TestSEOElementorSharedRecovery"}
+
 with report.open("a") as dest:
     def record(status, name):
         print(f"{status} {name}")
