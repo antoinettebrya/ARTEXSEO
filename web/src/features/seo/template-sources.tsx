@@ -50,6 +50,7 @@ interface DirectoryOperation {
   state: string;
   reason?: string;
   next_at?: string;
+  next_action?: string;
   last_task_id?: string;
   last_result?: string;
   impact?: {
@@ -113,6 +114,8 @@ const names: Record<string, string> = {
   ready: "待处理", awaiting_policy: "仅发现，等待运营授权", waiting_impact_limit: "等待跨批验证能力",
   running: "正在执行", unchanged: "无需修改", verified: "发布已验证", restored: "已恢复并验证",
   reviewed: "审核完成", failed: "执行失败", conflict: "来源版本冲突", out_of_scope: "当前范围外",
+  qa_blocked: "质量审核阻断", delivery_unknown: "原操作结果待核实",
+  recapture: "重新采集来源后续试", inspect_original: "核对原任务记录", await_new_basis: "等待新的优化依据",
   backoff: "等待再次检查", waiting_throughput: "等待下一调度名额",
   directory_first_review: "首次运营复查", directory_source_changed: "来源版本变化",
   directory_periodic_review: "定期复查",
@@ -131,6 +134,32 @@ const names: Record<string, string> = {
   template_directory_admission_waiting: "等待本轮候选准入",
   template_directory_runner_unavailable: "发布或预览运行器暂不可用",
   template_source_preflight_unavailable: "暂时无法核对原生来源",
+  template_directory_retry_needs_recapture: "退避已结束，等待更新本次影响范围的签名证据",
+  host_stage_unavailable: "工作流系统阶段暂不可用",
+  registry_unavailable: "角色注册暂不可用",
+  model_unavailable: "冻结的模型候选暂不可用",
+  stage_preparation_timeout: "准备模型请求超时",
+  stage_runtime_unavailable: "模型运行器暂不可用",
+  workflow_timeout: "工作流执行超时",
+  isolated_template_renderer_unavailable: "隔离预览运行器暂不可用",
+  template_preview_generation_failed: "暂时无法准备预览版本",
+  template_visual_provider_unavailable: "视觉模型服务暂不可用",
+  template_visual_model_unavailable: "视觉模型暂不可用",
+  template_deployment_worker_unavailable: "部署工作进程暂不可用",
+  template_deployment_connection_unavailable: "站点部署连接暂不可用",
+  template_source_unavailable: "原生来源暂不可读取",
+  template_source_recheck_pending: "等待重新核对原生来源",
+  template_capability_unavailable: "暂时无法核对 Bridge 能力",
+  template_code_review_blocked: "代码审核未通过",
+  template_visual_rejected: "视觉审核未通过",
+  template_preview_evidence_unverified: "预览证据未通过核验",
+  template_preview_frame_unverified: "预览画面未通过核验",
+  template_preview_failed: "候选未通过隔离预览",
+  invalid_stage_output: "模型结果不符合阶段合同",
+  model_delivery_unknown: "模型请求结果未确认",
+  template_visual_unknown: "视觉审核请求结果未确认",
+  template_delivery_unknown: "发布结果未确认",
+  template_restore_delivery_unknown: "恢复结果未确认",
   template_policy_owner_inactive: "站点运营授权已失效",
   template_release_verified: "已发布并通过公开验证",
   template_release_restored: "已恢复并通过公开验证",
@@ -227,7 +256,9 @@ function DirectoryObject({ object, site }: { object: DirectoryOperation; site: s
     </div>
     <p className="mt-2 text-muted-foreground">{label(object.adapter)} · {object.stylesheet} · {label(object.basis)} · 优先级 {object.priority}</p>
     {object.reason && <p className="mt-1">{label(object.reason)}</p>}
-    {object.next_at && <p className="mt-1 text-muted-foreground">下次处理 {date(object.next_at)}</p>}
+    {(object.next_at || object.next_action) && <p className="mt-1 text-muted-foreground">
+      {object.next_action ? label(object.next_action) : "下次处理"}{object.next_at && <> · {date(object.next_at)}</>}
+    </p>}
     {(object.last_result || object.last_task_id) && <p className="mt-1 flex flex-wrap gap-2">
       {object.last_result && <span>最近结果 {label(object.last_result)}</span>}
       {object.last_task_id && <Link href={seoTaskHref(site, object.last_task_id)} className="underline">查看最近任务</Link>}

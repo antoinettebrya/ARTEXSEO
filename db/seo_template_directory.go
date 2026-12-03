@@ -89,6 +89,7 @@ type SEOTemplateDirectoryOperation struct {
 	State      string                    `json:"state"`
 	Reason     string                    `json:"reason,omitempty"`
 	NextAt     *time.Time                `json:"next_at,omitempty"`
+	NextAction string                    `json:"next_action,omitempty"`
 	LastTaskID string                    `json:"last_task_id,omitempty"`
 	LastResult string                    `json:"last_result,omitempty"`
 	Impact     SEOTemplateImpactManifest `json:"impact"`

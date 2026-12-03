@@ -1,6 +1,7 @@
 package db
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -12,8 +13,22 @@ import (
 	"github.com/google/uuid"
 )
 
-func TestSEOTemplateDirectoryCoverageFairnessAndNoOp(t *testing.T) {
-	f := newWorkflowLedgerFixture(t, "seo_template_directory")
+type seoTemplateDirectoryFixture struct {
+	workflowLedgerFixture
+	exec           func(string, ...any)
+	scan           func()
+	find           func(string) SEOTemplateDirectoryOperation
+	due            func() []SEOTemplateImplementationDue
+	request        func(SEOTemplateImplementationDue) SEOTemplateImplementationRequest
+	body           map[string]string
+	builderOverlap *bool
+	policy         SEOTemplateDiscoverySettings
+	connection     SEOBridgeConnection
+	owner          SEOBridgeMember
+}
+
+func newSEOTemplateDirectoryFixture(t *testing.T, database string) seoTemplateDirectoryFixture {
+	f := newWorkflowLedgerFixture(t, database)
 	ctx := t.Context()
 	const origin = "https://workflow.example"
 	exec := func(query string, args ...any) {
@@ -154,6 +169,15 @@ func TestSEOTemplateDirectoryCoverageFairnessAndNoOp(t *testing.T) {
 			Files:          []SEOTemplateSourceFile{{Path: op.NativeID, Hash: digest, Text: body[op.NativeID]}},
 			SourceManifest: []themeartifact.File{{Path: op.NativeID, Hash: digest}}}
 	}
+	return seoTemplateDirectoryFixture{workflowLedgerFixture: f, exec: exec, scan: scan, find: find, due: due,
+		request: request, body: body, builderOverlap: &builderOverlap, policy: policy, connection: conn, owner: owner}
+}
+
+func TestSEOTemplateDirectoryCoverageFairnessAndNoOp(t *testing.T) {
+	setup := newSEOTemplateDirectoryFixture(t, "seo_template_directory")
+	f, ctx := setup.workflowLedgerFixture, t.Context()
+	exec, scan, find, due, request := setup.exec, setup.scan, setup.find, setup.due, setup.request
+	body, policy, conn, owner := setup.body, setup.policy, setup.connection, setup.owner
 	scan()
 	if got := find("header.php"); got.State != "waiting_evidence" || len(got.Impact.Unresolved) == 0 || len(due()) != 0 {
 		t.Fatalf("partial cycle became executable: %s %d", got.State, len(got.Impact.Unresolved))
@@ -253,7 +277,7 @@ WHERE (site_id,connection_id,policy_revision,object_key)=($1,$2,1,$3)`, f.site, 
 	if err != nil || stored != 13 || len(find("header.php").Impact.Routes) != 13 {
 		t.Fatalf("shared scope disappeared across review cycles: %v", err)
 	}
-	builderOverlap = true
+	*setup.builderOverlap = true
 	exec(`UPDATE seo.template_route_states SET next_at=clock_timestamp() WHERE site_id=$1 AND route='/other/'`, f.site)
 	scan()
 	if mixed := find("exclusive.php"); mixed.State != "waiting_evidence" ||
@@ -263,7 +287,7 @@ WHERE (site_id,connection_id,policy_revision,object_key)=($1,$2,1,$3)`, f.site, 
 	}
 
 	policy.IncludeAssets, policy.Prefixes = true, []string{"/"}
-	tx, err = f.d.BeginSEOBridge(ctx, f.site, owner.ID)
+	tx, err := f.d.BeginSEOBridge(ctx, f.site, owner.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +298,7 @@ WHERE (site_id,connection_id,policy_revision,object_key)=($1,$2,1,$3)`, f.site, 
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	builderOverlap = false
+	*setup.builderOverlap = false
 	scan()
 	scan()
 	if missing := find("exclusive.php"); missing.State != "waiting_evidence" || missing.Reason != "template_inventory_incomplete" || len(due()) != 0 {
@@ -291,6 +315,135 @@ VALUES($1,$2,$3,clock_timestamp(),clock_timestamp(),'current-fixture-snapshot')`
 	exec(`UPDATE seo.page_catalog_cycles SET watermark='' WHERE site_id=$1`, f.site)
 	if len(due()) != 0 {
 		t.Fatal("the previous inventory was used after the current cycle was reset")
+	}
+}
+
+func TestSEOTemplateDirectoryReadmitsFailedTaskWithFreshEvidence(t *testing.T) {
+	setup := newSEOTemplateDirectoryFixture(t, "seo_template_directory_retry")
+	f, ctx := setup.workflowLedgerFixture, t.Context()
+	setup.scan()
+	setup.scan()
+
+	choice := func(name string) *SEOTemplateImplementationDue {
+		t.Helper()
+		for _, selected := range setup.due() {
+			if selected.Directory.NativeID == name {
+				return &selected
+			}
+		}
+		return nil
+	}
+	catalogDue := func() bool {
+		t.Helper()
+		requests, err := f.d.DueSEOTemplateCatalog(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.ContainsFunc(requests, func(req SEOPageCatalogRequest) bool { return req.Site == f.site })
+	}
+	create := func(selected SEOTemplateImplementationDue) (string, *Task, workflowClaim) {
+		t.Helper()
+		id, task, err := f.d.CreateSEOTemplateImplementation(ctx, setup.request(selected), selected.IdempotencyKey(selected.Directory.Version))
+		if err != nil || task == nil {
+			t.Fatalf("admit directory operation: %s %v", id, err)
+		}
+		f.task = task
+		if err := f.d.Dequeue(task.ID, false); err != nil {
+			t.Fatal(err)
+		}
+		return id, task, f.claim("template_implementation-1")
+	}
+	initial := choice("exclusive.php")
+	if initial == nil {
+		t.Fatal("missing initial operation")
+	}
+	initialID, task, claim := create(*initial)
+	if terminal := f.finish(claim, "", "model_unavailable", false); terminal == nil || terminal.Status != "failed" {
+		t.Fatalf("model outage did not terminate the actual shared task: %+v", terminal)
+	}
+	if got := setup.find("exclusive.php"); got.State != "backoff" || got.Reason != "model_unavailable" ||
+		got.NextAt == nil || !got.NextAt.After(time.Now()) || got.LastTaskID != initialID || catalogDue() || choice("exclusive.php") != nil {
+		t.Fatalf("terminal failure did not enter the configured backoff: %+v", got)
+	}
+	if choice("other.php") == nil {
+		t.Fatal("the failing object blocked another candidate")
+	}
+
+	// Move only the shared terminal timestamp. Signed observations retain
+	// their actual archive times and the normal catalog is still a day away.
+	setup.exec(`UPDATE public.tasks SET completed_at=clock_timestamp()-interval '15 minutes 1 millisecond' WHERE id=$1`, task.ID)
+	if got := setup.find("exclusive.php"); got.State != "waiting_evidence" ||
+		got.Reason != "template_directory_retry_needs_recapture" || got.LastTaskID != initialID || choice("exclusive.php") != nil {
+		t.Fatalf("the old manifest was admitted after failure backoff: %+v", got)
+	}
+	if !catalogDue() {
+		t.Fatal("terminal failure did not bring the original catalog Scheduler forward")
+	}
+	var recaptureDue int
+	if err := f.d.QueryRowContext(ctx, `SELECT count(*) FROM seo.template_route_states WHERE site_id=$1 AND next_at<=clock_timestamp()`, f.site).Scan(&recaptureDue); err != nil || recaptureDue != 1 {
+		t.Fatalf("expected one affected route to be recaptured, got %d: %v", recaptureDue, err)
+	}
+	setup.scan()
+	refreshed := choice("exclusive.php")
+	if refreshed == nil || refreshed.Directory.Impact.Digest == initial.Directory.Impact.Digest ||
+		refreshed.DirectoryBasis != initial.DirectoryBasis {
+		t.Fatalf("signed recapture did not re-admit the existing basis as a fresh attempt: %+v", refreshed)
+	}
+	if _, _, err := f.d.CreateSEOTemplateImplementation(ctx, setup.request(*initial), "old-retry-proof"); !errors.Is(err, ErrSEOReleaseAuthority) {
+		t.Fatalf("failed task's stale evidence could be readmitted: %v", err)
+	}
+	retriedID, retryTask, retryClaim := create(*refreshed)
+	if retriedID == initialID {
+		t.Fatal("retry reused the failed shared task")
+	}
+	f.dispatch(retryClaim)
+	if terminal := f.finish(retryClaim, "", "model_delivery_unknown", false); terminal == nil || terminal.Status != "failed" {
+		t.Fatalf("unknown on the new attempt was not terminal: %+v", terminal)
+	}
+	setup.exec(`UPDATE public.tasks SET completed_at=clock_timestamp()-interval '1 hour' WHERE id=$1`, retryTask.ID)
+	if got := setup.find("exclusive.php"); got.State != "delivery_unknown" || got.LastTaskID != retriedID || catalogDue() {
+		t.Fatalf("unknown response opened a new action: %+v", got)
+	}
+	setup.exec(`UPDATE seo.template_route_states SET next_at=clock_timestamp() WHERE site_id=$1 AND route='/exclusive/'`, f.site)
+	setup.scan()
+	if choice("exclusive.php") != nil {
+		t.Fatal("a regular recapture reopened an unknown operation")
+	}
+
+	other := choice("other.php")
+	if other == nil {
+		t.Fatal("unknown operation suppressed an independent candidate")
+	}
+	blockedID, blockedTask, writer := create(*other)
+	f.dispatch(writer)
+	proposed, err := json.Marshal(map[string][]SEOTemplateProposedChange{"changes": {{
+		Path: "other.php", Before: wordpress.Hash([]byte(setup.body["other.php"])), Text: "<main>候选</main>",
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.finish(writer, string(proposed), "", false)
+	reviewer := f.claim("template_code_review-1")
+	input, err := f.d.BuildSEOTemplateCandidateInput(ctx, reviewer.stage)
+	if err != nil || input.Candidate == nil {
+		t.Fatalf("missing written candidate for independent review: %v", err)
+	}
+	verdict, err := json.Marshal(SEOTemplateCodeReview{Candidate: input.Candidate.Hash, Verdict: "blocked", Findings: []string{"不符合优化依据"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.dispatch(reviewer)
+	if terminal := f.finish(reviewer, string(verdict), "", false); terminal == nil || terminal.Status != "failed" {
+		t.Fatalf("explicit QA block did not terminate the task: %+v", terminal)
+	}
+	setup.exec(`UPDATE public.tasks SET completed_at=clock_timestamp()-interval '1 hour' WHERE id=$1`, blockedTask.ID)
+	if got := setup.find("other.php"); got.State != "qa_blocked" || got.LastTaskID != blockedID || catalogDue() {
+		t.Fatalf("deterministic QA block entered service retry: %+v", got)
+	}
+	setup.exec(`UPDATE seo.template_route_states SET next_at=clock_timestamp() WHERE site_id=$1 AND route='/other/'`, f.site)
+	setup.scan()
+	if choice("other.php") != nil {
+		t.Fatal("fresh evidence with unchanged basis reopened deterministic QA block")
 	}
 }
 

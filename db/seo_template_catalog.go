@@ -126,6 +126,9 @@ const seoTemplateRoutes = `SELECT seeds.route FROM jsonb_array_elements_text(COA
              WHERE left(a.path,length(scope.prefix))=scope.prefix OR a.path=trim(trailing '/' from scope.prefix))`
 
 func (d *DB) DueSEOTemplateCatalog(ctx context.Context) ([]SEOPageCatalogRequest, error) {
+	if err := d.scheduleSEOTemplateDirectoryRetryCaptures(ctx); err != nil {
+		return nil, err
+	}
 	rows, err := d.QueryContext(ctx, `SELECT c.site_id
 FROM seo.cms_connections c JOIN seo.sites site ON site.id=c.site_id AND site.status='active'
 JOIN LATERAL(SELECT * FROM seo.template_discovery_policies WHERE site_id=c.site_id ORDER BY revision DESC LIMIT 1) p ON true

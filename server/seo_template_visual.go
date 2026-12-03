@@ -85,8 +85,13 @@ func classifySEOTemplateVisual(reply agent.ImageReviewResult, providerErr error,
 	if providerErr != nil {
 		result.Reason = "template_visual_provider_failed"
 		var call *agent.ImageCallError
-		if errors.As(providerErr, &call) && call.Unknown {
-			result.Status, result.Reason = "unknown", "template_visual_delivery_unknown"
+		if errors.As(providerErr, &call) {
+			switch {
+			case call.Unknown:
+				result.Status, result.Reason = "unknown", "template_visual_delivery_unknown"
+			case call.Retry && !call.AlternateOnly:
+				result.Reason = "template_visual_provider_unavailable"
+			}
 		}
 		return result
 	}
@@ -111,7 +116,9 @@ func classifySEOTemplateVisual(reply agent.ImageReviewResult, providerErr error,
 func seoTemplateVisualOutput(result db.SEOTemplateVisualResult) (db.SEOWorkflowOutput, error) {
 	raw, err := json.Marshal(result)
 	out := db.SEOWorkflowOutput{Result: raw}
-	if result.Status != "passed" {
+	if result.Reason == "template_visual_provider_unavailable" && result.Status == "failed" {
+		out.Error = result.Reason
+	} else if result.Status != "passed" {
 		out.Error = "template_visual_" + result.Status
 	}
 	return out, err
