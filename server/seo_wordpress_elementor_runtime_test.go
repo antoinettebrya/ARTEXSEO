@@ -64,7 +64,7 @@ func TestSEOElementorSharedRecovery(t *testing.T) {
 	if dir == "" {
 		t.Skip("requires integrations/wordpress/test/elementor-runtime.sh")
 	}
-	for _, scenario := range []string{"short_cache", "conflict", "revoked", "persistent_cache_lost_restore"} {
+	for _, scenario := range []string{"directory_short_cache", "short_cache", "conflict", "revoked", "persistent_cache_lost_restore"} {
 		t.Run(scenario, func(t *testing.T) { testElementorSharedRecovery(t, dir, scenario) })
 	}
 }
@@ -92,7 +92,12 @@ func testElementorSharedRecovery(t *testing.T, dir, scenario string) {
 		fixtureCLI(fixture, "runtime-set-heading")
 		fixtureCLI(fixture, "unlock")
 	}
-	fixtureCLI("target", "runtime-fail-published", scenario)
+	directory := scenario == "directory_short_cache"
+	fault := scenario
+	if directory {
+		fault = "short_cache"
+	}
+	fixtureCLI("target", "runtime-fail-published", fault)
 	wp := newWPFixture(t)
 	site := db.SEOSite{ID: wpFixtureSite, Name: "原生 Elementor 验收", Origin: wpFixtureOrigin, Pages: []string{"/", route}, Language: "zh-cn"}
 	f := newSEOImageWorkflowTestForSite(t, seoImageWorkflowCase{}, site, route)
@@ -147,6 +152,16 @@ func testElementorSharedRecovery(t *testing.T, dir, scenario string) {
 			if doc.ObjectID != object || template.Run.Native[0].Route != route || template.Run.Files[0].Path != name {
 				return llm.Message{}, "", llm.Usage{}, errors.New("incorrect source scope")
 			}
+			if directory {
+				impact := template.Run.Impact
+				if impact == nil || !impact.Valid() || impact.Adapter != wordpress.TemplateElementorAdapter ||
+					impact.Kind != "elementor_page" || impact.NativeID != strconv.FormatInt(object, 10) ||
+					impact.Installation != identity.Remote || impact.Coverage != "complete" ||
+					len(impact.Routes) != 1 || impact.Routes[0].Path != route ||
+					impact.Routes[0].Relationship != "builder_document" || !wordpress.ValidID(impact.Routes[0].Observation) {
+					return llm.Message{}, "", llm.Usage{}, errors.New("Elementor directory roles did not receive the signed discovered object and frozen route")
+				}
+			}
 			edit := wordpress.ElementorEdits{Contract: wordpress.ElementorEditContract, SourceHash: doc.SourceHash,
 				Changes: []wordpress.ElementorEdit{{Node: "caab002", Field: "title", Value: json.RawMessage(strconv.Quote(changed))}}}
 			patch, _ := json.Marshal(edit)
@@ -171,22 +186,20 @@ func testElementorSharedRecovery(t *testing.T, dir, scenario string) {
 	defer visualModel.Close()
 	f.bind(db.SEOVisualQARole, db.LLMProfile{Name: "原生视觉独立审核", Format: "openai", Model: "isolated-template-vision",
 		BaseURL: visualModel.URL + "/v1", APIKey: "loopback-fixture", VisionInput: true, MaxTokens: 1800, PriceInputPerM: .01, PriceOutputPerM: .01})
-	tx, err := f.pg.BeginSEOBridge(ctx, site.ID, f.owner)
-	if err != nil {
-		t.Fatal(err)
+	settings := db.SEOTemplateDiscoverySettings{Enabled: true, Paths: []string{route}, Batch: 1, IntervalHours: 24}
+	if directory {
+		settings.Directory = &db.SEOTemplateDirectorySettings{
+			Adapters: []string{wordpress.TemplateElementorAdapter}, ObjectTypes: []string{"elementor_page"},
+			Themes: []string{live.Theme}, Capabilities: []string{"elementor_slots"},
+			AutoImplement: true, AutoPublish: true, ReviewHours: 24, MaxPerHour: 2, FailureBackoffMinutes: 30, MaxRepairs: 1,
+		}
+	} else {
+		settings.Implementation = &db.SEOTemplateImplementationSettings{
+			Theme: live.Theme, Routes: []string{route}, Files: []string{name}, ElementorID: object, AutoPublish: true,
+		}
 	}
-	defer tx.Close()
-	_, err = tx.SaveSEOTemplatePolicy(db.SEOBridgeMember{ID: f.owner, Role: "site_owner", Revision: 1}, db.SEOTemplateDiscoveryChange{
-		Settings: db.SEOTemplateDiscoverySettings{Enabled: true, Paths: []string{route}, Batch: 1, IntervalHours: 24,
-			Implementation: &db.SEOTemplateImplementationSettings{Theme: live.Theme, Routes: []string{route}, Files: []string{name},
-				ElementorID: object, AutoPublish: true}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
+	api := "/api/seo/v1/sites/" + site.ID + "/template-sources"
+	f.call(http.MethodPut, api+"/policy", db.SEOTemplateDiscoveryChange{Settings: settings}, "", http.StatusOK)
 	defer func() {
 		if t.Failed() {
 			var rows []byte
@@ -212,7 +225,7 @@ func testElementorSharedRecovery(t *testing.T, dir, scenario string) {
 	stop := startScheduler()
 	defer func() { stop() }()
 	var taskID string
-	waitSEOAcceptanceFor(t, 40*time.Second, "native Elementor Scheduler admission", func() bool {
+	waitSEOAcceptanceFor(t, 55*time.Second, "native Elementor Scheduler admission", func() bool {
 		err := f.pg.QueryRowContext(ctx, `SELECT task_id FROM seo.template_implementation_runs WHERE site_id=$1`, site.ID).Scan(&taskID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			t.Fatal(err)
@@ -297,7 +310,7 @@ AND dispatch.state='readback_pending' AND dispatch.next_at IS NOT NULL AND readb
 		return op
 	}
 	apply := loadOperation("apply")
-	if scenario == "short_cache" {
+	if fault == "short_cache" {
 		var verified, restored, mismatches int
 		err := f.pg.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE state='verified' AND attempts=1),count(*) FILTER (WHERE action='restore'),
 (SELECT count(*) FROM seo.template_native_readback_observations WHERE (site_id,operation_id,result)=($1,$3,'mismatch'))
@@ -305,6 +318,25 @@ FROM seo.template_dispatches WHERE (site_id,task_id)=($1,$2)`, site.ID, taskID, 
 		if err != nil || verified != 1 || restored != 0 || mismatches != 1 || scope.sends.Load() != 1 ||
 			!client.VerifyElementorPublicSlots(ctx, route, before, apply, false) {
 			t.Fatalf("short cache: verified=%d restore=%d mismatches=%d POSTs=%d error=%v", verified, restored, mismatches, scope.sends.Load(), err)
+		}
+		if directory {
+			var view db.SEOTemplateCatalogView
+			if err := json.Unmarshal(f.call(http.MethodGet, api, nil, "", http.StatusOK), &view); err != nil ||
+				len(view.Operations) != 1 || view.Operations[0].NativeID != strconv.FormatInt(object, 10) {
+				t.Fatalf("directory view did not expose the discovered native document: %+v %v", view.Operations, err)
+			}
+			var frozen string
+			err := f.pg.QueryRowContext(ctx, `SELECT record#>>'{impact,digest}'
+FROM seo.template_implementation_runs WHERE (site_id,task_id)=($1,$2)`, site.ID, taskID).Scan(&frozen)
+			actual, readErr := client.ReadElementorDocument(ctx, identity, target)
+			if err != nil || readErr != nil || !wordpress.ValidHash(frozen) ||
+				proof.ImpactManifest != frozen || apply.Evidence.ImpactManifest != frozen ||
+				len(apply.Evidence.AffectedRoutes) != 1 || apply.Evidence.AffectedRoutes[0] != route ||
+				scope.plans.Load() != 1 || proof.NativeTarget != actual.SourceHash || actual.SourceHash == before.SourceHash ||
+				actual.AuthorID != before.AuthorID || actual.URL != before.URL {
+				t.Fatalf("discovered Elementor operation did not bind preview and native readback to one impact manifest: %v %v", err, readErr)
+			}
+			t.Log("directory selected native Elementor document from signed discovery and verified the original operation after short cache lag")
 		}
 		return
 	}

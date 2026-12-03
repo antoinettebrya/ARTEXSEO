@@ -9,6 +9,7 @@ if (wp_get_environment_type() !== 'local') {
 $preview = match ($_SERVER['HTTP_X_ARTEX_FIXTURE_BLOCK_PREVIEW'] ?? '') {
     'isolated-block-preview' => 'artex-block-preview',
     'isolated-runtime-preview' => 'artex-block-runtime-preview',
+    'isolated-directory-preview' => 'artex-directory-preview',
     default => '',
 };
 if ($preview === '') {

@@ -40,3 +40,5 @@ R6-02 接续实现已发布文章的结构化正文更新，保留存量列表�
 R6-04B 分批交付页面目录与准入、实际模板来源、受管 PHP 和区块主题发布，以及 Elementor 普通文档适配。公共构建器模板的观察范围与写入资格分别记录。 [页面运营](R6_04B_PAGE_OPERATIONS.md) · [模板来源及区块部署](R6_04B_TEMPLATE_SOURCES.md) · [主题工作流](R6_04B_CLASSIC_AUTOMATION.md) · [Elementor 参考适配](R6_04B_ELEMENTOR_ADAPTER.md)
 
 R6-04B.1 补齐自动优化的原问题验证、主题派发与恢复协调，以及结构化公开回读。R6-04B.2 收尾候选样式验证、持久化原生模板恢复和 GSC 效果观察。R6-04C 继续沿用目录驱动的多目标准入和分批验证设计。 [R6-04B.1 恢复合同](R6_04B_1_RECOVERY.md) · [R6-04B.2 公开验证](R6_04B_2_PUBLIC_VERIFICATION.md) · [R6-04C 设计](R6_04C_DESIGN.md)
+
+R6-04C.1 补齐 Block 前台故障恢复，并将目录对象、冻结影响清单和现有规模内的自动发布接入原 Scheduler。R6-04C.2 处理大影响范围的跨批预览、公开读回和恢复。 [R6-04C.1 目录模板运营](R6_04C_1_DIRECTORY_OPERATIONS.md)

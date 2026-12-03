@@ -250,15 +250,19 @@ func sharedThemeVisualModel(t *testing.T, pg *db.DB, frames int, calls *atomic.I
 			} `json:"messages"`
 		}
 		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&request) != nil ||
-			request.Model != "isolated-template-vision" || len(request.Messages) != 1 || len(request.Messages[0].Content) != 1+2*frames {
-			t.Errorf("the isolated visual model did not receive %d labelled frames", frames)
+			request.Model != "isolated-template-vision" || len(request.Messages) != 1 || len(request.Messages[0].Content) < 3 {
+			t.Errorf("the isolated visual model did not receive labelled frames")
 			http.Error(w, "visual request", http.StatusBadRequest)
 			return
 		}
 		blocks := request.Messages[0].Content
-		var candidate string
-		if err := pg.QueryRowContext(r.Context(), `SELECT candidate_sha256 FROM seo.template_candidates WHERE site_id=$1`, wpFixtureSite).
-			Scan(&candidate); err != nil || !strings.Contains(blocks[0].Text, candidate) {
+		var candidate, task string
+		var archivedFrames int
+		if err := pg.QueryRowContext(r.Context(), `SELECT c.candidate_sha256,c.task_id,
+(SELECT count(*) FROM seo.template_preview_frames f WHERE (f.site_id,f.task_id,f.revision)=(c.site_id,c.task_id,c.revision))
+FROM seo.template_candidates c WHERE c.site_id=$1 ORDER BY c.created_at DESC LIMIT 1`, wpFixtureSite).
+			Scan(&candidate, &task, &archivedFrames); err != nil || !strings.Contains(blocks[0].Text, candidate) ||
+			frames != 0 && frames != archivedFrames || len(blocks) != 1+2*archivedFrames {
 			t.Errorf("visual request candidate proof: %v", err)
 			http.Error(w, "candidate", http.StatusBadRequest)
 			return
@@ -270,8 +274,8 @@ func sharedThemeVisualModel(t *testing.T, pg *db.DB, frames int, calls *atomic.I
 			cfg, _, imgErr := image.DecodeConfig(bytes.NewReader(raw))
 			var route string
 			var width int
-			dbErr := pg.QueryRowContext(r.Context(), `SELECT route,width FROM seo.template_preview_frames WHERE site_id=$1 AND sha256=$2`,
-				wpFixtureSite, wordpress.Hash(raw)).Scan(&route, &width)
+			dbErr := pg.QueryRowContext(r.Context(), `SELECT route,width FROM seo.template_preview_frames
+WHERE site_id=$1 AND task_id=$2 AND sha256=$3`, wpFixtureSite, task, wordpress.Hash(raw)).Scan(&route, &width)
 			label := fmt.Sprintf("%s · %d px", route, width)
 			if !ok || err != nil || imgErr != nil || dbErr != nil || cfg.Width != width ||
 				!strings.Contains(blocks[i].Text, label) || slices.Contains(seen, label) {

@@ -113,6 +113,9 @@ if len(sys.argv) > 4 and sys.argv[4] == "template-sources":
 if len(sys.argv) > 4 and sys.argv[4] == "theme-artifact":
     required = {"TestWordPressThemeArtifactLifecycle", "TestWordPressThemeArtifactLifecycle/SharedRuntimePreviewVisualAndPublish"}
 
+if len(sys.argv) > 4 and sys.argv[4] == "template-directory-runtime":
+    required = {"TestWordPressTemplateDirectoryRuntime"}
+
 if len(sys.argv) > 4 and sys.argv[4] in ("shared-native-block-runtime", "elementor-runtime"):
     if sys.argv[4] == "shared-native-block-runtime":
         runtime = "TestWordPressNativeBlockSharedRuntime"
@@ -121,7 +124,7 @@ if len(sys.argv) > 4 and sys.argv[4] in ("shared-native-block-runtime", "element
         required.update(f"{runtime}/{scenario}" for scenario in ("render_500_lost_restore", "render_500_conflict"))
     else:
         runtime = "TestSEOElementorSharedRecovery"
-        required = {runtime}
+        required = {runtime, runtime + "/directory_short_cache"}
     required.update(f"{runtime}/{scenario}" for scenario in (
         "short_cache", "persistent_cache_lost_restore", "conflict", "revoked",
     ))

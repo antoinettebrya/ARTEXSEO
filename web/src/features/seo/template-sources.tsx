@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, type FormEvent } from "react";
+import Link from "next/link";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -11,7 +12,51 @@ import { http } from "@/lib/api";
 import { setVisibleInterval } from "@/lib/polling";
 
 import { Notice } from "./records";
-import { sitePath, useSEORequest } from "./session";
+import { seoTaskHref, sitePath, useSEORequest } from "./session";
+
+const adapters = { classic_theme: "经典主题", block_theme: "区块主题", elementor_document: "Elementor 普通文档" };
+const kinds = { classic_php: "PHP 模板或部件", classic_css: "主题样式", wp_template: "区块模板",
+  wp_template_part: "区块模板部件", elementor_post: "Elementor 文章", elementor_page: "Elementor 页面" };
+const capabilities = { php: "修改授权 PHP 模板", css: "修改授权 CSS", block_markup: "修改受管区块",
+  elementor_slots: "修改 Elementor 已授权槽位" };
+const kindScope: Record<string, [string, string]> = {
+  classic_php: ["classic_theme", "php"], classic_css: ["classic_theme", "css"],
+  wp_template: ["block_theme", "block_markup"], wp_template_part: ["block_theme", "block_markup"],
+  elementor_post: ["elementor_document", "elementor_slots"], elementor_page: ["elementor_document", "elementor_slots"],
+};
+
+interface DirectorySettings {
+  adapters: string[];
+  object_types: string[];
+  capabilities: string[];
+  themes: string[];
+  auto_implement: boolean;
+  auto_publish: boolean;
+  review_hours: number;
+  max_per_hour: number;
+  failure_backoff_minutes: number;
+  max_repairs: number;
+}
+
+interface DirectoryOperation {
+  object_key: string;
+  native_id: string;
+  adapter: string;
+  kind: string;
+  stylesheet: string;
+  source_version: string;
+  priority: number;
+  basis: string;
+  state: string;
+  reason?: string;
+  next_at?: string;
+  last_task_id?: string;
+  last_result?: string;
+  impact?: {
+    routes: { path: string; context?: string; relationship?: string }[];
+    unresolved?: { path: string; reason: string }[];
+  };
+}
 
 interface Settings {
   enabled: boolean;
@@ -19,6 +64,7 @@ interface Settings {
   routes: string[];
   asset_prefixes: string[];
   batch_size: number;
+  directory_operations?: DirectorySettings;
   interval_hours: number;
   implementation?: { stylesheet: string; routes: string[]; files: string[]; max_repairs: number; auto_publish?: boolean; block_id?: string; elementor_object_id?: number; elementor_attachment_ids?: number[] };
 
@@ -58,9 +104,29 @@ interface View {
   routes: { observation: Observation; observed_impact_count: number; observed_at: string; next_at: string;
     edit_verified: boolean; publish_verified: boolean; restore_verified: boolean }[];
   after?: string;
+  operations?: DirectoryOperation[];
+  operations_after?: string;
 }
 
 const names: Record<string, string> = {
+  ...adapters, ...kinds,
+  ready: "待处理", awaiting_policy: "仅发现，等待运营授权", waiting_impact_limit: "等待跨批验证能力",
+  running: "正在执行", unchanged: "无需修改", verified: "发布已验证", restored: "已恢复并验证",
+  reviewed: "审核完成", failed: "执行失败", conflict: "来源版本冲突", out_of_scope: "当前范围外",
+  backoff: "等待再次检查", waiting_throughput: "等待下一调度名额",
+  directory_first_review: "首次运营复查", directory_source_changed: "来源版本变化",
+  directory_periodic_review: "定期复查",
+  template_impact_exceeds_validation_capacity: "影响范围超过本轮可验证的 12 条路径",
+  template_affected_route_outside_scope: "已发现授权范围外的受影响路径",
+  template_inventory_incomplete: "页面资产目录尚未完成本轮覆盖",
+  template_route_evidence_stale: "等待更新签名来源证据",
+  template_object_version_inconsistent: "不同路由返回的对象版本不一致",
+  template_elementor_canonical_route_unresolved: "Elementor 文档规范路由待确认",
+  template_site_hourly_capacity: "已达到站点每小时处理上限",
+  template_directory_automatic_disabled: "当前策略只记录候选",
+  root: "主模板", part: "模板部件",
+  public_render_failure: "公开页面渲染错误", public_template_discovery_unavailable: "暂时无法核验路由来源",
+  template_style_relationship_unresolved: "样式与路由关系待核实",
   resolved: "已确认来源", partial: "部分来源已确认", unsupported: "无法解析当前来源",
   awaiting_adapter: "待接入发现能力", waiting_evidence: "等待证据", not_editable: "不可编辑",
   static_front_page: "静态主页", posts_front_page: "首页文章流", posts_index: "文章索引",
@@ -77,16 +143,29 @@ const date = (at: string) => new Date(at).toLocaleString("zh-CN", { hour12: fals
 
 export function SEOTemplateSources({ site, settings = false }: { site: string; settings?: boolean }) {
   const [after, setAfter] = useState([""]);
+  const [objectAfter, setObjectAfter] = useState([""]);
   const [refresh, setRefresh] = useState(0);
   const path = sitePath(site) + "/template-sources";
-  const request = useSEORequest<View>(path + "?" + new URLSearchParams({ after: after.at(-1) ?? "" }), refresh);
+  const request = useSEORequest<View>(path + "?" + new URLSearchParams({ after: after.at(-1) ?? "", after_object: objectAfter.at(-1) ?? "" }), refresh);
   useEffect(() => setVisibleInterval(() => setRefresh((n) => n + 1), 20_000), []);
   if (!request?.value) return <Notice error={Boolean(request?.error)}>{request?.error ?? "正在读取模板来源…"}</Notice>;
   const data = request.value;
   if (settings) {
     return <TemplatePolicyForm key={data.policy?.revision ?? 0} data={data} path={path} refresh={() => setRefresh((n) => n + 1)} />;
   }
-  return <Card>
+  return <div className="space-y-4">
+    {data.policy?.settings.directory_operations && <Card>
+      <CardHeader><CardTitle>模板运营对象</CardTitle></CardHeader>
+      <CardContent className="space-y-3">
+        {!data.operations?.length && <p className="text-sm text-muted-foreground">等待目录确认授权范围内的对象。</p>}
+        {data.operations?.map((object) => <DirectoryObject key={object.object_key} object={object} site={site} />)}
+        {(objectAfter.length > 1 || data.operations_after) && <div className="flex gap-2">
+          <Button size="sm" variant="outline" disabled={objectAfter.length < 2} onClick={() => setObjectAfter((value) => value.slice(0, -1))}>上一页</Button>
+          <Button size="sm" variant="outline" disabled={!data.operations_after} onClick={() => data.operations_after && setObjectAfter((value) => [...value, data.operations_after!])}>下一页</Button>
+        </div>}
+      </CardContent>
+    </Card>}
+    <Card>
     <CardHeader><CardTitle>实际模板来源</CardTitle></CardHeader>
     <CardContent className="space-y-3">
       {data.routes.length === 0 && <p className="text-sm text-muted-foreground">{data.policy?.settings.enabled ? "等待采集实际展示来源。" : "模板来源发现未启用。"}</p>}
@@ -122,7 +201,41 @@ export function SEOTemplateSources({ site, settings = false }: { site: string; s
         <Button size="sm" variant="outline" disabled={!data.after} onClick={() => data.after && setAfter((value) => [...value, data.after!])}>下一页</Button>
       </div>}
     </CardContent>
-  </Card>;
+  </Card>
+  </div>;
+}
+
+function DirectoryObject({ object, site }: { object: DirectoryOperation; site: string }) {
+  const routes = object.impact?.routes ?? [];
+  const unresolved = object.impact?.unresolved ?? [];
+  return <section className="rounded-md border p-3 text-sm">
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="break-all font-medium">{object.native_id.split("//").at(-1)}</span>
+      <Badge variant="outline">{label(object.kind)}</Badge>
+      <Badge variant="secondary">{label(object.state)}</Badge>
+    </div>
+    <p className="mt-2 text-muted-foreground">{label(object.adapter)} · {object.stylesheet} · {label(object.basis)} · 优先级 {object.priority}</p>
+    {object.reason && <p className="mt-1">{label(object.reason)}</p>}
+    {object.next_at && <p className="mt-1 text-muted-foreground">下次处理 {date(object.next_at)}</p>}
+    {(object.last_result || object.last_task_id) && <p className="mt-1 flex flex-wrap gap-2">
+      {object.last_result && <span>最近结果 {label(object.last_result)}</span>}
+      {object.last_task_id && <Link href={seoTaskHref(site, object.last_task_id)} className="underline">查看最近任务</Link>}
+    </p>}
+    <details className="mt-2">
+      <summary className="cursor-pointer">影响范围 · 已确认 {routes.length} · 待解析 {unresolved.length}</summary>
+      <ul className="mt-2 space-y-1 break-all">
+        {routes.map((item) => <li key={item.path}>{item.path}{item.context && <> · {label(item.context)}</>}
+          {item.relationship && <> · {label(item.relationship)}</>}</li>)}
+        {unresolved.map((item) => <li key={item.path + item.reason}>{item.path} · {label(item.reason)}</li>)}
+      </ul>
+    </details>
+    <details className="mt-2 text-muted-foreground">
+      <summary className="cursor-pointer">诊断信息</summary>
+      <p className="break-all">对象键 {object.object_key}</p>
+      <p className="break-all">来源版本 {object.source_version}</p>
+      {object.last_task_id && <p className="break-all">最近任务 {object.last_task_id}</p>}
+    </details>
+  </section>;
 }
 
 function SourceLine({ source }: { source: Source }) {
@@ -139,13 +252,29 @@ function TemplatePolicyForm({ data, path, refresh }: { data: View; path: string;
   const [policy, setPolicy] = useState(initial);
   const [routes, setRoutes] = useState(initial.routes?.join("\n") ?? "/");
   const [prefixes, setPrefixes] = useState(initial.asset_prefixes?.join("\n") ?? "/");
-  const [implement, setImplement] = useState(Boolean(initial.implementation));
+  const [mode, setMode] = useState(initial.directory_operations ? "directory" : initial.implementation ? "fixed" : "observe");
+  const [directory, setDirectory] = useState<DirectorySettings>(initial.directory_operations ?? {
+    adapters: Object.keys(adapters), object_types: Object.keys(kinds), capabilities: Object.keys(capabilities), themes: [],
+    auto_implement: true, auto_publish: false, review_hours: 24, max_per_hour: 4, failure_backoff_minutes: 30, max_repairs: 1,
+  });
+  const [themes, setThemes] = useState(initial.directory_operations?.themes.join("\n") ?? "");
   const [implementation, setImplementation] = useState(initial.implementation ?? { stylesheet: "", routes: ["/"], files: [], max_repairs: 1, auto_publish: false, block_id: "", elementor_object_id: 0, elementor_attachment_ids: [] });
   const [files, setFiles] = useState(initial.implementation?.files.join("\n") ?? "");
   const [impact, setImpact] = useState(initial.implementation?.routes.join("\n") ?? "/");
   const [attachments, setAttachments] = useState(initial.implementation?.elementor_attachment_ids?.join("\n") ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const availableKinds = Object.fromEntries(Object.entries(kinds).filter(([key]) => {
+    const [adapter, capability] = kindScope[key];
+    return directory.adapters.includes(adapter) && directory.capabilities.includes(capability);
+  }));
+  function updateDirectoryScope(next: DirectorySettings) {
+    const objectTypes = next.object_types.filter((key) => {
+      const [adapter, capability] = kindScope[key];
+      return next.adapters.includes(adapter) && next.capabilities.includes(capability);
+    });
+    setDirectory({ ...next, object_types: objectTypes });
+  }
   function lines(text: string) {
     return text.split("\n").map((line) => line.trim()).filter(Boolean);
   }
@@ -156,7 +285,8 @@ function TemplatePolicyForm({ data, path, refresh }: { data: View; path: string;
     try {
       await http(path + "/policy", { method: "PUT", body: JSON.stringify({ expected_revision: data.policy?.revision ?? 0,
         settings: { ...policy, routes: lines(routes), asset_prefixes: lines(prefixes),
-          implementation: policy.enabled && implement ? { ...implementation,
+          directory_operations: policy.enabled && mode === "directory" ? { ...directory, themes: lines(themes) } : undefined,
+          implementation: policy.enabled && mode === "fixed" ? { ...implementation,
             block_id: implementation.block_id?.trim() || undefined,
             files: implementation.elementor_object_id ? ["document.json"] : implementation.block_id?.trim() ? ["template.html"] : lines(files),
             elementor_attachment_ids: implementation.elementor_object_id ? lines(attachments).map(Number) : undefined, routes: lines(impact) } : undefined } }) });
@@ -180,10 +310,32 @@ function TemplatePolicyForm({ data, path, refresh }: { data: View; path: string;
           <label className="space-y-1">采集间隔（小时）<Input type="number" min={1} max={720} value={policy.interval_hours} onChange={(e) => setPolicy({ ...policy, interval_hours: Number(e.target.value) })} /></label>
         </fieldset>
         <fieldset className="grid gap-3 border-t pt-3 text-sm sm:grid-cols-2" disabled={!data.can_manage || busy}>
-          <label className="flex items-center gap-2"><input type="checkbox" checked={implement} onChange={(e) => setImplement(e.target.checked)} />允许主题或受管构建器文档生成候选</label>
-          <label className="flex items-center gap-2"><input type="checkbox" disabled={!implement} checked={Boolean(implementation.auto_publish)}
-            onChange={(e) => setImplementation({ ...implementation, auto_publish: e.target.checked })} />授权已验证候选自动发布</label>
-          {implement && <>
+          <label className="space-y-1">模板运营模式
+            <select className="block h-9 w-full rounded-md border bg-background px-3" value={mode} onChange={(e) => setMode(e.target.value)}>
+              <option value="observe">仅采集来源</option>
+              <option value="directory">从目录自动选择对象</option>
+              <option value="fixed">固定实施目标</option>
+            </select>
+          </label>
+          {mode === "directory" && <>
+            <label className="space-y-1">授权主题，每行一个<Textarea required={policy.enabled} rows={3} value={themes} onChange={(e) => setThemes(e.target.value)} /></label>
+            <DirectoryChoices title="允许的适配器" choices={adapters} selected={directory.adapters} update={(value) => updateDirectoryScope({ ...directory, adapters: value })} />
+            <DirectoryChoices title="可修改能力" choices={capabilities} selected={directory.capabilities} update={(value) => updateDirectoryScope({ ...directory, capabilities: value })} />
+            <DirectoryChoices title="允许的对象类型" choices={availableKinds} selected={directory.object_types} update={(value) => setDirectory({ ...directory, object_types: value })} />
+            <label className="flex items-center gap-2"><input type="checkbox" checked={directory.auto_implement} onChange={(e) => setDirectory({ ...directory, auto_implement: e.target.checked, auto_publish: directory.auto_publish && e.target.checked })} />自动生成和审核候选</label>
+            <label className="flex items-center gap-2"><input type="checkbox" disabled={!directory.auto_implement} checked={directory.auto_publish} onChange={(e) => setDirectory({ ...directory, auto_publish: e.target.checked })} />自动发布通过验证的候选</label>
+            <label className="space-y-1">复查间隔（小时）<Input type="number" min={1} max={720} value={directory.review_hours}
+              onChange={(e) => setDirectory({ ...directory, review_hours: Number(e.target.value) })} /></label>
+            <label className="space-y-1">每小时最多处理<Input type="number" min={1} max={12} value={directory.max_per_hour}
+              onChange={(e) => setDirectory({ ...directory, max_per_hour: Number(e.target.value) })} /></label>
+            <label className="space-y-1">失败退避（分钟）<Input type="number" min={1} max={1440} value={directory.failure_backoff_minutes}
+              onChange={(e) => setDirectory({ ...directory, failure_backoff_minutes: Number(e.target.value) })} /></label>
+            <label className="space-y-1">候选修复上限<Input type="number" min={0} max={2} value={directory.max_repairs}
+              onChange={(e) => setDirectory({ ...directory, max_repairs: Number(e.target.value) })} /></label>
+          </>}
+          {mode === "fixed" && <>
+            <label className="flex items-center gap-2"><input type="checkbox" checked={Boolean(implementation.auto_publish)}
+              onChange={(e) => setImplementation({ ...implementation, auto_publish: e.target.checked })} />授权已验证候选自动发布</label>
             <label className="space-y-1">已登记主题标识<Input required value={implementation.stylesheet} onChange={(e) => setImplementation({ ...implementation, stylesheet: e.target.value })} /></label>
             <label className="space-y-1">自动修复上限<Input type="number" min={0} max={2} value={implementation.max_repairs}
               onChange={(e) => setImplementation({ ...implementation, max_repairs: Number(e.target.value) })} /></label>
@@ -203,4 +355,20 @@ function TemplatePolicyForm({ data, path, refresh }: { data: View; path: string;
       </form>
     </CardContent>
   </Card>;
+}
+
+function DirectoryChoices({ title, choices, selected, update }: {
+  title: string;
+  choices: Record<string, string>;
+  selected: string[];
+  update: (value: string[]) => void;
+}) {
+  return <fieldset className="space-y-1 rounded-md border p-2">
+    <legend className="px-1">{title}</legend>
+    {Object.entries(choices).map(([key, name]) => <label key={key} className="flex items-center gap-2">
+      <input type="checkbox" checked={selected.includes(key)}
+        onChange={(e) => update(e.target.checked ? [...selected, key] : selected.filter((value) => value !== key))} />
+      {name}
+    </label>)}
+  </fieldset>;
 }

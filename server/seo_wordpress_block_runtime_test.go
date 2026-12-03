@@ -379,11 +379,16 @@ func (t *nativeRuntimeFixtureTransport) RoundTrip(r *http.Request) (*http.Respon
 
 func writeNativeRuntimeRunner(t *testing.T, staging string) string {
 	t.Helper()
+	return writeNativeRuntimeRunnerScript(t, staging, "block-template-runtime.cjs")
+}
+
+func writeNativeRuntimeRunnerScript(t *testing.T, staging, script string) string {
+	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture, err := filepath.Abs("../integrations/wordpress/test/block-template-runtime.cjs")
+	fixture, err := filepath.Abs(filepath.Join("../integrations/wordpress/test", script))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -58,5 +58,20 @@ define('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_TARGETS', array(
     go_result=$?
   fi
   python3 integrations/wordpress/test/go-results.py "$fixture/shared-native-block-tests.json" "$results" "$go_result" shared-native-block-runtime
-  shared_block_runtime_expected=8
+  source integrations/wordpress/test/block-template-directory-policy.sh
+  set_bridge_config "define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');
+define('ARTEXSEO_PILOT_USER_ID', $release_user);
+define('ARTEXSEO_BRIDGE_TEMPLATE_DISCOVERY_ENABLED', true);
+define('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_DEPLOY_ENABLED', true);
+define('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_DIRECTORY', array(
+  'theme' => 'artex-runtime-block', 'kinds' => array('wp_template', 'wp_template_part'), 'create_override' => true
+));"
+  if ARTEX_WP_FIXTURE_NATIVE_BLOCK_RUNTIME_REQUIRED=1 go test -json -race -p 1 -count=1 ./server \
+      -run '^TestWordPressTemplateDirectoryRuntime$' > "$fixture/template-directory-tests.json"; then
+    go_result=0
+  else
+    go_result=$?
+  fi
+  python3 integrations/wordpress/test/go-results.py "$fixture/template-directory-tests.json" "$results" "$go_result" template-directory-runtime
+  shared_block_runtime_expected=11
 fi
