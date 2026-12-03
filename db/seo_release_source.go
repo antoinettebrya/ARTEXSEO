@@ -137,7 +137,7 @@ func (d *DB) CreateSEOSourceRecaptureTask(ctx context.Context, r SEOSourceRecapt
 		return nil, err
 	}
 	req := SEOTaskRequest{SiteID: r.Site, Goal: detail.Goal, Kind: SEOWorkflowKind, Paths: detail.Scope.Paths, Content: &prior.SEOContentRequest}
-	_, task, err := d.createSEOSharedTask(ctx, req, "wordpress-source-"+r.Task, "", "", nil, &r)
+	_, task, err := d.createSEOSharedTask(ctx, req, "wordpress-source-"+r.Task, "", "", nil, &r, nil, nil)
 	return task, err
 }
 

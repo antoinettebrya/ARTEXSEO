@@ -22,6 +22,10 @@ func (s *Server) importSEOReleaseMedia(ctx context.Context, tx *db.SEOReleaseTx,
 	if manifest == nil || !wordpress.ValidHash(approval.ImageManifestHash) || identity.Media != wordpress.MediaContract {
 		return nil, nil, wordpress.ErrUnsupported
 	}
+	run := tx.Run()
+	if manifest.Site != run.SiteID || manifest.Task != run.TaskID || manifest.Path != run.TargetPath || manifest.Admission != run.TopicAdmission {
+		return nil, nil, db.ErrSEOReleaseAuthority
+	}
 	attachments := make(map[string]seoimage.Attachment, len(manifest.Images))
 	media := &wordpress.ReleaseMedia{Manifest: approval.ImageManifestHash, Operations: make([]string, 0, len(manifest.Images))}
 	for _, approved := range manifest.Images {
@@ -33,7 +37,7 @@ func (s *Server) importSEOReleaseMedia(ctx context.Context, tx *db.SEOReleaseTx,
 		cmd := wordpress.MediaCommand{
 			Contract: wordpress.MediaContract, ID: id, Site: manifest.Site, Remote: connection.Remote,
 			Connection: connection.ID, ConnectionRevision: connection.Revision, Capability: identity.Revision,
-			Task: manifest.Task, Approval: approval.ID, ApprovalVersion: approval.Version, Path: manifest.Path,
+			Task: manifest.Task, Admission: manifest.Admission, Approval: approval.ID, ApprovalVersion: approval.Version, Path: manifest.Path,
 			Manifest: media.Manifest, Asset: asset.ID, SHA256: asset.SHA256, Width: asset.Width, Height: asset.Height,
 			Alt: approved.Plan.Alt, Data: asset.Data,
 		}

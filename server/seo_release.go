@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
@@ -163,8 +162,7 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 	if err != nil {
 		return nil, false, err
 	}
-	if identity.Revision != pilot.Capability || !slices.Contains(identity.Actions, action) ||
-		action == wordpress.StageDraft && !slices.Contains(identity.Actions, wordpress.PublishDraft) {
+	if identity.Revision != pilot.Capability || !tx.ReleaseCapability(action, identity) {
 		return nil, false, db.ErrSEOReleaseAuthority
 	}
 	mediaRelease := a.ImageManifest != nil
@@ -181,13 +179,24 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 	var parentID string
 	switch action {
 	case wordpress.StageDraft:
+		if run.TopicAdmission != "" {
+			occupied, err := client.CreateTargetOccupied(ctx, identity, run.TargetPath)
+			if err != nil {
+				return nil, false, err
+			}
+			if occupied {
+				return nil, false, wordpress.ErrConflict
+			}
+		}
 		if mediaRelease {
 			fields = wordpress.ReleaseFields{Status: "draft", Title: article.Draft.Title}
 		} else {
 			fields, err = wpReleaseFields(article.Draft, "draft", article.Draft.Title)
 		}
 	case wordpress.PublishDraft:
-		if parent == nil || parent.Summary.Status != "verified" || parent.Summary.Receipt == nil || parent.Summary.Grant.Revoked != nil {
+		if parent == nil || parent.Summary.Status != "verified" || parent.Summary.Receipt == nil || parent.Summary.Grant.Revoked != nil ||
+			parent.Command.Path != run.TargetPath || parent.Command.Grant.Site != run.SiteID || parent.Command.Grant.Task != run.TaskID ||
+			parent.Command.Grant.Admission != run.TopicAdmission {
 			return nil, false, db.ErrSEOReleaseAuthority
 		}
 		parentID = parent.Command.Grant.ID
@@ -354,7 +363,7 @@ func (s *Server) sendSEORelease(ctx context.Context, stage db.SEOClaimedWorkflow
 	if wpReleaseTemporary(err) {
 		return err
 	}
-	if err != nil || identity.Revision != pilot.Capability || !slices.Contains(identity.Actions, current.Command.Grant.Action) {
+	if err != nil || identity.Revision != pilot.Capability || !tx.ReleaseCapability(current.Command.Grant.Action, identity) {
 		return denySEORelease(tx.SEOBridgeTx, current, "connection_changed")
 	}
 	if g := current.Command.Grant; g.ObjectID > 0 {
@@ -419,6 +428,7 @@ func denySEORelease(tx *db.SEOBridgeTx, op *db.SEOReleaseExecution, reason strin
 func wpReleaseAuthorityError(err error) bool {
 	return errors.Is(err, db.ErrSEOReleaseAuthority) || errors.Is(err, db.ErrSEOAutonomousConflict) ||
 		errors.Is(err, db.ErrSEOAutonomousPolicy) || errors.Is(err, db.ErrSEOAutonomousQuota) ||
+		errors.Is(err, db.ErrSEOTopicScope) ||
 		errors.Is(err, db.ErrSEOModelIndependence) || errors.Is(err, db.ErrSEOModelUnavailable) ||
 		errors.Is(err, db.ErrSEOTaskNotFound)
 }
@@ -519,7 +529,7 @@ func (s *Server) readSEORelease(ctx context.Context, tx *db.SEOBridgeTx, c db.SE
 			}
 			return storeSEOReleaseObservation(tx, op, "readback_pending", reason, &receipt, evidence)
 		}
-		if err := tx.RememberReleaseObject(c, op.Command.Path, object); err != nil {
+		if err := tx.RememberPublishedReleaseObject(c, op, object); err != nil {
 			return nil, err
 		}
 	}
@@ -585,6 +595,9 @@ func (s *Server) executeSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 }
 
 func (s *Server) runSEOHostStage(ctx context.Context, stage db.SEOClaimedWorkflowStage, token string) (db.SEOWorkflowOutput, error) {
+	if stage.Type == db.SEOSearchStage {
+		return s.runSEOSearchStage(ctx, stage, token)
+	}
 	if stage.Type == db.SEOImageStage {
 		return s.runSEOImageStage(ctx, stage, token)
 	}

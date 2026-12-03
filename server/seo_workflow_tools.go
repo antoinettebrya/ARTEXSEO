@@ -65,6 +65,7 @@ func (r *seoRegistry) workflowAgent(ctx context.Context, role string) (*db.Agent
 func (r *seoRegistry) workflowInputs(ctx context.Context, stage db.SEOClaimedWorkflowStage) (db.SEOWorkflowInput, error) {
 	input := db.SEOWorkflowInput{SEOTaskDetails: stage.SEOTaskDetails, Definition: stage.Definition}
 	editorial := db.IsSEOEditorialContract(stage.Definition.ContractVersion)
+	topicStage := db.IsSEOTopicStage(stage.Type)
 	if !editorial {
 		input.Scope.Paths = stage.Definition.Paths
 	}
@@ -107,16 +108,41 @@ func (r *seoRegistry) workflowInputs(ctx context.Context, stage db.SEOClaimedWor
 		return input, errSEOPlanningRegistry
 	}
 	slices.Sort(input.Roles)
-	if !editorial || stage.Type == "write" {
+	if !topicStage && (!editorial || stage.Type == "write") {
 		input.Context, err = workflowPriorResults(stage.Previous, input.Scope.Paths)
 		if err != nil {
 			return input, err
 		}
 	}
+	search, err := r.pg.FrozenSEOSearchEvidence(ctx, stage.SiteID, stage.TaskID)
+	if err != nil {
+		return input, err
+	}
+	switch {
+	case editorial || topicStage:
+		// Editorial and topic contracts already carry their own frozen evidence.
+	case stage.Role == db.SEOMasterRole || stage.Role == db.SEOPlanningRole:
+		input.Search = db.SummarizeSEOSearchEvidence(search, input.Scope, 2600)
+	case stage.Role == db.SEOResearchRole || stage.Role == db.SEOKeywordRole:
+		input.Search = db.SummarizeSEOSearchEvidence(search, input.Scope, 1200)
+	}
 	readers := r.workflowReaders(stage, input.Scope, a.ID)
+	for kind, data := range db.SEOSearchToolReads(search, input.Scope) {
+		key := map[string]string{"gsc": seoReadGSC, "market": seoReadMarket, "serp": seoReadSERP, "pages": seoReadPages}[kind]
+		if key != "" {
+			readers[key] = func(context.Context) (any, error) { return data, nil }
+		}
+	}
 	ri := agent.RunInfo{TaskID: stage.SharedTaskID, ExplorationID: stage.Exploration, IntentID: stage.Intent}
 	ctx = agent.WithRunInfo(ctx, ri)
 	allowed := seoWorkflowToolKeys(a.Key)
+	if topicStage {
+		input.Topic, err = r.topicWorkflowInput(ctx, stage)
+		if err != nil {
+			return input, err
+		}
+		allowed, input.Search = nil, nil
+	}
 	if editorial {
 		input.Editorial, err = r.pg.BuildSEOEditorialInput(ctx, stage)
 		if err != nil {
@@ -135,7 +161,7 @@ func (r *seoRegistry) workflowInputs(ctx context.Context, stage db.SEOClaimedWor
 	}
 	var base []actool.CoreTool
 	for _, contract := range seoTools {
-		if slices.Contains(allowed, contract.Key) {
+		if slices.Contains(allowed, contract.Key) && readers[contract.Key] != nil {
 			base = append(base, r.readTool(contract, a.Key, ri, readers[contract.Key]))
 		}
 	}

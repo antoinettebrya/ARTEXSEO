@@ -9,6 +9,7 @@ import (
 )
 
 const autonomousRoute = "/api/seo/v1/sites/{site}/autonomous"
+const seoTopicsRoute = "/api/seo/v1/sites/{site}/topics"
 
 func (s *Server) registerSEOAutonomous(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+autonomousRoute, s.getAutonomousWorkspace)
@@ -21,6 +22,12 @@ func (s *Server) registerSEOAutonomous(mux *http.ServeMux) {
 	mux.HandleFunc("PUT "+autonomousRoute+"/release-policy", s.saveReleasePolicy)
 	mux.HandleFunc("POST "+autonomousRoute+"/releases/{release}/revoke", s.revokeRelease)
 	mux.HandleFunc("POST "+autonomousRoute+"/releases/{release}/reconcile", s.reconcileRelease)
+	mux.HandleFunc("GET "+autonomousRoute+"/search-sources", s.getSEOSearchSources)
+	mux.HandleFunc("PUT "+autonomousRoute+"/search-sources/{source}", s.saveSEOSearchSource)
+	mux.HandleFunc("POST "+autonomousRoute+"/search-sources/sync", s.createSEOSearchTask)
+	mux.HandleFunc("GET "+seoTopicsRoute, s.listSEOTopics)
+	mux.HandleFunc("GET "+seoTopicsRoute+"/policy", s.getSEOTopicGrowth)
+	mux.HandleFunc("PUT "+seoTopicsRoute+"/policy", s.saveSEOTopicGrowth)
 }
 
 func seoAutonomousRoute(pattern string) bool {
@@ -29,6 +36,9 @@ func seoAutonomousRoute(pattern string) bool {
 		"GET " + autonomousRoute + "/releases", "PUT " + autonomousRoute + "/release-policy",
 		"POST " + autonomousRoute + "/releases/{release}/revoke", "POST " + autonomousRoute + "/releases/{release}/reconcile",
 		"GET " + autonomousRoute + "/proposals/{proposal}/images/{asset}",
+		"GET " + autonomousRoute + "/search-sources", "PUT " + autonomousRoute + "/search-sources/{source}",
+		"POST " + autonomousRoute + "/search-sources/sync",
+		"GET " + seoTopicsRoute, "GET " + seoTopicsRoute + "/policy", "PUT " + seoTopicsRoute + "/policy",
 		"GET " + autonomousRoute + "/proposals/{proposal}", "POST " + autonomousRoute + "/approvals/{approval}/revoke":
 		return true
 	}

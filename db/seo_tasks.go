@@ -114,18 +114,18 @@ func (d *DB) CreateSEOSharedTask(ctx context.Context, request SEOTaskRequest, ke
 	if request.Content != nil {
 		return "", nil, ErrSEOBridgeDenied
 	}
-	return d.createSEOSharedTask(ctx, request, key, "", "", nil, nil)
+	return d.createSEOSharedTask(ctx, request, key, "", "", nil, nil, nil, nil)
 }
 
 func (d *DB) CreateSEOAutonomousTask(ctx context.Context, request SEOTaskRequest, key, account, session string) (string, *Task, error) {
 	if request.Content == nil || request.Kind != SEOWorkflowKind || account == "" {
 		return "", nil, ErrSEOBridgeDenied
 	}
-	return d.createSEOSharedTask(ctx, request, key, account, session, nil, nil)
+	return d.createSEOSharedTask(ctx, request, key, account, session, nil, nil, nil, nil)
 }
 
 func (d *DB) createSEOSharedTask(ctx context.Context, request SEOTaskRequest, key, account, session string, monitor *SEOReleaseMonitorSchedule,
-	refresh *SEOSourceRecapture) (string, *Task, error) {
+	refresh *SEOSourceRecapture, search *SEOSearchTrigger, topic *SEOTopicAdmissionRequest) (string, *Task, error) {
 	request.Goal = strings.TrimSpace(request.Goal)
 	if request.Kind == "" {
 		request.Kind = "analysis"
@@ -136,6 +136,12 @@ func (d *DB) createSEOSharedTask(ctx context.Context, request SEOTaskRequest, ke
 		return "", nil, ErrSEOTaskInput
 	}
 	body, err := json.Marshal(request)
+	if search != nil {
+		body, err = json.Marshal(struct {
+			SEOTaskRequest
+			Search SEOSearchTrigger `json:"search"`
+		}{request, *search})
+	}
 	if err != nil {
 		return "", nil, err
 	}
@@ -157,7 +163,7 @@ FROM seo.sites WHERE id=$1 FOR UPDATE`, request.SiteID).Scan(&status, &origin, &
 	if err != nil {
 		return "", nil, err
 	}
-	if request.Content != nil && monitor == nil && refresh == nil {
+	if request.Content != nil && monitor == nil && refresh == nil && topic == nil || search != nil && !search.Automatic {
 		auth := SEOBridgeTx{q: tx, ctx: ctx, Site: SEOConsoleSite{ID: request.SiteID}}
 		owner, err := auth.Member(account, session)
 		if err != nil {
@@ -206,10 +212,24 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 	}
 	paths := request.Paths
 	if len(paths) == 0 {
-		paths = site.Pages
+		paths = site.Pages[:min(len(site.Pages), 12)]
+		if len(site.Pages) > 12 && search != nil && search.Automatic && !search.TopicDiscovery {
+			paths, err = scheduledSEOSearchPaths(ctx, tx, site)
+			if err != nil {
+				return "", nil, err
+			}
+		}
+	}
+	var topicAdmission *seoTopicAdmission
+	if topic != nil {
+		topicAdmission, err = prepareSEOTopicAdmission(ctx, tx, profile, topic)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 	for _, page := range paths {
-		if !slices.Contains(site.Pages, page) {
+		if !slices.Contains(site.Pages, page) && (topicAdmission == nil || page != topicAdmission.Path) &&
+			(monitor == nil || monitor.Replan || page != monitor.Path) {
 			return "", nil, ErrSEOTaskInput
 		}
 	}
@@ -217,6 +237,30 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 	if monitor != nil {
 		if err := verifySEOMonitorAdmission(ctx, tx, monitor, profile); err != nil {
 			return "", nil, err
+		}
+	}
+	var searchItems []SEOSearchItem
+	var growth *SEOTopicGrowthPolicy
+	if search != nil && search.TopicDiscovery {
+		growth, err = readSEOTopicGrowthPolicy(ctx, tx, request.SiteID)
+		if err != nil {
+			return "", nil, err
+		}
+		if growth == nil || !growth.Settings.AutoDiscover {
+			return "", nil, ErrSEOTopicScope
+		}
+		if err := requireTopicOwner(ctx, tx, growth); err != nil {
+			return "", nil, err
+		}
+		search.TopicSeeds, search.RequiredEvidence = growth.Settings.Seeds, growth.Settings.RequiredEvidence
+	}
+	if request.Kind == SEOWorkflowKind {
+		searchItems, err = buildSEOSearchItems(ctx, tx, site, paths, search, monitor)
+		if err != nil {
+			return "", nil, err
+		}
+		if search != nil && len(searchItems) == 0 {
+			return "", nil, ErrSEOTaskInput
 		}
 	}
 	monitorOnly := monitor != nil && !monitor.Replan
@@ -227,12 +271,22 @@ WHERE site_id=$1 AND version=$2`, request.SiteID, siteVersion).Scan(&profileJSON
 	var content *SEOContentRun
 	var workflowRevision, timeout int
 	description, summary := "SEO plan", "Prepare a read-only SEO plan"
-	if monitorOnly {
+	if search != nil {
+		workflowRevision, timeout, workflowJSON = 1, 1800, []byte("{}")
+		description, summary = "SEO 搜索数据同步", "采集和冻结站点搜索证据"
+		if growth != nil {
+			models, err = freezeSEOTopicModels(ctx, tx, policy)
+			if err == nil {
+				workflowJSON, err = json.Marshal(models)
+			}
+			description = "SEO 主题研究"
+		}
+	} else if monitorOnly {
 		workflowRevision, timeout, workflowJSON = 1, 600, []byte("{}")
 		description, summary = "SEO release monitoring", "Check the published page and its current WordPress revision"
 	} else if request.Kind == SEOWorkflowKind {
 		if request.Content != nil {
-			content, err = admitSEOContent(ctx, tx, profile, paths, *request.Content)
+			content, err = admitSEOContent(ctx, tx, profile, paths, *request.Content, topicAdmission)
 			if err != nil {
 				return "", nil, err
 			}
@@ -303,12 +357,42 @@ VALUES ($1,$2,$3,$10,'queued',1,now(),now(),
 	}
 	if request.Kind == SEOWorkflowKind {
 		if content != nil {
+			if err := saveSEOTopicAdmission(ctx, tx, request.SiteID, id, topicAdmission); err != nil {
+				return "", nil, err
+			}
 			if err := saveSEOContentRun(ctx, tx, id, content); err != nil {
 				return "", nil, err
 			}
 		}
+		var deps []string
+		if len(searchItems) > 0 {
+			spec := workflowSystemStage(SEOSearchStage, SEOResearchRole, "采集和冻结站点搜索证据", paths, 1, nil)
+			spec.ContractVersion, spec.TokenBudget = seoHostStageContract, 0
+			if err := saveSEOSearchPlan(ctx, tx, request.SiteID, id, search != nil, searchItems); err != nil {
+				return "", nil, err
+			}
+			if err := insertSEOWorkflowStage(ctx, tx, request.SiteID, id, shared.ID, shared.ExplorationID, intentID,
+				SEOSearchStage, 1, 1, spec, SEOModelSnapshot{}); err != nil {
+				return "", nil, err
+			}
+			intentID, deps = 0, []string{spec.Key}
+		}
+		if search != nil {
+			if growth != nil {
+				if err := saveSEOTopicResearchRun(ctx, tx, request.SiteID, id, growth); err != nil {
+					return "", nil, err
+				}
+				if err := seedSEOTopicStages(ctx, tx, request.SiteID, id, shared, paths, deps, models); err != nil {
+					return "", nil, err
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				return "", nil, err
+			}
+			return id, shared, nil
+		}
 		if monitorOnly {
-			spec := workflowSystemStage(SEOMonitorStage, SEOTechnicalRole, summary, paths, 1, nil)
+			spec := workflowSystemStage(SEOMonitorStage, SEOTechnicalRole, summary, paths, 1, deps)
 			spec.ContractVersion, spec.TokenBudget = seoHostStageContract, 0
 			err = insertSEOWorkflowStage(ctx, tx, request.SiteID, id, shared.ID, shared.ExplorationID, intentID,
 				SEOMonitorStage, 1, 1, spec, SEOModelSnapshot{})
@@ -317,7 +401,7 @@ VALUES ($1,$2,$3,$10,'queued',1,now(),now(),
 VALUES($1,$2,$3,$4,$5)`, request.SiteID, id, monitor.Operation, monitor.Hours, monitor.Revision)
 			}
 		} else {
-			err = seedSEOWorkflow(ctx, tx, request.SiteID, id, shared, intentID, paths, models)
+			err = seedSEOWorkflow(ctx, tx, request.SiteID, id, shared, intentID, paths, models, deps)
 			if err == nil && monitor != nil {
 				_, err = tx.ExecContext(ctx, `INSERT INTO seo.release_monitor_replans(site_id,operation_id,hours_after,observation_revision,task_id)
 VALUES($1,$2,$3,$4,$5)`, request.SiteID, monitor.Operation, monitor.Hours, monitor.Revision, id)

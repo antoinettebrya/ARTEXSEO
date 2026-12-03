@@ -15,6 +15,7 @@ type SEOImageManifest struct {
 	Contract       string             `json:"contract"`
 	Site           string             `json:"site_id"`
 	Task           string             `json:"task_id"`
+	Admission      string             `json:"topic_admission_id,omitempty"`
 	Path           string             `json:"path"`
 	Approval       string             `json:"approval_id"`
 	Revision       int                `json:"proposal_revision"`
@@ -51,7 +52,7 @@ func buildSEOImageManifest(ctx context.Context, tx *sql.Tx, run *SEOContentRun, 
 		images = []SEOApprovedImage{}
 	}
 	manifest := SEOImageManifest{Contract: SEOImageManifestContract, Site: run.SiteID, Task: run.TaskID,
-		Path: run.TargetPath, Approval: approval, Revision: ev.article.Revision, Policy: run.ReleasePolicy.ID,
+		Admission: run.TopicAdmission, Path: run.TargetPath, Approval: approval, Revision: ev.article.Revision, Policy: run.ReleasePolicy.ID,
 		PolicyRevision: run.ReleasePolicy.Revision, ContentHash: ev.article.ContentHash, TextQAHash: ev.final.OutputHash, Images: images}
 	return json.Marshal(manifest)
 }
@@ -77,7 +78,8 @@ WHERE (site_id,task_id,approval_id)=($1,$2,$3)`, run.SiteID, run.TaskID, approva
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, "", err
 	}
-	if m.Contract != SEOImageManifestContract || m.Site != run.SiteID || m.Task != run.TaskID || m.Path != run.TargetPath ||
+	if m.Contract != SEOImageManifestContract || m.Site != run.SiteID || m.Task != run.TaskID ||
+		m.Admission != run.TopicAdmission || m.Path != run.TargetPath ||
 		m.Approval != approval.ID || m.Revision != approval.ProposalRevision || m.ContentHash != approval.ContentHash ||
 		m.TextQAHash != approval.QAHash || m.Policy != run.ReleasePolicy.ID || m.PolicyRevision != run.ReleasePolicy.Revision ||
 		len(m.Images) > *run.ImageCount || !wordpress.ValidHash(digest) {

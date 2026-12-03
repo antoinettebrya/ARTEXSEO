@@ -133,7 +133,7 @@ type workflowPrior struct {
 func workflowPriorResults(stages []db.SEOWorkflowStage, paths []string) (json.RawMessage, error) {
 	var prior []workflowPrior
 	for _, stage := range stages {
-		if stage.Type == "plan" || stage.Output == nil {
+		if stage.Type == "plan" || stage.Type == db.SEOSearchStage || stage.Output == nil {
 			continue
 		}
 		visible := slices.DeleteFunc(slices.Clone(stage.Definition.Paths), func(path string) bool {
@@ -240,6 +240,9 @@ func validWorkflowList(items []string, minItems, maxItems, maxBytes int) bool {
 }
 
 func parseWorkflowOutput(raw string, stage db.SEOClaimedWorkflowStage, input db.SEOWorkflowInput) (json.RawMessage, bool, error) {
+	if db.IsSEOTopicStage(stage.Type) {
+		return parseSEOTopicOutput(raw, stage, input)
+	}
 	if db.IsSEOEditorialContract(stage.Definition.ContractVersion) {
 		return parseEditorialOutput(raw, stage, input)
 	}

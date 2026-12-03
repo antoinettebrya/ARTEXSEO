@@ -8,6 +8,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/internal/wordpress"
@@ -24,31 +25,33 @@ const (
 )
 
 func isSEOHostStage(kind string) bool {
-	return kind == SEOReleaseStage || kind == SEOMonitorStage || kind == SEOImageStage
+	return kind == SEOReleaseStage || kind == SEOMonitorStage || kind == SEOImageStage || kind == SEOSearchStage
 }
 
 var ErrSEOReleaseAuthority = errors.New("autonomous release authority changed or is disabled")
 
 type SEOReleaseSettings struct {
-	Enabled           bool            `json:"auto_publish_enabled"`
-	Types             []string        `json:"allowed_post_types"`
-	Paths             []string        `json:"allowed_paths"`
-	Actions           []string        `json:"allowed_actions"`
-	Statuses          []string        `json:"allowed_statuses"`
-	DailyPublishes    int             `json:"max_daily_publishes"`
-	DailyUpdates      int             `json:"max_daily_updates"`
-	DailyOperations   int             `json:"max_daily_operations"`
-	TaskTokens        int64           `json:"max_task_tokens"`
-	DailyTokens       int64           `json:"max_daily_tokens"`
-	DailyCost         int64           `json:"max_daily_cost"`
-	AICostMode        string          `json:"ai_cost_mode,omitempty"`
-	FinalQA           bool            `json:"require_final_qa"`
-	IndependentModels bool            `json:"require_independent_models"`
-	Readback          bool            `json:"require_readback"`
-	Rollback          bool            `json:"rollback_if_unchanged"`
-	MonitorHours      []int           `json:"monitor_intervals_hours"`
-	Replan            bool            `json:"auto_replan_enabled"`
-	Images            *SEOImagePolicy `json:"images,omitempty"`
+	Enabled           bool                   `json:"auto_publish_enabled"`
+	Types             []string               `json:"allowed_post_types"`
+	Paths             []string               `json:"allowed_paths"`
+	CreateRules       []wordpress.CreateRule `json:"create_rules,omitempty"`
+	CreatePermalink   string                 `json:"create_permalink,omitempty"`
+	Actions           []string               `json:"allowed_actions"`
+	Statuses          []string               `json:"allowed_statuses"`
+	DailyPublishes    int                    `json:"max_daily_publishes"`
+	DailyUpdates      int                    `json:"max_daily_updates"`
+	DailyOperations   int                    `json:"max_daily_operations"`
+	TaskTokens        int64                  `json:"max_task_tokens"`
+	DailyTokens       int64                  `json:"max_daily_tokens"`
+	DailyCost         int64                  `json:"max_daily_cost"`
+	AICostMode        string                 `json:"ai_cost_mode,omitempty"`
+	FinalQA           bool                   `json:"require_final_qa"`
+	IndependentModels bool                   `json:"require_independent_models"`
+	Readback          bool                   `json:"require_readback"`
+	Rollback          bool                   `json:"rollback_if_unchanged"`
+	MonitorHours      []int                  `json:"monitor_intervals_hours"`
+	Replan            bool                   `json:"auto_replan_enabled"`
+	Images            *SEOImagePolicy        `json:"images,omitempty"`
 }
 
 type SEOReleasePolicy struct {
@@ -123,7 +126,7 @@ func validSEOReleaseSettings(s SEOReleaseSettings, paths []string) bool {
 	blocksCost := s.BlocksAICost()
 	if (s.AICostMode != "" && s.AICostMode != SEOAIQualityCompletion && s.AICostMode != SEOAIEnforceBudget) ||
 		!s.Images.valid(blocksCost) || !s.FinalQA || !s.IndependentModels || !s.Readback || !slices.Equal(s.Types, []string{"post"}) ||
-		!slices.Equal(s.Statuses, []string{"publish"}) || len(s.Paths) == 0 || !validSEOPaths(s.Paths) ||
+		!slices.Equal(s.Statuses, []string{"publish"}) || len(s.Paths)+len(s.CreateRules) == 0 || !validSEOPaths(s.Paths) ||
 		len(s.Actions) < 1 || len(s.Actions) > 2 || s.DailyOperations < 1 || s.DailyOperations > 120 ||
 		s.DailyPublishes < 0 || s.DailyPublishes > s.DailyOperations ||
 		s.DailyUpdates < 0 || s.DailyUpdates > s.DailyOperations ||
@@ -133,6 +136,20 @@ func validSEOReleaseSettings(s SEOReleaseSettings, paths []string) bool {
 	}
 	for _, p := range s.Paths {
 		if !wordpress.ValidReleasePath(p) || !slices.Contains(paths, p) {
+			return false
+		}
+	}
+	if len(s.CreateRules) > 8 || (len(s.CreateRules) == 0) != (s.CreatePermalink == "") ||
+		len(s.CreateRules) > 0 && !slices.Contains(s.Actions, wordpress.PublishDraft) {
+		return false
+	}
+	for i, rule := range s.CreateRules {
+		example := "sample"
+		if rule.SlugPrefix != "" {
+			example = rule.SlugPrefix + "-" + example
+		}
+		if !rule.Allows(strings.Replace(s.CreatePermalink, "%postname%", example, 1), s.CreatePermalink) ||
+			slices.Contains(s.CreateRules[:i], rule) {
 			return false
 		}
 	}
@@ -213,8 +230,11 @@ func seoReleaseAuthoritySettings(settings SEOReleaseSettings) SEOReleaseSettings
 }
 
 func (p *SEOReleasePolicy) allows(path, action string) bool {
-	if p == nil || !p.Enabled || !slices.Contains(p.Paths, path) || !slices.Equal(p.Types, []string{"post"}) ||
+	if p == nil || !p.Enabled || !slices.Equal(p.Types, []string{"post"}) ||
 		!slices.Equal(p.Statuses, []string{"publish"}) || !p.FinalQA || !p.IndependentModels || !p.Readback {
+		return false
+	}
+	if !slices.Contains(p.Paths, path) && !((action == wordpress.StageDraft || action == wordpress.PublishDraft) && p.allowsTopicPath(path)) {
 		return false
 	}
 	switch action {
@@ -227,6 +247,11 @@ func (p *SEOReleasePolicy) allows(path, action string) bool {
 		action = wordpress.UpdateReleased
 	}
 	return slices.Contains(p.Actions, action)
+}
+
+func (p *SEOReleasePolicy) allowsTopicPath(path string) bool {
+	return p != nil && p.Enabled && slices.Contains(p.Actions, wordpress.PublishDraft) &&
+		slices.ContainsFunc(p.CreateRules, func(r wordpress.CreateRule) bool { return r.Allows(path, p.CreatePermalink) })
 }
 
 func (p *SEOReleasePolicy) currentOwner(ctx context.Context, tx *sql.Tx) error {

@@ -215,16 +215,17 @@ type SEOContentRun struct {
 	TaskID     string `json:"task_id"`
 	SiteID     string `json:"site_id"`
 	SEOContentRequest
-	TargetURL     string              `json:"target_url"`
-	PageID        string              `json:"target_page_id,omitempty"`
-	PageVersion   string              `json:"source_page_version,omitempty"`
-	Original      *SEOOriginalContent `json:"original,omitempty"`
-	RefreshedFrom string              `json:"source_recaptured_from_task_id,omitempty"`
-	Market        string              `json:"market,omitempty"`
-	ContentType   string              `json:"content_type"`
-	Action        string              `json:"action"`
-	Policy        SEOAutonomousPolicy `json:"policy"`
-	ReleasePolicy *SEOReleasePolicy   `json:"release_policy,omitempty"`
+	TargetURL      string              `json:"target_url"`
+	PageID         string              `json:"target_page_id,omitempty"`
+	PageVersion    string              `json:"source_page_version,omitempty"`
+	Original       *SEOOriginalContent `json:"original,omitempty"`
+	RefreshedFrom  string              `json:"source_recaptured_from_task_id,omitempty"`
+	Market         string              `json:"market,omitempty"`
+	ContentType    string              `json:"content_type"`
+	Action         string              `json:"action"`
+	Policy         SEOAutonomousPolicy `json:"policy"`
+	ReleasePolicy  *SEOReleasePolicy   `json:"release_policy,omitempty"`
+	TopicAdmission string              `json:"topic_admission_id,omitempty"`
 }
 
 const seoUTCDay = "date_trunc('day',statement_timestamp(),'UTC')"
@@ -237,12 +238,13 @@ func (e *SEOProposalQuotaError) Error() string { return ErrSEOAutonomousQuota.Er
 
 func (e *SEOProposalQuotaError) Unwrap() error { return ErrSEOAutonomousQuota }
 
-func admitSEOContent(ctx context.Context, tx *sql.Tx, profile SEOSiteProfile, paths []string, request SEOContentRequest) (*SEOContentRun, error) {
+func admitSEOContent(ctx context.Context, tx *sql.Tx, profile SEOSiteProfile, paths []string, request SEOContentRequest, topic ...*seoTopicAdmission) (*SEOContentRun, error) {
 	p, err := readAutonomousPolicy(ctx, tx, profile.ID)
 	if err != nil {
 		return nil, err
 	}
-	if p == nil || !p.Enabled || !slices.Contains(p.Settings.AllowedPaths, request.TargetPath) || !slices.Contains(paths, request.TargetPath) {
+	topicCreate := len(topic) == 1 && topic[0] != nil && topic[0].Path == request.TargetPath && request.Mode == "create"
+	if p == nil || !p.Enabled || !topicCreate && !slices.Contains(p.Settings.AllowedPaths, request.TargetPath) || !slices.Contains(paths, request.TargetPath) {
 		return nil, ErrSEOAutonomousPolicy
 	}
 	request.Language = strings.ToLower(strings.TrimSpace(request.Language))
@@ -285,6 +287,12 @@ FROM seo.autonomous_content_runs WHERE site_id=$1 AND created_at>=`+seoUTCDay, p
 			return nil, err
 		}
 		run.ReleasePolicy = releasePolicy
+	}
+	if topicCreate {
+		if !run.ReleasePolicy.allowsTopicPath(request.TargetPath) {
+			return nil, ErrSEOTopicScope
+		}
+		run.TopicAdmission = topic[0].ID
 	}
 	if run.ReleasePolicy != nil && run.ReleasePolicy.Images != nil {
 		images := run.ReleasePolicy.Images

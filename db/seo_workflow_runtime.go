@@ -275,6 +275,11 @@ func (d *DB) BeginSEOWorkflowDispatch(ctx context.Context, shared, intent int64,
 	if !active {
 		return ErrSEOSitePaused
 	}
+	if IsSEOTopicStage(stage.Type) {
+		if err := requireSEOTopicAuthority(ctx, tx, w.site, w.task); err != nil {
+			return err
+		}
+	}
 	err = lockSEOWorkflowRole(ctx, tx, stage.Role)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSEOTaskInactive
@@ -409,11 +414,23 @@ output_hash=encode(sha256(convert_to(($3::jsonb)::text,'UTF8')),'hex'),completed
 			}
 			return terminal, tx.Commit()
 		}
+		if stage.Type == SEOSearchStage && out.Error == "" {
+			var downstream bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seo.task_stages
+WHERE shared_task_id=$1 AND current_attempt AND $2=ANY(depends_on))`, shared, stage.Key).Scan(&downstream); err != nil {
+				return nil, err
+			}
+			if downstream {
+				return nil, tx.Commit()
+			}
+		}
 		status := "done"
 		if out.Error != "" {
 			status = "failed"
 		}
 		terminal, err = closeSEOWorkflow(ctx, tx, w, status, out.Error)
+	} else if IsSEOTopicStage(stage.Type) {
+		terminal, err = advanceSEOTopicWorkflow(ctx, tx, w, stage, out)
 	} else if w.content != nil && (out.Error != "" || stage.Definition.ProposalRevision > 0) {
 		terminal, err = advanceSEOContent(ctx, tx, w, stage, out)
 	} else if stage.Type == "summary" && state == "succeeded" && !out.NeedsReplan {

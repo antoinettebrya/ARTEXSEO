@@ -307,6 +307,15 @@ func (d *DB) editorialSources(ctx context.Context, stage SEOClaimedWorkflowStage
 		return nil, err
 	}
 	sources = append(sources, comparison...)
+	search, err := d.FrozenSEOSearchEvidence(ctx, stage.SiteID, stage.TaskID)
+	if err != nil {
+		return nil, err
+	}
+	for _, version := range SummarizeSEOSearchEvidence(search, stage.Scope, 2400) {
+		if version.ID != "" && version.Status == "ready" && len(version.Data) > 0 {
+			sources = append(sources, SEOEditorialSource{ID: "search-" + version.ID, Kind: version.Kind, Data: version.Data})
+		}
+	}
 	rows, err := d.QueryContext(ctx, `SELECT e.id,e.record FROM seo.evidence e JOIN seo.task_stages stage
 ON stage.id::text=e.record->>'stage_id' AND (stage.site_id,stage.seo_task_id)=(e.site_id,e.task_id)
 WHERE e.site_id=$1 AND e.task_id=$2 AND stage.stage_type='specialist' AND stage.state='succeeded'
@@ -372,9 +381,9 @@ WHERE scope.path<>$5 AND v.record->>'response_status'='200' ORDER BY scope.posit
 
 func requireSEOContentPolicy(ctx context.Context, tx *sql.Tx, run *SEOContentRun) error {
 	var active bool
-	err := tx.QueryRowContext(ctx, `SELECT s.status='active' AND s.origin||$2=$3 AND v.record->'pages' ? $2
+	err := tx.QueryRowContext(ctx, `SELECT s.status='active' AND s.origin||$2=$3 AND ($4 OR v.record->'pages' ? $2)
 FROM seo.sites s JOIN seo.site_profile_versions v ON (v.site_id,v.version)=(s.id,s.current_profile_version)
-WHERE s.id=$1 FOR SHARE OF s`, run.SiteID, run.TargetPath, run.TargetURL).Scan(&active)
+WHERE s.id=$1 FOR SHARE OF s`, run.SiteID, run.TargetPath, run.TargetURL, run.TopicAdmission != "").Scan(&active)
 	if err != nil {
 		return err
 	}
@@ -383,9 +392,17 @@ WHERE s.id=$1 FOR SHARE OF s`, run.SiteID, run.TargetPath, run.TargetURL).Scan(&
 		return err
 	}
 	if !active || p == nil || !p.Enabled || p.ID != run.Policy.ID || p.Revision != run.Policy.Revision ||
-		!slices.Contains(p.Settings.AllowedPaths, run.TargetPath) || !slices.Contains(p.Settings.AllowedActions, run.Action) ||
+		run.TopicAdmission == "" && !slices.Contains(p.Settings.AllowedPaths, run.TargetPath) || !slices.Contains(p.Settings.AllowedActions, run.Action) ||
 		!slices.Contains(p.Settings.AllowedLanguages, run.Language) || !slices.Contains(p.Settings.AllowedContentTypes, run.ContentType) {
 		return ErrSEOAutonomousPolicy
+	}
+	if run.TopicAdmission != "" {
+		if err := requireSEOTopicAdmission(ctx, tx, run); err != nil {
+			if errors.Is(err, ErrSEOTopicScope) {
+				return ErrSEOAutonomousPolicy
+			}
+			return err
+		}
 	}
 	return nil
 }

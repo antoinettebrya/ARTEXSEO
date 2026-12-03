@@ -164,6 +164,8 @@ type SEOWorkflowInput struct {
 	Skills     map[string]string    `json:"skills,omitempty"`
 	Tools      []SEOWorkflowTool    `json:"tools,omitempty"`
 	Editorial  *SEOEditorialInput   `json:"editorial,omitempty"`
+	Search     []SEOSearchSummary   `json:"search_evidence,omitempty"`
+	Topic      *SEOTopicInput       `json:"topic_research,omitempty"`
 }
 
 type SEOWorkflowOutput struct {
@@ -301,8 +303,8 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
 	return err
 }
 
-func seedSEOWorkflow(ctx context.Context, tx *sql.Tx, site, task string, shared *Task, intent int64, paths []string, models map[string]SEOModelSnapshot) error {
-	master := workflowSystemStage("master", SEOMasterRole, "Understand the site goal and identify evidence needs", paths, 1, nil)
+func seedSEOWorkflow(ctx context.Context, tx *sql.Tx, site, task string, shared *Task, intent int64, paths []string, models map[string]SEOModelSnapshot, deps []string) error {
+	master := workflowSystemStage("master", SEOMasterRole, "Understand the site goal and identify evidence needs", paths, 1, deps)
 	if err := insertSEOWorkflowStage(ctx, tx, site, task, shared.ID, shared.ExplorationID, intent, "master", 1, 1, master, models[master.Role]); err != nil {
 		return err
 	}

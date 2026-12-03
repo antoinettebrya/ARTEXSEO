@@ -78,7 +78,7 @@ if len(sys.argv) > 4 and sys.argv[4] == "v3":
                          workflow + "/FollowUpUpdateAndRecovery/RecoveryChromium_412"})
 
 if len(sys.argv) > 4 and sys.argv[4] == "v3-media":
-    required = {"TestWordPressR603Media", "TestWordPressR603ImageWorkflow", "TestWordPressR604CreateRoutes"}
+    required = {"TestWordPressR603Media", "TestWordPressR603ImageWorkflow", "TestWordPressR604CreateRoutes", "TestWordPressR604TopicWorkflow"}
     required.update(f"TestWordPressR603Media/{case}" for case in (
         "ImportRecoveryAndReplay", "SecondAndReplacementAssets", "DraftPublishAndFeaturedCAS",
         "UpdateAndConditionalRestore",

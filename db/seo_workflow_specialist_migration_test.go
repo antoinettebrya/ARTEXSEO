@@ -5,6 +5,8 @@ import (
 	"io/fs"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 func TestSEOWorkflowSpecialistUpgradePreservesLegacyStage(t *testing.T) {
@@ -58,10 +60,6 @@ func TestSEOWorkflowSpecialistUpgradePreservesLegacyStage(t *testing.T) {
 		t.Fatal(err)
 	}
 	run(`UPDATE public.tools SET enabled=false WHERE key='seo_read_workflow_gsc'`)
-	id, shared, err := d.CreateSEOSharedTask(ctx, SEOTaskRequest{SiteID: site.ID, Goal: "Inspect the prior workflow", Kind: SEOWorkflowKind}, "workflow-upgrade")
-	if err != nil {
-		t.Fatal(err)
-	}
 	legacyModel, err := d.FreezeSEOModelBinding(ctx, SEOResearchRole, SEOModelBudget{
 		TaskTokens: 120000, StageTokens: 4096, MaxOutputTokens: 768, TimeoutSeconds: 60,
 	})
@@ -73,6 +71,45 @@ func TestSEOWorkflowSpecialistUpgradePreservesLegacyStage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
+	models, err := freezeSEOWorkflow(ctx, tx, d.LLMRetryPolicy(), []string{"/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed the historical admission directly. A current workflow would query
+	// the evidence preparation schema this upgrade fixture deliberately lacks.
+	const goal = "Inspect the prior workflow"
+	shared, err := createTaskTx(tx, "SEO workflow", goal, TaskDomainSEO, TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := uuid.NewString()
+	var intent int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO public.exploration_nodes
+(exploration_id,kind,payload,priority,state,origin) VALUES($1,'intent','{"summary":"Inspect"}',0,'open','system') RETURNING id`,
+		shared.ExplorationID).Scan(&intent); err != nil {
+		t.Fatal(err)
+	}
+	frozen, err := json.Marshal(models)
+	if err != nil {
+		t.Fatal(err)
+	}
+	master, err := json.Marshal(models[SEOMasterRole])
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := json.Marshal(SEOTaskDetails{Goal: goal, Scope: SEOTaskScope{Origin: site.Origin, Paths: []string{"/"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO seo.tasks(id,site_id,site_profile_version,kind,state,revision,created_at,updated_at,
+ record,shared_task_id,shared_intent_id,idempotency_key,request_hash,model_snapshot,workflow_models,workflow_revision)
+VALUES($1,$2,1,'workflow','queued',1,now(),now(),$3,$4,$5,'workflow-upgrade',$6,$7,$8,1)`,
+		id, site.ID, record, shared.ID, intent, seoDigest(record), master, frozen); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedSEOWorkflow(ctx, tx, site.ID, id, shared, intent, []string{"/"}, models, nil); err != nil {
+		t.Fatal(err)
+	}
 	legacy := SEOWorkflowStageSpec{Key: "g1-legacy", Role: SEOResearchRole, Purpose: "Read evidence",
 		Acceptance: "Cite evidence", Paths: []string{"/"}, DependsOn: []string{"plan-1"}, Priority: 5, TokenBudget: 4096}
 	if err := insertSEOWorkflowStage(ctx, tx, site.ID, id, shared.ID, shared.ExplorationID, 0, "specialist", 1, 1, legacy, legacyModel); err != nil {

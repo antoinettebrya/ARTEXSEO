@@ -69,6 +69,10 @@ JOIN seo.sites site ON site.id=s.site_id AND site.status='active'
 JOIN seo.tasks source ON (source.site_id,source.id)=(op.site_id,op.task_id)
 LEFT JOIN public.tasks source_task ON source_task.id=source.shared_task_id
 LEFT JOIN seo.release_monitor_replans next ON (next.site_id,next.operation_id)=(s.site_id,s.operation_id)
+CROSS JOIN LATERAL (
+ SELECT COALESCE((SELECT enabled FROM seo.search_source_versions c
+    WHERE c.site_id=s.site_id AND c.source='gsc' ORDER BY c.revision DESC LIMIT 1),false) AS search_enabled
+) search
 LEFT JOIN LATERAL (
  SELECT r.revision, task.status IS DISTINCT FROM 'done' OR task.paused OR
         task.deleted_at IS NOT NULL OR task.archived_at IS NOT NULL AS stopped
@@ -78,7 +82,8 @@ LEFT JOIN LATERAL (
  ORDER BY r.revision DESC LIMIT 1
 ) run ON true
 LEFT JOIN LATERAL (
- SELECT o.revision,o.replan_ready,o.observed_at>statement_timestamp()-INTERVAL '48 hours' AS fresh
+ SELECT o.revision,o.replan_ready,o.observed_at,o.record->>'search_data_status' AS data_status,
+        o.observed_at>statement_timestamp()-INTERVAL '48 hours' AS fresh
  FROM seo.release_monitor_observations o
  WHERE (o.site_id,o.operation_id,o.hours_after)=(s.site_id,s.operation_id,s.hours_after)
  ORDER BY o.revision DESC LIMIT 1
@@ -90,8 +95,13 @@ LEFT JOIN LATERAL (
  AND a.replan ORDER BY a.attempt DESC LIMIT 1
 ) wait ON true
 CROSS JOIN LATERAL (
- SELECT obs.fresh IS TRUE AS replan, CASE
+ SELECT obs.replan_ready IS TRUE AND obs.fresh IS TRUE AS replan, CASE
  WHEN obs.revision IS NULL AND run.revision IS NULL THEN 1
+ WHEN search.search_enabled AND s.hours_after>=168 AND obs.data_status='data_not_ready'
+      AND obs.revision<6 AND obs.observed_at<=statement_timestamp()-INTERVAL '8 hours'
+      AND run.revision=obs.revision AND run.stopped IS NOT TRUE AND source_task.status='done'
+      AND NOT source_task.paused AND source_task.deleted_at IS NULL AND source_task.archived_at IS NULL
+ THEN obs.revision+1
  WHEN obs.replan_ready AND next.task_id IS NULL AND COALESCE(run.revision,0)<=obs.revision
      AND run.stopped IS NOT TRUE AND source_task.status='done'
      AND NOT source_task.paused AND source_task.deleted_at IS NULL AND source_task.archived_at IS NULL
@@ -111,6 +121,7 @@ LEFT JOIN LATERAL (
  ORDER BY recorded.attempt DESC LIMIT 1
 ) retry ON true
 WHERE s.due_at<=statement_timestamp() AND candidate.revision IS NOT NULL
+ AND (NOT search.search_enabled OR s.hours_after<168 OR s.due_at+INTERVAL '4 days'<=statement_timestamp())
  AND (retry.attempt IS NULL OR retry.next_attempt_at<=statement_timestamp())`
 
 func (d *DB) PendingReleaseMonitoring(ctx context.Context) ([]SEOReleaseMonitorSchedule, error) {
@@ -169,7 +180,7 @@ func (d *DB) CreateReleaseMonitorTask(ctx context.Context, s SEOReleaseMonitorSc
 		request.Goal = "Research a sustained decline in the page's recorded search impressions and clicks. Use verified evidence to propose and review a body-only update."
 		request.Content = &SEOContentRequest{Mode: "update", TargetPath: s.Path}
 	}
-	_, task, err := d.createSEOSharedTask(ctx, request, key, "", "", &s, nil)
+	_, task, err := d.createSEOSharedTask(ctx, request, key, "", "", &s, nil, nil, nil)
 	return task, err
 }
 
@@ -195,6 +206,17 @@ func verifySEOMonitorAdmission(ctx context.Context, q *sql.Tx, s *SEOReleaseMoni
 	}
 	if !s.Replan && s.Revision == 1 {
 		return nil
+	}
+	if !s.Replan {
+		var recoveringSearch bool
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seo.release_monitor_observations
+WHERE (site_id,operation_id,hours_after,revision)=($1,$2,$3,$4) AND record->>'search_data_status'='data_not_ready')`,
+			s.Site, s.Operation, s.Hours, s.Revision-1).Scan(&recoveringSearch); err != nil {
+			return err
+		}
+		if recoveringSearch {
+			return nil
+		}
 	}
 
 	p, err := x.ReleasePolicy()

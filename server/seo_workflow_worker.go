@@ -24,6 +24,9 @@ const workflowFindingsPrompt = `Return {"summary":"","observations":[{"path":"/"
 const workflowSpecialistRolesPrompt = "Research reports evidence and research gaps. Keyword classifies captured queries. Technical diagnoses recorded SEO signals. Content returns editorial briefs. On-page advises on title, description or H1. Internal Link recommends edges between approved captured paths. Image specifies requirements and alt text. WordPress reviews the recorded Bridge connection and object versions."
 
 func workflowSystemPrompt(stage db.SEOClaimedWorkflowStage) []string {
+	if db.IsSEOTopicStage(stage.Type) {
+		return topicSystemPrompt(stage)
+	}
 	if db.IsSEOEditorialContract(stage.Definition.ContractVersion) {
 		return editorialSystemPrompt(stage.Type, stage.Definition.ContractVersion)
 	}
@@ -111,13 +114,16 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 		return db.SEOWorkflowOutput{}, err
 	}
 	failure := func(code string) (db.SEOWorkflowOutput, error) { return db.SEOWorkflowOutput{Error: code}, nil }
-	if stage.Type == db.SEOReleaseStage || stage.Type == db.SEOMonitorStage || stage.Type == db.SEOImageStage {
+	if stage.Type == db.SEOReleaseStage || stage.Type == db.SEOMonitorStage || stage.Type == db.SEOImageStage || stage.Type == db.SEOSearchStage {
 		if e.seoHostStage == nil {
 			return failure("host_stage_unavailable")
 		}
 		timeout := 90 * time.Second
 		if stage.Type == db.SEOImageStage || stage.Type == db.SEOReleaseStage && stage.Content.HasImagePlan() {
 			timeout = 12 * time.Minute
+		}
+		if stage.Type == db.SEOSearchStage {
+			timeout = 8 * time.Minute
 		}
 		deadline := time.Now().Add(timeout)
 		if taskDeadline := e.taskDeadline(t); taskDeadline > 0 {
@@ -137,6 +143,7 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 		return failure("invalid_workflow_snapshot")
 	}
 	if version := stage.Definition.ContractVersion; version != 0 && version != db.SEOSpecialistContractVersion &&
+		!(version == db.SEOTopicContractVersion && db.IsSEOTopicStage(stage.Type)) &&
 		(!db.IsSEOEditorialContract(version) || stage.Content == nil) {
 		return failure("invalid_workflow_snapshot")
 	}
@@ -159,6 +166,9 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 			return failure("registry_unavailable")
 		}
 		if errors.Is(err, db.ErrSEOContentSource) || errors.Is(err, db.ErrSEOAutonomousConflict) {
+			return failure(err.Error())
+		}
+		if errors.Is(err, db.ErrSEOTopicEvidence) || errors.Is(err, db.ErrSEOTopicScope) {
 			return failure(err.Error())
 		}
 		if err != nil {
@@ -231,6 +241,8 @@ func (e *Engine) executeSEOWorkflowStage(ctx context.Context, t *Task, shared, i
 		case errors.Is(decorated.beginErr, db.ErrSEOWorkflowBudget):
 			return failure("task_budget_exhausted")
 		case errors.Is(decorated.beginErr, db.ErrSEOAutonomousPolicy), errors.Is(decorated.beginErr, db.ErrSEOAutonomousQuota):
+			return failure(decorated.beginErr.Error())
+		case errors.Is(decorated.beginErr, db.ErrSEOTopicEvidence), errors.Is(decorated.beginErr, db.ErrSEOTopicScope):
 			return failure(decorated.beginErr.Error())
 		case decorated.beginErr != nil:
 			return db.SEOWorkflowOutput{}, decorated.beginErr

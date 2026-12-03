@@ -82,6 +82,7 @@ type Server struct {
 	allowLoopbackModels   bool
 	modelLookupIP         func(ctx context.Context, host string) ([]netip.Addr, error)
 	seoWordPressTransport http.RoundTripper // isolated integration tests
+	seoSearchClients      seoSearchClients  // isolated provider connections
 	modelDialContext      func(ctx context.Context, network, addr string) (net.Conn, error)
 	modelRootCAs          *x509.CertPool
 

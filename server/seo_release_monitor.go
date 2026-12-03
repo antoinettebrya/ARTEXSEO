@@ -84,7 +84,8 @@ func (s *Server) runSEOReleaseMonitor(ctx context.Context, stage db.SEOClaimedWo
 	}
 	var original *db.SEOOriginalContent
 	if op != nil && op.Summary.Status == "verified" && op.Summary.Receipt != nil && op.Summary.Observed != nil &&
-		tx.Site.Status == "active" && slices.Contains(tx.Site.Paths, schedule.Path) {
+		tx.Site.Status == "active" && (slices.Contains(tx.Site.Paths, schedule.Path) ||
+		op.Command.Grant.Admission != "" && op.Command.Path == schedule.Path) {
 		original, err = s.collectSEOReleaseMonitor(ctx, tx, stage, op, &record)
 		if err != nil {
 			return db.SEOWorkflowOutput{}, err
@@ -189,9 +190,23 @@ func (s *Server) collectSEOReleaseMonitor(ctx context.Context, tx *db.SEOBridgeT
 	scope := db.SEOTaskScope{Origin: tx.Site.Origin, Paths: []string{record.Path}}
 	pg := s.m.pg
 	record.Sources = map[string]json.RawMessage{}
-	if evidence, err := pg.ReleaseSearchWindows(ctx, tx.Site.ID, target, op.Summary.Observed.At, record.At); err == nil && len(evidence) > 0 {
+	frozen, err := pg.FrozenSEOSearchEvidence(ctx, stage.SiteID, stage.TaskID)
+	if err != nil {
+		return nil, err
+	}
+	windows := db.FrozenSearchWindows(frozen, target)
+	expected := 0
+	for _, item := range frozen {
+		if item.Source == "gsc" {
+			expected++
+		}
+	}
+	if expected == 0 {
+		windows, _ = pg.ReleaseSearchWindows(ctx, tx.Site.ID, target, op.Summary.Observed.At, record.At)
+	}
+	if evidence := windows; len(evidence) > 0 {
 		record.Sources["search_console_windows"], _ = json.Marshal(evidence)
-		fresh := true
+		fresh := expected == 0 || len(evidence) == expected
 		if record.Revision > 1 {
 			previous := record.SEOReleaseMonitorSchedule
 			previous.Revision--
@@ -199,21 +214,26 @@ func (s *Server) collectSEOReleaseMonitor(ctx context.Context, tx *db.SEOBridgeT
 			if err != nil {
 				return nil, err
 			}
-			fresh = prior != nil && evidence[0].Captured.After(prior.At)
+			fresh = fresh && prior != nil && (prior.DataStatus == "data_not_ready" ||
+				slices.ContainsFunc(evidence, func(w db.SEOReleaseSearchWindow) bool { return w.Captured.After(prior.At) }))
 		}
 		if fresh {
 			record.DataStatus = "available"
 			record.ReplanReady = record.Hours >= 168 && public.Canonical == target && sustainedSEODecline(evidence)
 		}
 	}
-	if evidence, err := pg.SEOWorkflowSearchConsole(ctx, tx.Site.ID, scope, record.At); err == nil {
-		record.Sources["search_console_queries"] = evidence
-	}
-	if evidence, err := pg.SEOWorkflowSERP(ctx, tx.Site.ID, stage.SiteProfileVersion, scope, record.At); err == nil {
-		record.Sources["dataforseo_serp"] = evidence
-	}
-	if evidence, err := pg.SEOWorkflowKeywordMetrics(ctx, tx.Site.ID, stage.SiteProfileVersion, scope, record.At); err == nil {
-		record.Sources["dataforseo_keywords"] = evidence
+	if len(frozen) > 0 {
+		record.Sources["frozen_search_evidence"], _ = json.Marshal(db.SummarizeSEOSearchEvidence(frozen, scope, 7000))
+	} else {
+		if evidence, err := pg.SEOWorkflowSearchConsole(ctx, tx.Site.ID, scope, record.At); err == nil {
+			record.Sources["search_console_queries"] = evidence
+		}
+		if evidence, err := pg.SEOWorkflowSERP(ctx, tx.Site.ID, stage.SiteProfileVersion, scope, record.At); err == nil {
+			record.Sources["dataforseo_serp"] = evidence
+		}
+		if evidence, err := pg.SEOWorkflowKeywordMetrics(ctx, tx.Site.ID, stage.SiteProfileVersion, scope, record.At); err == nil {
+			record.Sources["dataforseo_keywords"] = evidence
+		}
 	}
 	if evidence, err := pg.SEOWorkflowLinks(ctx, tx.Site.ID, scope, record.At); err == nil {
 		record.Sources["captured_internal_links"] = evidence

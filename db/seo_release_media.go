@@ -26,12 +26,13 @@ func (x *SEOReleaseTx) MediaAsset(approved SEOApprovedImage) (SEOImageAsset, err
 func (x *SEOReleaseTx) checkMediaRelease(c SEOBridgeConnection, identity wordpress.ReleaseIdentity,
 	a *SEOAutonomousApproval, before wordpress.ReleaseObject, after wordpress.ReleaseFields,
 	body *wordpress.ReleaseBody, media *wordpress.ReleaseMedia) error {
-	if a.ImageManifest == nil || a.ImageManifestHash != media.Manifest || identity.Media != wordpress.MediaContract ||
+	if a.ImageManifest == nil || a.ImageManifest.Admission != x.run.TopicAdmission ||
+		a.ImageManifestHash != media.Manifest || identity.Media != wordpress.MediaContract ||
 		body == nil || body.Contract != wordpress.MediaBodyContract || body.Source != wordpress.Hash([]byte(before.Fields.Content)) ||
 		after.FeaturedMedia == nil || before.ID > 0 && before.Fields.FeaturedMedia == nil {
 		return ErrSEOReleaseAuthority
 	}
-	rows, err := readSEOImportedMediaIDs(x.ctx, x.q, c, a.TaskID, a.ID)
+	rows, err := readSEOImportedMediaIDs(x.ctx, x.q, c, a.TaskID, a.ID, x.run.TopicAdmission)
 	if err != nil {
 		return err
 	}
@@ -42,6 +43,9 @@ func (x *SEOReleaseTx) checkMediaRelease(c SEOBridgeConnection, identity wordpre
 }
 
 func (x *SEOReleaseTx) ImportedMedia(cmd wordpress.MediaCommand, raw []byte) (*wordpress.MediaReceipt, error) {
+	if !x.mediaTarget(cmd) {
+		return nil, ErrSEOAutonomousConflict
+	}
 	var saved []byte
 	err := x.q.QueryRowContext(x.ctx, `SELECT record FROM seo.image_media_receipts
 WHERE (site_id,task_id,approval_id,asset_id,operation_id,connection_id,connection_revision)=($1,$2,$3,$4,$5,$6,$7)`,
@@ -63,7 +67,7 @@ WHERE (site_id,task_id,approval_id,asset_id,operation_id,connection_id,connectio
 }
 
 func (x *SEOReleaseTx) RememberImportedMedia(cmd wordpress.MediaCommand, raw []byte, receipt wordpress.MediaReceipt) error {
-	if cmd.Site != x.run.SiteID || cmd.Task != x.run.TaskID || cmd.Path != x.run.TargetPath || !receipt.Matches(cmd, raw) {
+	if !x.mediaTarget(cmd) || !receipt.Matches(cmd, raw) {
 		return ErrSEOAutonomousConflict
 	}
 	record, err := json.Marshal(receipt)
@@ -87,6 +91,10 @@ ON CONFLICT (site_id,task_id,asset_id) DO NOTHING`,
 	return nil
 }
 
+func (x *SEOReleaseTx) mediaTarget(cmd wordpress.MediaCommand) bool {
+	return cmd.Site == x.run.SiteID && cmd.Task == x.run.TaskID && cmd.Path == x.run.TargetPath && cmd.Admission == x.run.TopicAdmission
+}
+
 func (x *SEOBridgeTx) ProposalImagePreview(proposal, asset string) (SEOImageAsset, error) {
 	run, err := readSEOContentRun(x.ctx, x.q, x.Site.ID, proposal)
 	if err != nil {
@@ -95,10 +103,11 @@ func (x *SEOBridgeTx) ProposalImagePreview(proposal, asset string) (SEOImageAsse
 	return ReadSEOImageAsset(x.ctx, x.q, run.SiteID, run.TaskID, asset)
 }
 
-func readSEOImportedMediaIDs(ctx context.Context, q *sql.Tx, c SEOBridgeConnection, task, approval string) ([]string, error) {
+func readSEOImportedMediaIDs(ctx context.Context, q *sql.Tx, c SEOBridgeConnection, task, approval, admission string) ([]string, error) {
 	rows, err := q.QueryContext(ctx, `SELECT operation_id FROM seo.image_media_receipts
-WHERE (site_id,task_id,approval_id,connection_id,connection_revision)=($1,$2,$3,$4,$5) ORDER BY operation_id`,
-		c.Site, task, approval, c.ID, c.Revision)
+WHERE (site_id,task_id,approval_id,connection_id,connection_revision)=($1,$2,$3,$4,$5)
+  AND COALESCE(record->>'topic_admission_id','')=$6 ORDER BY operation_id`,
+		c.Site, task, approval, c.ID, c.Revision, admission)
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +146,7 @@ WHERE (site_id,task_id,approval_id,connection_id,connection_revision)=($1,$2,$3,
 		if err := json.Unmarshal(raw, &receipt); err != nil {
 			return nil, err
 		}
-		if receipt.Manifest != media.Manifest || receipt.Path != op.Command.Path || receipt.Remote != g.Remote {
+		if receipt.Manifest != media.Manifest || receipt.Path != op.Command.Path || receipt.Remote != g.Remote || receipt.Admission != g.Admission {
 			return nil, ErrSEOAutonomousConflict
 		}
 		result = append(result, receipt)
