@@ -155,7 +155,8 @@ VALUES($1,$2,'gsc',1,'search_analytics',$3,'ready',
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &SEOPageUpdateAdmission{Site: f.site, Path: path, Reasons: []string{"search_clicks_declined"}, Evidence: evidence}
+	r := &SEOPageUpdateAdmission{Site: f.site, Connection: uuid.NewString(), Remote: uuid.NewString(), Kind: "page", ObjectID: 1, Path: path,
+		Reasons: []string{seoPageSearchDecline}, Evidence: evidence}
 	p := &SEOPageOperationPolicy{Settings: SEOPageOperationSettings{EvidenceMaxHours: 24}}
 	check := func() error {
 		t.Helper()

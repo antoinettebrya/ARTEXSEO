@@ -222,6 +222,9 @@ func (x *SEOBridgeTx) SaveSearchSource(owner SEOBridgeMember, source string, cha
 (site_id,source,revision,owner_id,membership_revision,enabled,interval_hours,settings,auth_scope,credential)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULLIF($10,''))`,
 		x.Site.ID, source, revision+1, owner.ID, owner.Revision, change.Enabled, change.IntervalHours, body, account, sealed)
+	if err == nil && source == "gsc" {
+		err = x.closeSEOPageSearchObservations("search_property_changed", "NOT $3::boolean OR o.property<>$4", change.Enabled, p.Property)
+	}
 	return err
 }
 

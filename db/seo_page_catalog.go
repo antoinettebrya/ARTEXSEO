@@ -139,6 +139,9 @@ VALUES($1,$2,$3,$4,$5)`, p.Site, p.Revision, p.Owner, p.MembershipRevision, raw)
 	if err != nil {
 		return nil, err
 	}
+	if err := x.closeSEOPageSearchObservations("page_policy_changed", "o.policy_revision<>$3", p.Revision); err != nil {
+		return nil, err
+	}
 	// A new inclusion policy re-evaluates current assets and restarts the
 	// inventory from its original full scan boundary.
 	_, err = x.q.ExecContext(x.ctx, `UPDATE seo.page_catalog_cycles SET cursor=NULL,next_at=clock_timestamp(),watermark='',scanned=0,cycle=cycle+1

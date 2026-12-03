@@ -143,7 +143,8 @@ func prepareSEOPageUpdate(ctx context.Context, tx *sql.Tx, profile SEOSiteProfil
 		Fields: slices.Clone(p.Settings.Fields), Timezone: p.Settings.Timezone}
 	var managed, title string
 	var reasons []byte
-	err = tx.QueryRowContext(ctx, `SELECT a.author_id,a.managed_source,c.revision,c.remote_identity,o.evidence_version,to_jsonb(o.reasons),obs.evidence,a.title
+	err = tx.QueryRowContext(ctx, `SELECT a.author_id,a.managed_source,c.revision,c.remote_identity,o.evidence_version,to_jsonb(o.reasons),
+CASE WHEN 'search_clicks_declined'=ANY(o.reasons) THEN obs.evidence ELSE obs.evidence - 'search_archives' END,a.title
 FROM seo.page_assets a
 JOIN seo.cms_connections c ON (c.site_id,c.id)=(a.site_id,a.connection_id) AND c.is_current AND c.status='verified' AND c.bridge_v2
 `+latestSEOPageOpportunity+`

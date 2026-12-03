@@ -623,21 +623,31 @@ func (x *SEOBridgeTx) rememberManagedReleaseObject(c SEOBridgeConnection, op *SE
 		!wordpress.ValidHash(object.Version) || object.Fields.Status != "publish" {
 		return ErrSEOBridgeState
 	}
-	var author int64
-	err := x.q.QueryRowContext(x.ctx, `SELECT (record->>'author_id')::bigint FROM seo.page_update_admissions
+	var raw []byte
+	err := x.q.QueryRowContext(x.ctx, `SELECT record FROM seo.page_update_admissions
 WHERE (site_id,id,connection_id,object_type,object_id,task_id)=($1,$2,$3,$4,$5,$6)`,
-		g.Site, g.PageAdmission, g.Connection, g.ObjectType, g.ObjectID, g.Task).Scan(&author)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && author != object.Author {
+		g.Site, g.PageAdmission, g.Connection, g.ObjectType, g.ObjectID, g.Task).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSEOBridgeState
 	}
 	if err != nil {
 		return err
+	}
+	var admission SEOPageUpdateAdmission
+	if err := json.Unmarshal(raw, &admission); err != nil {
+		return err
+	}
+	if admission.AuthorID != object.Author {
+		return ErrSEOBridgeState
 	}
 	modified, err := time.Parse("2006-01-02T15:04:05", object.Modified)
 	if err != nil {
 		return ErrSEOBridgeState
 	}
 	if err := x.rememberReleaseObject(c, op.Command.Path, object, &g); err != nil {
+		return err
+	}
+	if err := x.rememberSEOPageSearchObservation(op, object, modified, admission); err != nil {
 		return err
 	}
 	result := "verified_update"
@@ -652,7 +662,7 @@ SET remote_version=$5,remote_modified_at=$6,title=$7,result=$8,failure=''
 WHERE (a.site_id,a.connection_id,a.object_type,a.object_id)=($1,$2,$3,$4)
  AND a.path=$9 AND a.remote_version=$10 AND a.author_id=$11`,
 		c.Site, c.ID, object.Kind, object.ID, object.Version, modified, object.Fields.Title,
-		result, op.Command.Path, g.ObjectVersion, author)
+		result, op.Command.Path, g.ObjectVersion, admission.AuthorID)
 	if err != nil {
 		return err
 	}

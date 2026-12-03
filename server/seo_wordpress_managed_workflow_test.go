@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strconv"
@@ -16,8 +17,10 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/searchsync"
 	"github.com/Autumn-27/artex/internal/wordpress"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/google/uuid"
 )
 
 func TestWordPressR604ManagedWorkflow(t *testing.T) {
@@ -25,20 +28,23 @@ func TestWordPressR604ManagedWorkflow(t *testing.T) {
 		t.Skip("requires the isolated managed WordPress fixture")
 	}
 	t.Run("NestedPageTwoUpdatesAndUnchanged", func(t *testing.T) {
-		runWordPressManagedWorkflowFixture(t, "/services/managed-workflow/", "managed-workflow", true, 3)
+		runWordPressManagedWorkflowFixture(t, "/services/managed-workflow/", "managed-workflow", true, 3, false)
 	})
 	t.Run("OrdinaryPage", func(t *testing.T) {
-		runWordPressManagedWorkflowFixture(t, "/managed-ordinary-page/", "managed-ordinary-page", false, 1)
+		runWordPressManagedWorkflowFixture(t, "/managed-ordinary-page/", "managed-ordinary-page", false, 1, false)
 	})
 	t.Run("StaticHomepage", func(t *testing.T) {
-		runWordPressManagedWorkflowFixture(t, "/", "managed-static-home", false, 1)
+		runWordPressManagedWorkflowFixture(t, "/", "managed-static-home", false, 1, false)
 	})
 	t.Run("UnresolvedNoOpDoesNotReadmit", func(t *testing.T) {
-		runWordPressManagedWorkflowFixture(t, "/managed-unresolved-page/", "managed-unresolved-page", false, 0)
+		runWordPressManagedWorkflowFixture(t, "/managed-unresolved-page/", "managed-unresolved-page", false, 0, false)
+	})
+	t.Run("GSCObservationGatesSearchOnly", func(t *testing.T) {
+		runWordPressManagedWorkflowFixture(t, "/managed-search-observation/", "managed-search-observation", false, 0, true)
 	})
 }
 
-func runWordPressManagedWorkflowFixture(t *testing.T, target, slug string, nested bool, rounds int) {
+func runWordPressManagedWorkflowFixture(t *testing.T, target, slug string, nested bool, rounds int, searchObservation bool) {
 	t.Helper()
 	ctx := t.Context()
 	wp := newWPFixture(t)
@@ -49,7 +55,8 @@ func runWordPressManagedWorkflowFixture(t *testing.T, target, slug string, neste
 			"--post_name=managed-link-guide", "--post_title=服务说明指南", "--post_content="+guideBody, "--porcelain")
 		defer wpFixtureCLI(t, "post", "update", guideID, "--post_status=draft")
 	}
-	rawID := wpFixtureCLI(t, "eval", "$slug = "+strconv.Quote(slug)+"; $nested = "+strconv.FormatBool(nested)+";"+`
+	rawID := wpFixtureCLI(t, "eval", "$slug = "+strconv.Quote(slug)+"; $nested = "+strconv.FormatBool(nested)+
+		"; $search_observation = "+strconv.FormatBool(searchObservation)+";"+`
 $parent = get_page_by_path('services');
 $parent_id = !$nested ? 0 : ($parent ? $parent->ID : wp_insert_post(array('post_type'=>'page','post_name'=>'services',
     'post_title'=>'Services','post_status'=>'publish','post_author'=>1)));
@@ -82,6 +89,10 @@ if ($nested) {
 $body .= "\n\n<!-- wp:image {\"id\":" . $attachment . ",\"sizeSlug\":\"full\"} -->\n" .
     '<figure class="wp-block-image size-full"><img src="' . esc_url($image['url']) . '" class="wp-image-' .
     $attachment . '"/><figcaption class="wp-element-caption">原图注</figcaption></figure>' . "\n<!-- /wp:image -->";
+if ($search_observation) {
+    $body = str_replace(array('wp:heading {"level":3}', '<h3 ', '</h3>', '<img src='),
+        array('wp:heading', '<h2 ', '</h2>', '<img alt="原说明" src='), $body);
+}
 echo wp_insert_post(array('post_type'=>'page','post_name'=>$slug,'post_title'=>'服务说明','post_content'=>$body,
     'post_status'=>'publish','post_author'=>1,'post_parent'=>$parent_id), true);
 `)
@@ -148,7 +159,44 @@ echo wp_insert_post(array('post_type'=>'page','post_name'=>$slug,'post_title'=>'
 	f.call(http.MethodPut, "/api/seo/v1/sites/"+site.ID+"/page-catalog/policy", config, "", http.StatusOK)
 
 	var writerCalls, reviewerCalls, finalCalls atomic.Int32
-	f.s.engine.seoPlanProvider = managedWorkflowFixtureModel(t, target, rounds == 0, &writerCalls, &reviewerCalls, &finalCalls)
+	f.s.engine.seoPlanProvider = managedWorkflowFixtureModel(t, target, rounds == 0 && !searchObservation, searchObservation, &writerCalls, &reviewerCalls, &finalCalls)
+	if searchObservation {
+		gsc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/oauth":
+				fmt.Fprint(w, `{"access_token":"isolated","token_type":"Bearer"}`)
+			case r.Method == http.MethodGet:
+				fmt.Fprintf(w, `{"siteUrl":%q,"permissionLevel":"siteFullUser"}`, site.Origin+"/")
+			default:
+				var query struct {
+					StartDate  string   `json:"startDate"`
+					EndDate    string   `json:"endDate"`
+					Dimensions []string `json:"dimensions"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&query); err != nil {
+					http.Error(w, "invalid isolated GSC request", http.StatusBadRequest)
+					return
+				}
+				if !slices.Equal(query.Dimensions, []string{"date"}) {
+					fmt.Fprint(w, `{"responseAggregationType":"byPage","rows":[]}`)
+					return
+				}
+				start, startErr := time.Parse(time.DateOnly, query.StartDate)
+				end, endErr := time.Parse(time.DateOnly, query.EndDate)
+				if startErr != nil || endErr != nil {
+					http.Error(w, "invalid isolated GSC window", http.StatusBadRequest)
+					return
+				}
+				var rows []map[string][]string
+				for day := start; !day.After(end); day = day.AddDate(0, 0, 1) {
+					rows = append(rows, map[string][]string{"keys": {day.Format(time.DateOnly)}})
+				}
+				json.NewEncoder(w).Encode(map[string]any{"responseAggregationType": "byProperty", "rows": rows})
+			}
+		}))
+		t.Cleanup(gsc.Close)
+		f.s.seoSearchClients.GSC = searchsync.HTTPOptions{BaseURL: gsc.URL, TokenURL: gsc.URL + "/oauth", Client: gsc.Client()}
+	}
 	scheduleCtx, cancel := context.WithCancel(ctx)
 	scheduler := newScheduler(f.s)
 	scheduler.tick = 150 * time.Millisecond
@@ -175,6 +223,10 @@ FROM seo.page_assets WHERE (site_id,object_type,object_id)=($1,'page',$2)`, site
 		}
 	}()
 
+	if searchObservation {
+		verifyManagedWorkflowSearchObservation(t, f, scope, target, objectID, &writerCalls, &reviewerCalls, &finalCalls)
+		return
+	}
 	var previousVersion string
 	for round := 1; round <= max(rounds, 2); round++ {
 		if (rounds == 1 && round > 1) || (rounds == 3 && round > 3) {
@@ -306,7 +358,147 @@ WHERE (site_id,object_type,object_id,opportunity_revision)=($1,'page',$2,$3)`, s
 	}
 }
 
-func managedWorkflowFixtureModel(t *testing.T, target string, noOp bool, writers, reviewers, finals *atomic.Int32) seoPlanProvider {
+func verifyManagedWorkflowSearchObservation(t *testing.T, f *seoImageWorkflowTest, scope *wpReleaseFixtureTransport,
+	target string, object int64, writers, reviewers, finals *atomic.Int32) {
+	t.Helper()
+	ctx, site := t.Context(), f.site
+	var catalogTask string
+	waitSEOAcceptanceFor(t, 35*time.Second, "clean target enters the page catalog", func() bool {
+		err := f.pg.QueryRowContext(ctx, `SELECT task_id FROM seo.page_check_observations
+WHERE site_id=$1 AND object_type='page' AND object_id=$2 AND result='unchanged' LIMIT 1`, site.ID, object).Scan(&catalogTask)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal(err)
+		}
+		return err == nil
+	})
+	property := site.Origin + "/"
+	f.call(http.MethodPut, f.autonomous()+"/search-sources/gsc", db.SEOSearchSourceChange{
+		Enabled: true, IntervalHours: 24, Settings: db.SEOSearchSettings{Property: property},
+		Credentials: &db.SEOSearchCredentials{ClientID: "isolated", ClientSecret: "isolated", RefreshToken: "isolated"},
+	}, "", http.StatusOK)
+	// Seed validated archives with the requested comparative windows. Any
+	// provider request for another window stays with the loopback fixture.
+	publishWindows := func(currentStart time.Time) (current string) {
+		t.Helper()
+		tx, err := f.pg.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		exec := func(query string, args ...any) {
+			t.Helper()
+			if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, window := range []struct {
+			start  time.Time
+			clicks int
+		}{{currentStart.AddDate(0, 0, -7), 10}, {currentStart, 2}} {
+			from, through := window.start.Format(time.DateOnly), window.start.AddDate(0, 0, 6).Format(time.DateOnly)
+			id := uuid.NewString()
+			exec(`INSERT INTO seo.search_sync_attempts(id,site_id,task_id,source,revision,kind,fingerprint,claim_hash,requested,state,finished_at)
+VALUES($1,$2,$3,'gsc',1,'search_analytics',$4,'isolated','{}','ready',clock_timestamp())`, id, site.ID, catalogTask, from)
+			exec(`INSERT INTO seo.search_archive_versions(id,site_id,source,revision,kind,fingerprint,status,requested,version)
+VALUES($1,$2,'gsc',1,'search_analytics',$3,'ready',
+ jsonb_build_object('paths',jsonb_build_array($4::text),'start_date',$3::text,'end_date',$5::text),
+ jsonb_build_object('complete',true,'property',$6::text,'url_aggregation','byPage','url_rows',
+  (SELECT jsonb_agg(jsonb_build_object('page',$7::text,'day',($3::date+d)::text,'clicks',$8::int,'impressions',30))
+   FROM generate_series(0,6) d)))`, id, site.ID, from, target, through, property, site.Origin+target, window.clicks)
+			current = id
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		return current
+	}
+
+	check := func(status string, count, admissions int) {
+		t.Helper()
+		var previous int
+		if err := f.pg.QueryRowContext(ctx, `SELECT count(*) FROM seo.page_check_observations
+WHERE (site_id,object_type,object_id)=($1,'page',$2)`, site.ID, object).Scan(&previous); err != nil {
+			t.Fatal(err)
+		}
+		f.exec(`UPDATE seo.page_assets SET next_due_at=clock_timestamp()
+WHERE (site_id,object_type,object_id)=($1,'page',$2)`, site.ID, object)
+		waitSEOAcceptanceFor(t, 45*time.Second, status, func() bool {
+			var latest string
+			var checks, completed int
+			err := f.pg.QueryRowContext(ctx, `SELECT a.result,
+ (SELECT count(*) FROM seo.page_check_observations c
+  WHERE (c.site_id,c.connection_id,c.object_type,c.object_id)=(a.site_id,a.connection_id,a.object_type,a.object_id)),
+ (SELECT count(*) FROM seo.page_update_admissions d JOIN seo.tasks t ON (t.site_id,t.id)=(d.site_id,d.task_id)
+  WHERE (d.site_id,d.connection_id,d.object_type,d.object_id)=(a.site_id,a.connection_id,a.object_type,a.object_id)
+    AND t.state='completed')
+FROM seo.page_assets a WHERE (a.site_id,a.object_type,a.object_id)=($1,'page',$2)`, site.ID, object).Scan(&latest, &checks, &completed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return latest == status && checks > previous && completed == admissions
+		})
+		var total int
+		if err := f.pg.QueryRowContext(ctx, `SELECT count(*) FROM seo.page_update_admissions
+WHERE (site_id,object_type,object_id)=($1,'page',$2)`, site.ID, object).Scan(&total); err != nil {
+			t.Fatal(err)
+		}
+		if total != admissions || writers.Load() != int32(count) || reviewers.Load() != int32(count) ||
+			finals.Load() != int32(count) || scope.posts.Load() != int32(count) {
+			t.Fatalf("admissions=%d writer=%d reviewer=%d final=%d WordPress POST=%d, want %d admissions and %d calls each",
+				total, writers.Load(), reviewers.Load(), finals.Load(), scope.posts.Load(), admissions, count)
+		}
+	}
+
+	oldStart := time.Now().UTC().AddDate(0, 0, -12)
+	oldArchive := publishWindows(oldStart)
+	check("optimization_outcome_pending", 1, 1)
+	check("optimization_outcome_pending", 1, 1)
+	check("optimization_outcome_pending", 1, 1)
+	newArchive := publishWindows(oldStart)
+	check("optimization_outcome_pending", 1, 1)
+	var originalOperation, compareFrom, checkedArchive string
+	err := f.pg.QueryRowContext(ctx, `SELECT o.operation_id, o.compare_from::text,
+ (SELECT evidence#>>'{search_archives,0,archive_id}' FROM seo.page_check_observations c
+  WHERE (c.site_id,c.connection_id,c.object_type,c.object_id)=(o.site_id,o.connection_id,o.object_type,o.object_id)
+  ORDER BY c.observed_at DESC LIMIT 1)
+FROM seo.page_search_observations o WHERE (site_id,object_type,object_id)=($1,'page',$2)
+ AND property=$3 AND windows#>>'{current,archive_id}'=$4`, site.ID, object, property, oldArchive).
+		Scan(&originalOperation, &compareFrom, &checkedArchive)
+	if err != nil || checkedArchive != newArchive || checkedArchive == oldArchive {
+		t.Fatalf("archive refresh did not preserve the release observation: archive=%q want %q %v", checkedArchive, newArchive, err)
+	}
+
+	wpFixtureCLI(t, "eval", "$id = "+strconv.FormatInt(object, 10)+";"+`
+sleep(1);
+$post = get_post($id);
+$content = str_replace(array('<!-- wp:heading -->', '<h2 ', '</h2>'),
+    array('<!-- wp:heading {"level":3} -->', '<h3 ', '</h3>'), $post->post_content);
+wp_update_post(array('ID'=>$id,'post_content'=>$content));
+`)
+	f.exec(`UPDATE seo.page_catalog_cycles SET next_at=clock_timestamp() WHERE site_id=$1`, site.ID)
+	check("issues_resolved", 2, 2)
+	var reasons []byte
+	if err := f.pg.QueryRowContext(ctx, `SELECT record->'reasons' FROM seo.page_update_admissions
+WHERE (site_id,object_type,object_id)=($1,'page',$2) ORDER BY created_at DESC LIMIT 1`, site.ID, object).Scan(&reasons); err != nil ||
+		string(reasons) != `["heading_level_gap"]` {
+		t.Fatalf("independent heading repair included waiting search evidence: %s %v", reasons, err)
+	}
+
+	// Model elapsed report days without changing the verified WordPress release or the observation.
+	next, err := time.Parse(time.DateOnly, compareFrom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishWindows(next.AddDate(0, 0, 7))
+	check("optimization_outcome_pending", 3, 3)
+	var resolutions int
+	if err := f.pg.QueryRowContext(ctx, `SELECT count(*) FROM seo.page_search_observation_resolutions
+WHERE (site_id,operation_id,status)=($1,$2,'reassessed_decline')`, site.ID, originalOperation).Scan(&resolutions); err != nil || resolutions != 1 {
+		t.Fatalf("post-publication window did not resolve the original observation: %d %v", resolutions, err)
+	}
+}
+
+func managedWorkflowFixtureModel(t *testing.T, target string, noOp, searchObservation bool, writers, reviewers, finals *atomic.Int32) seoPlanProvider {
 	t.Helper()
 	return func(_ db.SEOProfileRef, _ *db.LLMProfile) (llm.Provider, error) {
 		return seoWorkflowFixtureProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
@@ -360,7 +552,12 @@ func managedWorkflowFixtureModel(t *testing.T, target string, noOp bool, writers
 							break
 						}
 						switch {
-						case call == 1 && slot.Kind == "heading":
+						case searchObservation && call == 2 && slot.Kind == "heading" && slot.Level == 3:
+							update.Edits = append(update.Edits, wordpress.ManagedBodyEdit{ID: slot.ID, Level: 2})
+						case searchObservation && call != 2 && slot.Kind == "paragraph":
+							update.Edits = append(update.Edits, wordpress.ManagedBodyEdit{ID: slot.ID,
+								HTML: slot.HTML + fmt.Sprintf(" 可比较周期复核%d。", call)})
+						case !searchObservation && call == 1 && slot.Kind == "heading":
 							update.Edits = append(update.Edits, wordpress.ManagedBodyEdit{ID: slot.ID, Level: 2})
 						case call == 1 && slot.Kind == "image" && slot.Alt == nil:
 							alt := "服务范围示意图"

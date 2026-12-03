@@ -156,6 +156,9 @@ func (x *SEOBridgeTx) SaveConnection(profile wordpress.Profile, credential wordp
 			if _, err = x.q.ExecContext(x.ctx, `UPDATE seo.cms_connections SET is_current=false WHERE site_id=$1 AND id=$2`, c.Site, current.ID); err != nil {
 				return c, err
 			}
+			if err := x.closeSEOPageSearchObservations("object_identity_changed", "o.connection_id=$3", current.ID); err != nil {
+				return c, err
+			}
 		}
 	} else if c.Version2 && c.Profile.Identity.UserID != id.UserID {
 		// A different service user is a fresh authority and must not inherit

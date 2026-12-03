@@ -658,6 +658,11 @@ SELECT id,site_id,source,revision,kind,fingerprint,state,requested,$2 FROM seo.s
 WHERE id=$1`, call.ID, result.Version); err != nil {
 			return err
 		}
+		if item.Source == "gsc" && item.Kind == "search_analytics" && result.Status == "ready" {
+			if err := scheduleSEOPageSearchReassessment(ctx, tx, w.site, call.ID); err != nil {
+				return err
+			}
+		}
 	}
 	return tx.Commit()
 }

@@ -89,7 +89,8 @@ if len(sys.argv) > 4 and sys.argv[4] == "v3-media":
     ))
 
 if len(sys.argv) > 4 and sys.argv[4] == "v3-managed":
-    required = {"TestWordPressR604ManagedBridge", "TestWordPressR604ManagedWorkflow"}
+    required = {"TestWordPressR604ManagedBridge", "TestWordPressR604ManagedWorkflow",
+                "TestWordPressR604ManagedWorkflow/GSCObservationGatesSearchOnly"}
     required.update(f"TestWordPressR604ManagedBridge/{case}" for case in (
         "SignedKeysetInventory", "post", "page", "IncrementalInventory",
     ))

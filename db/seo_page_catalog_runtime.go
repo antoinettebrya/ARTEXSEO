@@ -380,6 +380,11 @@ WHERE (site_id,connection_id)=($1,$2)`, c.Site, c.ID, failure)
 				managed = "existing"
 			}
 		}
+		if err := x.closeSEOPageSearchObservations("object_identity_changed",
+			`o.connection_id=$3 AND ((o.object_type,o.object_id)=($4,$5) AND o.path<>$6
+			 OR o.path=$6 AND (o.object_type,o.object_id)<>($4,$5))`, c.ID, item.Kind, item.ID, item.Path); err != nil {
+			return err
+		}
 		_, err = x.q.ExecContext(x.ctx, `INSERT INTO seo.page_assets AS old
 (site_id,connection_id,object_type,object_id,path,url,title,author_id,remote_modified_at,remote_version,
  content_format,capability,catalog_cycle,managed_source)
@@ -440,6 +445,10 @@ func (x *SEOBridgeTx) finishSEOPageCheck(task string, work SEOPageCatalogWork, a
 	status, state, reason := result.Status, asset.State, result.Reason
 	if status == "missing" || status == "redirected" {
 		state = status
+		if err := x.closeSEOPageSearchObservations("object_identity_changed",
+			`(o.connection_id,o.object_type,o.object_id)=($3,$4,$5)`, c.ID, asset.Kind, asset.ID); err != nil {
+			return "", err
+		}
 	}
 	if reason == "wordpress_object_version_changed" || reason == "wordpress_object_identity_changed" {
 		_, err := x.q.ExecContext(x.ctx, `UPDATE seo.page_catalog_cycles
@@ -481,8 +490,15 @@ WHERE (site_id,connection_id)=($1,$2)`, c.Site, c.ID)
 		if len(gsc) > 0 {
 			evidence["search_archives"] = gsc
 		}
-		if seoPageSearchDeclined(gsc) {
-			reasons = append(reasons, "search_clicks_declined")
+		declined, searchObservation, err := x.assessSEOPageSearch(work, asset, gsc)
+		if err != nil {
+			return "", err
+		}
+		if searchObservation != nil {
+			evidence["search_observation"] = searchObservation
+		}
+		if declined {
+			reasons = append(reasons, seoPageSearchDecline)
 		}
 		var missing []string
 		if len(result.BodyLinks) > 0 {
@@ -551,9 +567,14 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
 					return "", err
 				}
 			}
-		} else if _, err := x.q.ExecContext(x.ctx, `UPDATE seo.optimization_opportunities
+		} else {
+			if searchObservation != nil && searchObservation.Status == "pending" {
+				status, reason = "optimization_outcome_pending", "search_observation_waiting_window"
+			}
+			if _, err := x.q.ExecContext(x.ctx, `UPDATE seo.optimization_opportunities
 SET state='dismissed' WHERE (site_id,id)=($1,$2) AND state='new'`, c.Site, opportunityID); err != nil {
-			return "", err
+				return "", err
+			}
 		}
 	}
 	raw, err := json.Marshal(evidence)
@@ -586,14 +607,21 @@ func (x *SEOBridgeTx) pageAutomationBasis(work SEOPageCatalogWork, asset SEOPage
 			linkVersions = append(linkVersions, target.Canonical+":"+target.Version)
 		}
 	}
+	var searchBasis *string
+	if slices.Contains(reasons, seoPageSearchDecline) {
+		if comparison, comparable := seoPageSearchComparable(search); comparable {
+			digest := comparison.basis()
+			searchBasis = &digest
+		}
+	}
 	data, err := json.Marshal(struct {
 		Version, Capability            string
 		ConnectionRevision             int
 		Reasons, Missing, LinkVersions []string
 		Topics                         []SEOPageTopicEvidence
-		Search                         []SEOPageSearchEvidence
+		Search                         *string
 		Fields                         []string
-	}{asset.Version, capability, work.Connection.Revision, reasons, missing, linkVersions, topics, search, work.Plan.Settings.Fields})
+	}{asset.Version, capability, work.Connection.Revision, reasons, missing, linkVersions, topics, searchBasis, work.Plan.Settings.Fields})
 	if err != nil {
 		return "", err
 	}
@@ -707,7 +735,9 @@ FROM (
  WHERE a.site_id=$1 AND a.source='gsc' AND a.kind='search_analytics' AND a.status='ready' AND a.revision=$4
   AND a.captured_at>clock_timestamp()-make_interval(hours=>$2)
   AND (a.requested->'paths' ? $3 OR a.requested->>'site_research'='true')
-  AND a.version->>'complete'='true' AND a.version->>'property'=$6 AND a.version->>'url_aggregation'='byPage'
+  AND (a.requested->>'end_date')::date-(a.requested->>'start_date')::date=6
+  AND a.version->>'complete'='true' AND COALESCE(a.version->>'first_incomplete_date','')=''
+  AND a.version->>'property'=$6 AND a.version->>'url_aggregation'='byPage'
   AND EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(a.version->'url_rows','[]')) r WHERE r->>'page'=$5)
 ) reports ORDER BY window_end DESC,window_start DESC,captured_at DESC LIMIT 12`,
 		x.Site.ID, freshness, asset.Path, source.Revision, asset.URL, source.Settings.Property)
@@ -745,21 +775,6 @@ FROM (
 }
 
 func seoPageSearchDeclined(windows []SEOPageSearchEvidence) bool {
-	if len(windows) < 2 {
-		return false
-	}
-	current := windows[0]
-	start, a := time.Parse(time.DateOnly, current.From)
-	end, b := time.Parse(time.DateOnly, current.Through)
-	if a != nil || b != nil || end.Sub(start) != 6*24*time.Hour || current.Days != 7 || current.Impressions < 100 {
-		return false
-	}
-	from, through := start.AddDate(0, 0, -7).Format(time.DateOnly), start.AddDate(0, 0, -1).Format(time.DateOnly)
-	for _, previous := range windows[1:] {
-		if previous.From == from && previous.Through == through && previous.Property == current.Property &&
-			previous.Days == 7 && previous.Clicks >= 20 && previous.Impressions >= 100 {
-			return current.Clicks*4 <= previous.Clicks*3
-		}
-	}
-	return false
+	p, ok := seoPageSearchComparable(windows)
+	return ok && p.declined()
 }

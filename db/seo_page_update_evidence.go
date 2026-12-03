@@ -10,7 +10,7 @@ import (
 
 func requireSEOPageUpdateEvidence(ctx context.Context, tx *sql.Tx, r *SEOPageUpdateAdmission, p *SEOPageOperationPolicy) error {
 	needsTopic := slices.Contains(r.Reasons, "topic_update_existing")
-	needsSearch := slices.Contains(r.Reasons, "search_clicks_declined")
+	needsSearch := slices.Contains(r.Reasons, seoPageSearchDecline)
 	if !needsTopic && !needsSearch {
 		return nil
 	}
@@ -103,6 +103,9 @@ FOR SHARE OF m,a`, r.Site, source.owner, source.membership).Scan(&account)
 	}
 	valid := make([]SEOPageSearchEvidence, 0, len(windows))
 	for _, window := range windows {
+		if window.Property != source.Settings.Property {
+			continue
+		}
 		var matched bool
 		err := tx.QueryRowContext(ctx, `SELECT EXISTS (
  SELECT 1 FROM seo.search_archive_versions a JOIN seo.sites s ON s.id=a.site_id
@@ -110,7 +113,8 @@ FOR SHARE OF m,a`, r.Site, source.owner, source.membership).Scan(&account)
  AND a.captured_at BETWEEN statement_timestamp()-make_interval(hours=>$4) AND statement_timestamp()
  AND a.requested->>'start_date'=$5 AND a.requested->>'end_date'=$6
  AND (a.requested->'paths' ? $7 OR a.requested->>'site_research'='true')
- AND a.version->>'property'=$8 AND a.version->>'complete'='true' AND a.version->>'url_aggregation'='byPage'
+ AND a.version->>'property'=$8 AND a.version->>'complete'='true'
+ AND COALESCE(a.version->>'first_incomplete_date','')='' AND a.version->>'url_aggregation'='byPage'
  AND EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(a.version->'url_rows','[]'::jsonb)) row WHERE row->>'page'=s.origin||$7)
 )`, r.Site, window.ID, source.Revision, freshness, window.From, window.Through, r.Path, source.Settings.Property).Scan(&matched)
 		if err != nil {
@@ -120,7 +124,19 @@ FOR SHARE OF m,a`, r.Site, source.owner, source.membership).Scan(&account)
 			valid = append(valid, window)
 		}
 	}
-	if len(valid) == 0 || valid[0].ID != windows[0].ID || !seoPageSearchDeclined(valid) {
+	pair, comparable := seoPageSearchComparable(valid)
+	if len(valid) == 0 || valid[0].ID != windows[0].ID || !comparable || !pair.declined() {
+		return ErrSEOPageUpdateStale
+	}
+	scope := seoPageSearchScope{r.Site, r.Connection, r.Remote, r.Kind, r.Path, r.ObjectID}
+	if scope.connection == "" || scope.remote == "" || scope.objectID <= 0 {
+		return ErrSEOPageUpdateStale
+	}
+	o, err := scope.observation(ctx, tx, pair.Current.Property)
+	if err != nil {
+		return err
+	}
+	if o != nil && !o.allows(pair) {
 		return ErrSEOPageUpdateStale
 	}
 	return nil

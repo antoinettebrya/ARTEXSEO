@@ -172,3 +172,40 @@ func TestSEOPageSearchDeclineNeedsComparableURLTotals(t *testing.T) {
 		t.Fatal("compared different properties")
 	}
 }
+
+func TestSEOPageSearchObservationWaitsForPostPublicationComparison(t *testing.T) {
+	const property = "sc-domain:example.org"
+	before := []SEOPageSearchEvidence{
+		{ID: "first-current", From: "2025-02-08", Through: "2025-02-14", Property: property, Days: 7, Impressions: 430, Clicks: 14},
+		{ID: "first-previous", From: "2025-02-01", Through: "2025-02-07", Property: property, Days: 7, Impressions: 500, Clicks: 22},
+	}
+	basis, ok := seoPageSearchComparable(before)
+	if !ok {
+		t.Fatal("comparison rejected")
+	}
+	observing := seoPageSearchObservation{Basis: basis.basis(), From: "2025-02-17"}
+	before[0].ID, before[1].ID = "second-current", "second-previous"
+	refreshed, ok := seoPageSearchComparable(before)
+	if !ok || refreshed.basis() != observing.Basis || observing.allows(refreshed) {
+		t.Fatal("archive reissuance altered the statistical basis")
+	}
+
+	before[0].From, before[0].Through = "2025-02-17", "2025-02-23"
+	before[1].From, before[1].Through = "2025-02-10", "2025-02-16"
+	straddles, ok := seoPageSearchComparable(before)
+	if !ok || observing.allows(straddles) {
+		t.Fatal("a pair including prepublication statistics bypassed the observation")
+	}
+
+	before[0].From, before[0].Through = "2025-02-24", "2025-03-02"
+	before[1].From, before[1].Through = "2025-02-17", "2025-02-23"
+	before[0].Clicks = before[1].Clicks
+	postPublication, ok := seoPageSearchComparable(before)
+	if !ok || !observing.allows(postPublication) || postPublication.declined() {
+		t.Fatal("a full post-publication pair with steady performance cannot close observation")
+	}
+	before[1].Days--
+	if _, ok := seoPageSearchComparable(before); ok {
+		t.Fatal("a missing report day was treated as completed evidence")
+	}
+}
