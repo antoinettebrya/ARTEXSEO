@@ -28,17 +28,22 @@ type SEOTemplateRenderCapture struct {
 }
 
 type SEOTemplateRenderedPreview struct {
-	Contract         string                      `json:"contract_version"`
-	Candidate        string                      `json:"candidate_sha256"`
-	Target           string                      `json:"target_manifest_sha256"`
-	WordPressVersion string                      `json:"wordpress_version"`
-	StaticProof      string                      `json:"static_validation_sha256"`
-	Checks           []string                    `json:"checks"`
-	Captures         []SEOTemplateRenderCapture  `json:"captures"`
-	Failures         []SEOTemplatePreviewFailure `json:"failures,omitempty"`
-	NativeTarget     string                      `json:"native_target_sha256,omitempty"`
-	ImpactManifest   string                      `json:"impact_manifest_sha256,omitempty"`
-	StyleBaseline    []SEOTemplateFrameDigest    `json:"-"`
+	Contract         string                                         `json:"contract_version"`
+	Candidate        string                                         `json:"candidate_sha256"`
+	Target           string                                         `json:"target_manifest_sha256"`
+	WordPressVersion string                                         `json:"wordpress_version"`
+	StaticProof      string                                         `json:"static_validation_sha256"`
+	Checks           []string                                       `json:"checks"`
+	Captures         []SEOTemplateRenderCapture                     `json:"captures"`
+	Failures         []SEOTemplatePreviewFailure                    `json:"failures,omitempty"`
+	NativeTarget     string                                         `json:"native_target_sha256,omitempty"`
+	ImpactManifest   string                                         `json:"impact_manifest_sha256,omitempty"`
+	StyleBaseline    []SEOTemplateFrameDigest                       `json:"-"`
+	BatchNumber      int                                            `json:"-"`
+	BatchStarted     time.Time                                      `json:"-"`
+	OriginalPublic   map[string]SEONativeTemplatePublicProof        `json:"-"`
+	OriginalComputed []SEOTemplateFrameDigest                       `json:"-"`
+	OriginalStyles   map[string][]wordpress.TemplateStylesheetProof `json:"-"`
 }
 
 type SEOTemplatePreviewFailure struct {
@@ -48,15 +53,18 @@ type SEOTemplatePreviewFailure struct {
 }
 
 type SEOTemplatePreviewProof struct {
-	Candidate        string                            `json:"candidate_sha256"`
-	Target           string                            `json:"target_manifest_sha256"`
-	WordPressVersion string                            `json:"wordpress_version"`
-	StaticProof      string                            `json:"static_validation_sha256"`
-	Checks           []string                          `json:"checks"`
-	Frames           []SEOTemplateFrameDigest          `json:"frames"`
-	NativeTarget     string                            `json:"native_target_sha256,omitempty"`
-	StyleProbes      []wordpress.TemplateComputedStyle `json:"style_probes,omitempty"`
-	ImpactManifest   string                            `json:"impact_manifest_sha256,omitempty"`
+	Candidate        string                                         `json:"candidate_sha256"`
+	Target           string                                         `json:"target_manifest_sha256"`
+	WordPressVersion string                                         `json:"wordpress_version"`
+	StaticProof      string                                         `json:"static_validation_sha256"`
+	Checks           []string                                       `json:"checks"`
+	Frames           []SEOTemplateFrameDigest                       `json:"frames"`
+	NativeTarget     string                                         `json:"native_target_sha256,omitempty"`
+	StyleProbes      []wordpress.TemplateComputedStyle              `json:"style_probes,omitempty"`
+	ImpactManifest   string                                         `json:"impact_manifest_sha256,omitempty"`
+	OriginalPublic   map[string]SEONativeTemplatePublicProof        `json:"original_public,omitempty"`
+	OriginalComputed []SEOTemplateFrameDigest                       `json:"original_computed,omitempty"`
+	OriginalStyles   map[string][]wordpress.TemplateStylesheetProof `json:"original_styles,omitempty"`
 }
 
 type SEOTemplateFrameDigest struct {
@@ -144,12 +152,22 @@ ORDER BY c.revision DESC LIMIT 1`, task.site, task.task).Scan(&revision, &approv
 	if err != nil {
 		return proof, err
 	}
+	routes := run.Policy.Routes
+	if run.UsesBatchedEvidence() {
+		batches := run.RouteBatches()
+		if packet.BatchNumber < 1 || packet.BatchNumber > len(batches) {
+			return proof, ErrSEOTaskInput
+		}
+		routes = batches[packet.BatchNumber-1]
+	} else if packet.BatchNumber != 0 {
+		return proof, ErrSEOTaskInput
+	}
 	proof = SEOTemplatePreviewProof{Candidate: approved, Target: target, StaticProof: packet.StaticProof,
 		WordPressVersion: packet.WordPressVersion, Checks: packet.Checks, NativeTarget: packet.NativeTarget, ImpactManifest: packet.ImpactManifest}
 	if packet.Contract != "WordPressThemePreview@1" || packet.Candidate != approved || packet.Target != target ||
 		packet.ImpactManifest != run.ImpactDigest() ||
 		!wordpress.ValidHash(packet.StaticProof) || packet.WordPressVersion == "" || len(packet.WordPressVersion) > 24 ||
-		run.Elementor != nil && !wordpress.ValidHash(packet.NativeTarget) || len(packet.Captures) != 2*len(run.Policy.Routes) || len(packet.Checks) > 16 {
+		run.Elementor != nil && !wordpress.ValidHash(packet.NativeTarget) || len(packet.Captures) != 2*len(routes) || len(packet.Checks) > 16 {
 		return proof, ErrSEOTaskInput
 	}
 	checks := []string{"native_template", "content", "navigation", "indexing"}
@@ -192,7 +210,7 @@ ORDER BY c.revision DESC LIMIT 1`, task.site, task.task).Scan(&revision, &approv
 	seen := map[slot]bool{}
 	for _, frame := range packet.Captures {
 		key := slot{frame.Route, frame.Width}
-		if !slices.Contains(run.Policy.Routes, frame.Route) || seen[key] || frame.Width != 1440 && frame.Width != 412 ||
+		if !slices.Contains(routes, frame.Route) || seen[key] || frame.Width != 1440 && frame.Width != 412 ||
 			!wordpress.ValidHash(frame.TemplateHash) || len(frame.Screenshot) == 0 || len(frame.Screenshot) > 1<<20 {
 			return proof, ErrSEOTaskInput
 		}
@@ -231,7 +249,7 @@ ORDER BY c.revision DESC LIMIT 1`, task.site, task.task).Scan(&revision, &approv
 		digest.PublicBodyHash = bodyHash
 		proof.Frames = append(proof.Frames, digest)
 	}
-	if len(requiredStyles) != len(matchedStyles) {
+	if !run.UsesBatchedEvidence() && len(requiredStyles) != len(matchedStyles) {
 		return proof, ErrSEOTaskInput
 	}
 	for _, wide := range proof.Frames {
@@ -244,6 +262,10 @@ ORDER BY c.revision DESC LIMIT 1`, task.site, task.task).Scan(&revision, &approv
 				return proof, ErrSEOTaskInput
 			}
 		}
+	}
+	if run.UsesBatchedEvidence() {
+		proof.OriginalPublic, proof.OriginalComputed, proof.OriginalStyles = packet.OriginalPublic, packet.OriginalComputed, packet.OriginalStyles
+		return recordSEOTemplatePreviewBatch(tx, task, intent, run, revision, routes, packet, proof, requiredStyles)
 	}
 	raw, err := json.Marshal(proof)
 	if err != nil {

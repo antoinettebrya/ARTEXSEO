@@ -72,3 +72,31 @@ func TestElementorStyleProbeChecksActualComputedDirection(t *testing.T) {
 		t.Fatalf("Elementor direction evidence=%+v %v", probes, err)
 	}
 }
+
+func TestTemplateRouteStyleProbesPreferNativeClassToSharedWrapper(t *testing.T) {
+	before := `<!-- wp:group {"className":"old"} -->
+<div class="wp-block-group old"><p>Original</p></div>
+<!-- /wp:group -->
+<!-- wp:group {"className":"removed"} -->
+<div class="wp-block-group removed"><p>Removed</p></div>
+<!-- /wp:group -->`
+	kept, _, _ := strings.Cut(before, `<!-- wp:group {"className":"removed"} -->`)
+	after := strings.ReplaceAll(kept, "old", "new")
+	probes, err := TemplateRouteStyleProbes(before, after, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rename, removal bool
+	for _, probe := range probes {
+		if probe.Selector == "div.wp-block-group" || probe.OriginalSelector == "div.wp-block-group" {
+			t.Fatalf("shared wrapper cannot identify the changed container: %+v", probe)
+		}
+		rename = rename || (probe.Selector == "div.new" && probe.OriginalSelector == "div.old" &&
+			probe.Property == "attribute-class" && !probe.Missing)
+		removal = removal || (probe.Selector == "div.removed" && probe.OriginalSelector == "div.removed" &&
+			probe.Property == "display" && probe.Missing)
+	}
+	if !rename || !removal {
+		t.Fatalf("missing changed or removed native container: %+v", probes)
+	}
+}

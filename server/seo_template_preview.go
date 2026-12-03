@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/Autumn-27/artex/db"
@@ -106,18 +107,37 @@ func (s *Server) runSEOTemplatePreview(ctx context.Context, stage db.SEOClaimedW
 			return db.SEOWorkflowOutput{Error: "isolated_template_renderer_unavailable"}, nil
 		}
 		run, candidate := prepared.Run, prepared.Candidate
+		batch, routes, err := s.m.pg.NextSEOTemplatePreviewBatch(ctx, stage, prepared)
+		if errors.Is(err, db.ErrSEOTemplateBatchExpired) {
+			return db.SEOWorkflowOutput{Error: err.Error()}, nil
+		}
+		if err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		started := time.Now()
 		request := seoTemplatePreviewRequest{Contract: "WordPressThemePreview@1", Site: stage.SiteID, Task: stage.TaskID,
 			Theme: run.Policy.Theme, Source: run.SourceHash, Target: candidate.TargetHash, Candidate: candidate.Hash,
-			Routes: run.Policy.Routes, ImpactManifest: run.ImpactDigest()}
+			Routes: routes, ImpactManifest: run.ImpactDigest()}
 		request.StyleProbes, err = run.StyleProbes(candidate.Changes)
 		if err != nil {
 			return db.SEOWorkflowOutput{Error: "template_preview_evidence_unverified"}, nil
 		}
-		styleBaseline, err := s.captureSEOTemplateStyleBaseline(ctx, run, request.StyleProbes)
+		var original db.SEOTemplateRenderedPreview
+		if batch > 0 {
+			original, err = s.captureSEOTemplateBatchOriginal(ctx, run, request.StyleProbes, routes, candidate.Changes)
+		} else {
+			original.StyleBaseline, err = s.captureSEOTemplateStyleBaseline(ctx, run, request.StyleProbes)
+		}
 		if errors.Is(err, db.ErrSEOTemplateStyleRelationship) {
 			return db.SEOWorkflowOutput{Error: db.ErrSEOTemplateStyleRelationship.Error()}, nil
 		}
 		if err != nil {
+			if batch > 0 && errors.Is(err, wordpress.ErrRemote) {
+				return db.SEOWorkflowOutput{Error: "template_original_public_unverified", Retry: true}, nil
+			}
+			if errors.Is(err, db.ErrSEOReleaseAuthority) {
+				return db.SEOWorkflowOutput{Error: "template_scope_changed"}, nil
+			}
 			return db.SEOWorkflowOutput{}, err
 		}
 		if run.Elementor != nil {
@@ -165,7 +185,7 @@ func (s *Server) runSEOTemplatePreview(ctx context.Context, stage db.SEOClaimedW
 			out, err := json.Marshal(map[string]any{"failures": packet.Failures})
 			return db.SEOWorkflowOutput{Result: out, Error: "template_preview_failed"}, err
 		}
-		packet.StyleBaseline = styleBaseline
+		packet.StyleBaseline = original.StyleBaseline
 		if run.Elementor != nil && wordpress.ValidHash(packet.NativeTarget) {
 			hashes[packet.NativeTarget] = true
 		}
@@ -177,8 +197,12 @@ func (s *Server) runSEOTemplatePreview(ctx context.Context, stage db.SEOClaimedW
 			}
 			frame.Screenshot = asset.Data
 		}
+		if batch > 0 {
+			packet.BatchNumber, packet.BatchStarted = batch, started
+			packet.OriginalPublic, packet.OriginalComputed, packet.OriginalStyles = original.OriginalPublic, original.OriginalComputed, original.OriginalStyles
+		}
 		proof, err = s.m.pg.RecordSEOTemplatePreview(ctx, stage.SharedTaskID, stage.Intent, token, packet)
-		if errors.Is(err, db.ErrSEOTemplateStyleRelationship) {
+		if errors.Is(err, db.ErrSEOTemplateStyleRelationship) || errors.Is(err, db.ErrSEOTemplateBatchExpired) {
 			return db.SEOWorkflowOutput{Error: err.Error()}, nil
 		}
 		if errors.Is(err, db.ErrSEOTaskInput) || errors.Is(err, db.ErrSEOReleaseAuthority) {
@@ -187,10 +211,22 @@ func (s *Server) runSEOTemplatePreview(ctx context.Context, stage db.SEOClaimedW
 		if err != nil {
 			return db.SEOWorkflowOutput{}, err
 		}
+		if batch > 0 && proof.Candidate == "" {
+			return db.SEOWorkflowOutput{Error: db.SEOTemplateBatchPending, Retry: true,
+				Result: seoTemplateBatchProgress("preview", batch, len(run.RouteBatches()))}, nil
+		}
+	}
+	if len(proof.OriginalPublic) > 0 {
+		return db.SEOWorkflowOutput{Result: seoTemplateBatchProgress("preview", len(prepared.Run.RouteBatches()), len(prepared.Run.RouteBatches()))}, nil
 	}
 	raw, err := json.Marshal(map[string]any{"status": "template_preview_verified", "site_id": stage.SiteID,
 		"task_id": stage.TaskID, "template_preview": proof})
 	return db.SEOWorkflowOutput{Result: raw}, err
+}
+
+func seoTemplateBatchProgress(phase string, completed, total int) json.RawMessage {
+	raw, _ := json.Marshal(map[string]any{"phase": phase, "completed_batches": completed, "total_batches": total})
+	return raw
 }
 
 func (s *Server) getSEOTemplatePreviewImage(w http.ResponseWriter, r *http.Request) {

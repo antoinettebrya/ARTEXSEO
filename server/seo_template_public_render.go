@@ -7,9 +7,12 @@ import (
 	"io"
 	"net/http"
 	"os/exec"
+	"slices"
+	"strings"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/wordpress"
+	"github.com/Autumn-27/artex/internal/wordpress/themeartifact"
 )
 
 const templatePublicStyleContract = "WordPressThemePublicStyle@1"
@@ -124,6 +127,197 @@ func (s *Server) captureSEOTemplateComputedStyles(ctx context.Context, origin, r
 	return frames, true
 }
 
+// A renamed or removed selector must be checked against its actual old value
+// during restoration. The new selector may already exist elsewhere on the
+// original page, so measure it as well.
+func seoTemplateOriginalStyleProof(proof db.SEOTemplatePreviewProof, route string) db.SEOTemplatePreviewProof {
+	var original db.SEOTemplatePreviewProof
+	for _, frame := range proof.Frames {
+		if frame.Route != route {
+			continue
+		}
+		observed := db.SEOTemplateFrameDigest{Route: frame.Route, Width: frame.Width}
+		add := func(probe wordpress.TemplateComputedStyle) {
+			if !slices.ContainsFunc(observed.ComputedStyles, func(existing wordpress.TemplateComputedStyle) bool {
+				return existing.Selector == probe.Selector && existing.Property == probe.Property
+			}) {
+				observed.ComputedStyles = append(observed.ComputedStyles, wordpress.TemplateComputedStyle{
+					Selector: probe.Selector, Property: probe.Property,
+				})
+			}
+		}
+		for i, style := range frame.ComputedStyles {
+			add(style)
+			if i < len(frame.StyleRequirements) {
+				add(frame.StyleRequirements[i].Before)
+			} else if i < len(proof.StyleProbes) && proof.StyleProbes[i].OriginalSelector != "" {
+				style.Selector = proof.StyleProbes[i].OriginalSelector
+				add(style)
+			}
+		}
+		original.Frames = append(original.Frames, observed)
+	}
+	return original
+}
+
+func (s *Server) captureSEOTemplateOriginalStyles(ctx context.Context, origin, route string, proof db.SEOTemplatePreviewProof,
+	site string) ([]db.SEOTemplateFrameDigest, bool) {
+	frames, ok := s.captureSEOTemplateComputedStyles(ctx, origin, route, seoTemplateOriginalStyleProof(proof, route), site)
+	if !ok {
+		return nil, false
+	}
+	for _, frame := range proof.Frames {
+		if frame.Route != route {
+			continue
+		}
+		for _, requirement := range frame.StyleRequirements {
+			if !slices.ContainsFunc(frames, func(actual db.SEOTemplateFrameDigest) bool {
+				return actual.Width == frame.Width && slices.Contains(actual.ComputedStyles, requirement.Before)
+			}) {
+				return nil, false
+			}
+		}
+	}
+	return frames, true
+}
+
+// The renderer, live page and stylesheet reads all run outside the database
+// transaction. The caller commits these originals with its exact preview batch.
+func (s *Server) captureSEOTemplateBatchOriginal(ctx context.Context, run *db.SEOTemplateImplementationRun,
+	probes []wordpress.TemplateComputedStyle, routes []string, changes []themeartifact.Change) (db.SEOTemplateRenderedPreview, error) {
+	var original db.SEOTemplateRenderedPreview
+	tx, err := s.m.pg.BeginSEOBridge(ctx, run.Site, "")
+	if err != nil {
+		return original, err
+	}
+	connection, err := tx.Connection(run.Connection)
+	tx.Close()
+	if err != nil || run.Impact == nil || connection.Revision != run.ConnectionRevision || connection.Remote != run.Impact.Installation ||
+		connection.Status != "verified" {
+		return original, db.ErrSEOReleaseAuthority
+	}
+	changedStyles := make(map[string]string)
+	for _, change := range changes {
+		if strings.HasSuffix(change.Path, ".css") {
+			changedStyles[change.Path] = change.Before
+		}
+	}
+	original.OriginalPublic = make(map[string]db.SEONativeTemplatePublicProof, len(routes))
+	original.OriginalStyles = make(map[string][]wordpress.TemplateStylesheetProof)
+	for _, route := range routes {
+		before, err := wordpress.ProbeTemplateRender(ctx, connection.Origin, route, s.seoWordPressTransport)
+		if err != nil || !validSEOTemplateOriginalPublic(before, connection.Origin, route) {
+			return original, wordpress.ErrRemote
+		}
+		original.OriginalPublic[route] = seoTemplateOriginalPublic(before)
+		proof := db.SEOTemplatePreviewProof{StyleProbes: probes, Frames: []db.SEOTemplateFrameDigest{
+			{Route: route, Width: 1440, ComputedStyles: probes},
+			{Route: route, Width: 412, ComputedStyles: probes},
+		}}
+		frames, ok := s.captureSEOTemplateOriginalStyles(ctx, connection.Origin, route, proof, run.Site)
+		if !ok {
+			return original, wordpress.ErrRemote
+		}
+		for _, frame := range frames {
+			baseline := db.SEOTemplateFrameDigest{Route: route, Width: frame.Width}
+			for _, probe := range probes {
+				selector := probe.Selector
+				if probe.OriginalSelector != "" {
+					selector = probe.OriginalSelector
+				}
+				i := slices.IndexFunc(frame.ComputedStyles, func(actual wordpress.TemplateComputedStyle) bool {
+					return actual.Selector == selector && actual.Property == probe.Property
+				})
+				if i < 0 {
+					return original, db.ErrSEOTemplateStyleRelationship
+				}
+				baseline.ComputedStyles = append(baseline.ComputedStyles, frame.ComputedStyles[i])
+			}
+			original.StyleBaseline = append(original.StyleBaseline, baseline)
+		}
+		original.OriginalComputed = append(original.OriginalComputed, frames...)
+		assets, err := s.seoTemplateOriginalStylesheets(ctx, run, route, changedStyles)
+		if err != nil || !before.HasStylesheets(ctx, run.Policy.Theme, assets) {
+			return original, wordpress.ErrRemote
+		}
+		if len(assets) != 0 {
+			original.OriginalStyles[route] = assets
+		}
+	}
+	return original, nil
+}
+
+func frozenSEOTemplateOriginal(proof db.SEOTemplatePreviewProof, routes []string) (map[string]db.SEONativeTemplatePublicProof, error) {
+	if len(proof.OriginalPublic) != len(routes) {
+		return nil, db.ErrSEOReleaseAuthority
+	}
+	out := make(map[string]db.SEONativeTemplatePublicProof, len(routes))
+	observed := 0
+	for _, route := range routes {
+		before := proof.OriginalPublic[route]
+		if !before.Valid() || len(before.ComputedStyles) != 0 {
+			return nil, db.ErrSEOReleaseAuthority
+		}
+		for _, frame := range proof.OriginalComputed {
+			if frame.Route == route {
+				before.ComputedStyles = append(before.ComputedStyles, frame)
+			}
+		}
+		expected := seoTemplateOriginalStyleProof(proof, route)
+		if len(expected.Frames) != 2 {
+			return nil, db.ErrSEOReleaseAuthority
+		}
+		expectedFrames := 0
+		for _, frame := range expected.Frames {
+			if len(frame.ComputedStyles) == 0 {
+				continue
+			}
+			expectedFrames++
+			actual := slices.IndexFunc(before.ComputedStyles, func(seen db.SEOTemplateFrameDigest) bool {
+				return seen.Width == frame.Width
+			})
+			if actual < 0 || !slices.EqualFunc(frame.ComputedStyles, before.ComputedStyles[actual].ComputedStyles,
+				func(want, got wordpress.TemplateComputedStyle) bool {
+					return want.Selector == got.Selector && want.Property == got.Property && got.Valid()
+				}) {
+				return nil, db.ErrSEOReleaseAuthority
+			}
+		}
+		if len(before.ComputedStyles) != expectedFrames {
+			return nil, db.ErrSEOReleaseAuthority
+		}
+		observed += expectedFrames
+		out[route] = before
+	}
+	if observed != len(proof.OriginalComputed) {
+		return nil, db.ErrSEOReleaseAuthority
+	}
+	return out, nil
+}
+
+func (s *Server) seoTemplateOriginalStylesheets(ctx context.Context, run *db.SEOTemplateImplementationRun,
+	route string, changed map[string]string) ([]wordpress.TemplateStylesheetProof, error) {
+	if len(changed) == 0 {
+		return nil, nil
+	}
+	var raw []byte
+	if err := s.m.pg.QueryRowContext(ctx, `SELECT record#>'{evidence,parts}' FROM seo.template_source_versions
+WHERE (site_id,id,route,connection_id)=($1,$2,$3,$4)`, run.Site, run.Evidence[route], route, run.Connection).Scan(&raw); err != nil {
+		return nil, err
+	}
+	var parts []wordpress.TemplateSource
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		return nil, err
+	}
+	var assets []wordpress.TemplateStylesheetProof
+	for _, part := range parts {
+		if original := changed[part.RelativePath]; original != "" && original == part.Hash && part.Kind == "classic_css" {
+			assets = append(assets, wordpress.TemplateStylesheetProof{Path: part.RelativePath, Hash: original})
+		}
+	}
+	return assets, nil
+}
+
 // Directory applicability is based on the current public document before
 // rendering a candidate. The isolated renderer supplies only proposed values.
 func (s *Server) captureSEOTemplateStyleBaseline(ctx context.Context, run *db.SEOTemplateImplementationRun,
@@ -166,11 +360,19 @@ func (s *Server) captureSEOTemplateStyleBaseline(ctx context.Context, run *db.SE
 
 func (s *Server) captureSEONativeBlockPublic(ctx context.Context, origin, route string) (db.SEONativeTemplatePublicProof, bool) {
 	render, err := wordpress.ProbeTemplateRender(ctx, origin, route, s.seoWordPressTransport)
+	return seoTemplateOriginalPublic(render), err == nil && validSEOTemplateOriginalPublic(render, origin, route)
+}
+
+func seoTemplateOriginalPublic(render wordpress.TemplatePublicRender) db.SEONativeTemplatePublicProof {
 	proof := db.SEONativeTemplatePublicProof{RenderHash: render.Digest, NoIndex: render.Page.NoIndex}
 	if !render.Page.BodyEmpty {
 		proof.BodyHash = render.Page.BodyHash
 	}
-	return proof, err == nil && proof.Valid() && render.Page.Status == http.StatusOK &&
+	return proof
+}
+
+func validSEOTemplateOriginalPublic(render wordpress.TemplatePublicRender, origin, route string) bool {
+	return seoTemplateOriginalPublic(render).Valid() && render.Page.Status == http.StatusOK &&
 		render.Page.MainFound && sameSEOAssetPath(render.Page.URL, origin, route)
 }
 
@@ -203,6 +405,38 @@ func checkPublishedStyles(ctx context.Context, executable string, request seoTem
 }
 
 func readPublishedStyles(ctx context.Context, executable string, request seoTemplatePublicStyleRequest) ([]seoTemplatePublicStyleFrame, bool) {
+	if len(request.Frames) == 2 && (len(request.Frames[0].Styles) > wordpress.MaxTemplateStyleProbes ||
+		len(request.Frames[1].Styles) > wordpress.MaxTemplateStyleProbes) {
+		count := len(request.Frames[0].Styles)
+		if count != len(request.Frames[1].Styles) || count > 2*wordpress.MaxTemplateStyleProbes {
+			return nil, false
+		}
+		var combined []seoTemplatePublicStyleFrame
+		for offset := 0; offset < count; offset += wordpress.MaxTemplateStyleProbes {
+			end := min(count, offset+wordpress.MaxTemplateStyleProbes)
+			partial := request
+			partial.Frames = []seoTemplatePublicStyleFrame{
+				{request.Frames[0].Width, request.Frames[0].Styles[offset:end]},
+				{request.Frames[1].Width, request.Frames[1].Styles[offset:end]},
+			}
+			frames, ok := readPublishedStyleBatch(ctx, executable, partial)
+			if !ok {
+				return nil, false
+			}
+			if combined == nil {
+				combined = frames
+			} else {
+				for i := range frames {
+					combined[i].Styles = append(combined[i].Styles, frames[i].Styles...)
+				}
+			}
+		}
+		return combined, true
+	}
+	return readPublishedStyleBatch(ctx, executable, request)
+}
+
+func readPublishedStyleBatch(ctx context.Context, executable string, request seoTemplatePublicStyleRequest) ([]seoTemplatePublicStyleFrame, bool) {
 	if executable == "" || len(request.Frames) != 2 ||
 		request.Frames[0].Width+request.Frames[1].Width != 1440+412 ||
 		request.Frames[0].Width != 1440 && request.Frames[0].Width != 412 {

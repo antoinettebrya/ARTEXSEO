@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 
 	"github.com/Autumn-27/artex/internal/wordpress"
 	"github.com/Autumn-27/artex/internal/wordpress/themeartifact"
@@ -21,6 +23,7 @@ type SEOTemplateFileRelease struct {
 	OriginalPublic     map[string]string                              `json:"original_public_projection,omitempty"`
 	OriginalStyles     map[string][]wordpress.TemplateStylesheetProof `json:"original_styles,omitempty"`
 	OriginalComputed   map[string][]SEOTemplateFrameDigest            `json:"original_computed_frames,omitempty"`
+	OriginalObserved   map[string]SEONativeTemplatePublicProof        `json:"original_public_observations,omitempty"`
 }
 
 func (d *DB) SEOTemplateVisualEvidence(ctx context.Context, site, task, candidate string) (SEOProfileRef, SEOTemplateVisualResult, error) {
@@ -29,7 +32,7 @@ func (d *DB) SEOTemplateVisualEvidence(ctx context.Context, site, task, candidat
 	var ref, raw []byte
 	err := d.QueryRowContext(ctx, `SELECT a.profile,r.record FROM seo.template_visual_attempts a
 JOIN seo.template_visual_results r ON (r.site_id,r.attempt_id)=(a.site_id,a.id)
-WHERE (a.site_id,a.task_id,a.candidate_sha256)=($1,$2,$3) AND r.record->>'status'='passed'`, site, task, candidate).Scan(&ref, &raw)
+WHERE (a.site_id,a.task_id,a.candidate_sha256)=($1,$2,$3) AND a.batch_number=0 AND r.record->>'status'='passed'`, site, task, candidate).Scan(&ref, &raw)
 	if err == nil {
 		err = errors.Join(json.Unmarshal(ref, &model), json.Unmarshal(raw, &result))
 	}
@@ -81,6 +84,12 @@ func (d *DB) AuthorizeSEOTemplateFileRelease(ctx context.Context, shared, intent
 	if impact != "" {
 		adapter = themeartifact.ClassicDirectoryAdapter
 	}
+	if run.UsesBatchedEvidence() {
+		adapter = themeartifact.ClassicBatchedAdapter
+	}
+	if err := requireSEOTemplateBatchEvidence(tx, run, task.task, candidate, a.Evidence.BatchEvidence, now); err != nil {
+		return err
+	}
 	policy := themeartifact.Policy{Site: task.site, Theme: run.Policy.Theme, Revision: run.PolicyRevision,
 		Routes: run.Policy.Routes, Files: run.Policy.Files}
 	if !run.Policy.AutoPublish || op.Connection != run.Connection || op.ConnectionRevision != run.ConnectionRevision || !wordpress.ValidHash(op.Signed) || a.Task != task.task || a.Source != run.SourceHash ||
@@ -89,10 +98,11 @@ func (d *DB) AuthorizeSEOTemplateFileRelease(ctx context.Context, shared, intent
 		return ErrSEOReleaseAuthority
 	}
 	var revision int
-	err = tx.q.QueryRowContext(ctx, `SELECT c.revision FROM seo.template_candidates c
+	var previewRaw []byte
+	err = tx.q.QueryRowContext(ctx, `SELECT c.revision,preview.record FROM seo.template_candidates c
 JOIN seo.template_code_reviews review USING(site_id,task_id,revision)
 JOIN seo.template_preview_results preview USING(site_id,task_id,revision)
-JOIN seo.template_visual_attempts visual ON (visual.site_id,visual.task_id,visual.candidate_sha256)=(c.site_id,c.task_id,c.candidate_sha256)
+JOIN seo.template_visual_attempts visual ON (visual.site_id,visual.task_id,visual.candidate_sha256)=(c.site_id,c.task_id,c.candidate_sha256) AND visual.batch_number=0
 JOIN seo.template_visual_results result ON (result.site_id,result.attempt_id)=(visual.site_id,visual.id)
 WHERE (c.site_id,c.task_id,c.candidate_sha256)=($1,$2,$3) AND review.verdict='passed'
 AND result.record->>'status'='passed'
@@ -105,12 +115,43 @@ AND 3=(SELECT count(*) FROM public.llm_profiles p WHERE p.seo_revoked_at IS NULL
  NULLIF(visual.profile->>'profile_id','')::bigint)) AND c.record->>'target_manifest_sha256'=$4
 AND preview.record->>'static_validation_sha256'=$5 AND preview.created_at>clock_timestamp()-interval '20 minutes'
 AND c.revision=(SELECT max(x.revision) FROM seo.template_candidates x WHERE (x.site_id,x.task_id)=(c.site_id,c.task_id))`,
-		task.site, task.task, candidate, a.Target, a.Evidence.StaticCheck, impact).Scan(&revision)
+		task.site, task.task, candidate, a.Target, a.Evidence.StaticCheck, impact).Scan(&revision, &previewRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSEOReleaseAuthority
 	}
 	if err != nil {
 		return err
+	}
+	if run.UsesBatchedEvidence() {
+		var proof SEOTemplatePreviewProof
+		if json.Unmarshal(previewRaw, &proof) != nil || len(proof.OriginalPublic) != len(op.OriginalPublic) ||
+			!maps.EqualFunc(proof.OriginalStyles, op.OriginalStyles, slices.Equal) {
+			return ErrSEOReleaseAuthority
+		}
+		type routeFrame struct {
+			route string
+			width int
+		}
+		frames := make(map[routeFrame]SEOTemplateFrameDigest, len(proof.Frames))
+		for _, frame := range proof.Frames {
+			frames[routeFrame{frame.Route, frame.Width}] = frame
+		}
+		for _, route := range a.Evidence.Checks {
+			desktop, mobile := frames[routeFrame{route.Route, 1440}], frames[routeFrame{route.Route, 412}]
+			if route.At1440 != desktop.SHA || route.At412 != mobile.SHA || route.Source != desktop.TemplateHash ||
+				op.OriginalPublic[route.Route] != proof.OriginalPublic[route.Route].RenderHash {
+				return ErrSEOReleaseAuthority
+			}
+			var computed []SEOTemplateFrameDigest
+			for _, frame := range proof.OriginalComputed {
+				if frame.Route == route.Route {
+					computed = append(computed, frame)
+				}
+			}
+			if wordpress.Digest(computed) != wordpress.Digest(op.OriginalComputed[route.Route]) {
+				return ErrSEOReleaseAuthority
+			}
+		}
 	}
 	raw, err := json.Marshal(op)
 	if err != nil {

@@ -52,8 +52,9 @@ const seoTemplateDirectoryPrior = `LEFT JOIN LATERAL (
    'template_preview_frame_unverified','template_preview_failed','invalid_stage_output') THEN 'blocked'
   WHEN latest.status='failed' AND latest.end_reason IN ('host_stage_unavailable','registry_unavailable',
    'model_unavailable','stage_preparation_timeout','stage_runtime_unavailable','isolated_template_renderer_unavailable',
-   'template_preview_generation_failed','template_visual_model_unavailable','template_visual_provider_unavailable',
-   'template_deployment_worker_unavailable','template_deployment_connection_unavailable','template_source_unavailable',
+   'template_preview_generation_failed','template_batch_evidence_expired','template_visual_model_unavailable','template_visual_provider_unavailable',
+   'template_deployment_worker_unavailable','template_deployment_connection_unavailable','template_source_changed',
+   'template_source_unavailable','template_original_public_unverified',
    'template_source_recheck_pending','template_capability_unavailable') THEN 'retryable'
   ELSE '' END AS kind) disposition
  LEFT JOIN LATERAL (

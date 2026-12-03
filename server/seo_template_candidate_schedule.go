@@ -95,6 +95,7 @@ func (s *Server) startSEOTemplateImplementation(ctx context.Context, due db.SEOT
 		Evidence: due.Evidence, Preview: config.Preview != ""}
 	if due.Directory != nil {
 		task.Impact, task.DirectoryBasis = &due.Directory.Impact, due.DirectoryBasis
+		task.EnableBatchedEvidence()
 		switch due.Directory.Basis {
 		case "directory_first_review":
 			task.Goal = "按冻结目录首次检查该模板对象。如无必要改动，记录无需修改。"

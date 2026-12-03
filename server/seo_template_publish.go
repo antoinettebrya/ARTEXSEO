@@ -118,15 +118,25 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 			return state("template_pilot_authority_unavailable", false, nil)
 		}
 		op, err = s.seoThemeFileArtifact(ctx, stage, prepared, proof, policy, key)
+		if errors.Is(err, db.ErrSEOTemplateBatchExpired) {
+			return state(err.Error(), false, nil)
+		}
 		if err != nil {
 			return state("template_artifact_unverified", false, nil)
 		}
-		if err := s.captureClassicTemplatePublicBaseline(ctx, connection, prepared.Run, proof, op); err != nil {
+		if templateReadbackBatched(prepared.Run.Policy.Routes) {
+			if err := bindClassicTemplatePublicBaseline(proof, prepared.Run.Policy.Routes, op); err != nil {
+				return state("template_artifact_unverified", false, nil)
+			}
+		} else if err := s.captureClassicTemplatePublicBaseline(ctx, connection, prepared.Run, proof, op); err != nil {
 			return state("template_source_recheck_pending", true, nil)
 		}
 		if err := ledger.AuthorizeSEOTemplateFileRelease(ctx, stage.SharedTaskID, stage.Intent, token, proof.Candidate, *op); err != nil {
 			if errors.Is(err, db.ErrSEOReleaseAuthority) {
 				return state("template_scope_changed", false, nil)
+			}
+			if errors.Is(err, db.ErrSEOTemplateBatchExpired) {
+				return state(err.Error(), false, nil)
 			}
 			return db.SEOWorkflowOutput{}, err
 		}
@@ -214,8 +224,52 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 	if receipt.Source != op.Artifact.Source || receipt.Target != op.Artifact.Target {
 		return finish("apply", "conflict", "template_release_conflict", detail)
 	}
+	classicRoutes := make([]string, 0, len(op.Artifact.Evidence.Checks))
+	for _, check := range op.Artifact.Evidence.Checks {
+		classicRoutes = append(classicRoutes, check.Route)
+	}
+	readbackPending := func(action, status, reason string, receipt themeartifact.Receipt, progress *db.SEOTemplateReadbackProgress) (db.SEOWorkflowOutput, error) {
+		if err := observe(action, "readback_pending", reason); err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		report := map[string]any{"receipt": receipt}
+		if progress != nil {
+			report["readback_batches"] = progress
+		}
+		if err := record("readback_pending", report); err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		return state(status, true, report)
+	}
 	verifyRestored := func(receipt themeartifact.Receipt) (db.SEOWorkflowOutput, error) {
-		if !s.verifySEORestoredTheme(ctx, connection, stage.SiteID, stage.TaskID, *op) {
+		check := func(routes []string) seoTemplateReadbackResult {
+			return s.checkSEORestoredTheme(ctx, connection, stage.SiteID, stage.TaskID, *op, routes)
+		}
+		if templateReadbackBatched(classicRoutes) {
+			progress, result, err := s.readSEOTemplateBatch(ctx, stage, token, operation, "restore", wordpress.Digest(receipt), proof, check)
+			if err != nil {
+				return db.SEOWorkflowOutput{}, err
+			}
+			if result.Result == "expired" {
+				if err := observe("apply", "expired", result.Reason); err != nil {
+					return db.SEOWorkflowOutput{}, err
+				}
+				return finish("restore", "expired", result.Reason, receipt)
+			}
+			if result.Result == "conflict" || result.Result == "mismatch" && progress.Recent != nil && progress.Recent.PersistentMismatch() {
+				if err := observe("apply", "conflict", "template_restore_public_mismatch"); err != nil {
+					return db.SEOWorkflowOutput{}, err
+				}
+				return finish("restore", "conflict", "template_restore_public_mismatch", receipt)
+			}
+			if !progress.Complete() || result.Result != "verified" {
+				status := "template_restore_readback_pending"
+				if result.Result == "verified" {
+					status = db.SEOTemplateBatchPending
+				}
+				return readbackPending("restore", status, result.Reason, receipt, &progress)
+			}
+		} else if check(classicRoutes).Result != "verified" {
 			if err := observe("restore", "readback_pending", "template_restore_readback_pending"); err != nil {
 				return db.SEOWorkflowOutput{}, err
 			}
@@ -284,10 +338,35 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 	if receipt.State != "applied" {
 		return state("template_delivery_unknown", true, detail)
 	}
+	if templateReadbackBatched(classicRoutes) {
+		progress, result, err := s.readSEOTemplateBatch(ctx, stage, token, operation, "apply", wordpress.Digest(receipt), proof,
+			func(routes []string) seoTemplateReadbackResult {
+				return s.checkSEOClassicTemplateBatch(ctx, connection, *op, proof, routes)
+			})
+		if err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+		switch {
+		case result.Result == "expired" || result.Result == "conflict":
+			return finish("apply", result.Result, result.Reason, receipt)
+		case result.Result == "mismatch" && progress.Recent != nil && progress.Recent.PersistentMismatch():
+			return doRestore(receipt)
+		case result.Result == "verified" && progress.Complete():
+			report := map[string]any{"receipt": receipt, "readback_batches": progress}
+			if err := record("verified", report); err != nil {
+				return db.SEOWorkflowOutput{}, err
+			}
+			return finish("apply", "verified", "template_release_verified", report)
+		case result.Result == "verified":
+			return readbackPending("apply", db.SEOTemplateBatchPending, result.Reason, receipt, &progress)
+		default:
+			return readbackPending("apply", "template_readback_pending", result.Reason, receipt, &progress)
+		}
+	}
 	var public []wordpress.PublicPage
 	var guard *wordpress.ReleaseIdentity
 	var connector wordpress.Connector
-	readbackPending := func() (db.SEOWorkflowOutput, error) {
+	legacyReadbackPending := func() (db.SEOWorkflowOutput, error) {
 		if err := observe("apply", "readback_pending", "template_readback_pending"); err != nil {
 			return db.SEOWorkflowOutput{}, err
 		}
@@ -304,24 +383,24 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 			return doRestore(receipt)
 		}
 		if fetchErr != nil || !exact || page.Status != http.StatusOK {
-			return readbackPending()
+			return legacyReadbackPending()
 		}
 		if !s.verifySEOTemplateRender(ctx, connection.Origin, op.Artifact.Theme, route.Route, proof, stage.SiteID) {
 			if stage.Revision >= 4 {
 				return doRestore(receipt)
 			}
-			return readbackPending()
+			return legacyReadbackPending()
 		}
 		if guard == nil {
 			client, identity, err := s.releaseClient(ctx, connection)
 			if err != nil {
-				return readbackPending()
+				return legacyReadbackPending()
 			}
 			connector, guard = client, &identity
 		}
 		native, err := connector.DiscoverActiveTemplate(ctx, *guard, route.Route)
 		if err != nil || native.Status != "resolved" || native.Source.Hash != route.Source || native.Theme != op.Artifact.Theme {
-			return readbackPending()
+			return legacyReadbackPending()
 		}
 	}
 	report := map[string]any{"receipt": receipt, "public_pages": public}
@@ -349,37 +428,52 @@ func (s *Server) captureClassicTemplatePublicBaseline(ctx context.Context, conne
 			return wordpress.ErrRemote
 		}
 		op.OriginalPublic[route] = before.Digest
-		styles, ok := s.captureSEOTemplateComputedStyles(ctx, connection.Origin, route, proof, run.Site)
+		styles, ok := s.captureSEOTemplateOriginalStyles(ctx, connection.Origin, route, proof, run.Site)
 		if !ok {
 			return wordpress.ErrRemote
 		}
 		if len(styles) != 0 {
 			op.OriginalComputed[route] = styles
 		}
-		if len(changedStyles) == 0 {
-			continue
-		}
-		var raw []byte
-		if err := s.m.pg.QueryRowContext(ctx, `SELECT record#>'{evidence,parts}' FROM seo.template_source_versions
-WHERE (site_id,id,route,connection_id)=($1,$2,$3,$4)`, run.Site, run.Evidence[route], route, run.Connection).Scan(&raw); err != nil {
+		assets, err := s.seoTemplateOriginalStylesheets(ctx, run, route, changedStyles)
+		if err != nil {
 			return err
 		}
-		var parts []wordpress.TemplateSource
-		if err := json.Unmarshal(raw, &parts); err != nil {
-			return err
+		for _, asset := range assets {
+			observed[asset.Path] = true
 		}
-		for _, part := range parts {
-			if original := changedStyles[part.RelativePath]; original != "" && original == part.Hash && part.Kind == "classic_css" {
-				op.OriginalStyles[route] = append(op.OriginalStyles[route], wordpress.TemplateStylesheetProof{Path: part.RelativePath, Hash: original})
-				observed[part.RelativePath] = true
-			}
-		}
-		if !before.HasStylesheets(ctx, op.Artifact.Theme, op.OriginalStyles[route]) {
+		if !before.HasStylesheets(ctx, op.Artifact.Theme, assets) {
 			return wordpress.ErrRemote
+		}
+		if len(assets) != 0 {
+			op.OriginalStyles[route] = assets
 		}
 	}
 	if len(observed) != len(changedStyles) {
 		return wordpress.ErrIdentity
+	}
+	return nil
+}
+
+func bindClassicTemplatePublicBaseline(proof db.SEOTemplatePreviewProof, routes []string, op *db.SEOTemplateFileRelease) error {
+	original, err := frozenSEOTemplateOriginal(proof, routes)
+	if err != nil {
+		return err
+	}
+	op.OriginalObserved = proof.OriginalPublic
+	op.OriginalStyles = proof.OriginalStyles
+	op.OriginalComputed = make(map[string][]db.SEOTemplateFrameDigest, len(routes))
+	for route, before := range original {
+		if len(before.ComputedStyles) != 0 {
+			op.OriginalComputed[route] = before.ComputedStyles
+		}
+	}
+	for _, change := range op.Artifact.Changes {
+		if strings.HasSuffix(change.Path, ".css") && !slices.ContainsFunc(routes, func(route string) bool {
+			return slices.Contains(proof.OriginalStyles[route], wordpress.TemplateStylesheetProof{Path: change.Path, Hash: change.Before})
+		}) {
+			return db.ErrSEOReleaseAuthority
+		}
 	}
 	return nil
 }
@@ -418,8 +512,15 @@ func (s *Server) seoThemeFileArtifact(ctx context.Context, stage db.SEOClaimedWo
 	if err != nil || prepared.Candidate.Hash != proof.Candidate || proof.ImpactManifest != impact || visual.ImpactManifest != impact {
 		return nil, db.ErrSEOReleaseAuthority
 	}
+	coverage, err := s.m.pg.SEOTemplateBatchEvidence(ctx, prepared.Run, stage.TaskID, proof.Candidate)
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().UTC()
 	expiration := now.Add(2 * time.Minute)
+	if coverage != nil {
+		expiration = minTime(expiration, time.UnixMilli(coverage.ValidUntilMS))
+	}
 	a := themeartifact.Artifact{Version: themeartifact.Contract, ID: uuid.NewString(), Site: stage.SiteID, Theme: policy.Theme,
 		Task: stage.TaskID, Adapter: themeartifact.ClassicAdapter, PolicyRevision: policy.Revision, TemplateEvidence: wordpress.Digest(prepared.Run.Evidence),
 		Source: prepared.Run.SourceHash, Target: proof.Target, Issued: now, Expires: expiration, Changes: prepared.Candidate.Changes,
@@ -428,6 +529,9 @@ func (s *Server) seoThemeFileArtifact(ctx context.Context, stage db.SEOClaimedWo
 			StaticCheck: proof.StaticProof, NativeVersion: proof.WordPressVersion}}
 	if impact != "" {
 		a.Adapter, a.TemplateEvidence = themeartifact.ClassicDirectoryAdapter, impact
+	}
+	if coverage != nil {
+		a.Adapter, a.Evidence.BatchEvidence = themeartifact.ClassicBatchedAdapter, coverage
 	}
 	for _, route := range policy.Routes {
 		result := themeartifact.Check{Route: route}
@@ -451,38 +555,81 @@ func (s *Server) seoThemeFileArtifact(ctx context.Context, stage db.SEOClaimedWo
 		Connection: prepared.Run.Connection, ConnectionRevision: prepared.Run.ConnectionRevision}, nil
 }
 
-func (s *Server) verifySEORestoredTheme(ctx context.Context, connection db.SEOBridgeConnection, site, task string, op db.SEOTemplateFileRelease) bool {
+func (s *Server) checkSEOClassicTemplateBatch(ctx context.Context, connection db.SEOBridgeConnection, op db.SEOTemplateFileRelease,
+	proof db.SEOTemplatePreviewProof, routes []string) seoTemplateReadbackResult {
 	client, identity, err := s.releaseClient(ctx, connection)
 	if err != nil {
-		return false
+		return seoTemplateReadbackResult{Result: "unavailable", Reason: "native_identity_unavailable"}
+	}
+	for _, route := range routes {
+		public := s.checkSEOTemplateRender(ctx, connection.Origin, op.Artifact.Theme, route, proof, connection.Site)
+		if public != seoTemplatePublicMatched {
+			return seoTemplatePublicObservation(public, route)
+		}
+		index := slices.IndexFunc(op.Artifact.Evidence.Checks, func(check themeartifact.Check) bool { return check.Route == route })
+		if index < 0 {
+			return seoTemplateReadbackResult{Result: "conflict", Reason: "route_evidence_unavailable", Route: route}
+		}
+		native, err := client.DiscoverActiveTemplate(ctx, identity, route)
+		if err != nil || native.Status != "resolved" {
+			return seoTemplateReadbackResult{Result: "unavailable", Reason: "public_template_discovery_unavailable", Route: route}
+		}
+		if native.Source.Hash != op.Artifact.Evidence.Checks[index].Source || native.Theme != op.Artifact.Theme {
+			return seoTemplateReadbackResult{Result: "conflict", Reason: "native_object_version_changed", Route: route}
+		}
+	}
+	return seoTemplatePublicObservation(seoTemplatePublicMatched, "")
+}
+
+func (s *Server) checkSEORestoredTheme(ctx context.Context, connection db.SEOBridgeConnection, site, task string, op db.SEOTemplateFileRelease,
+	routes []string) seoTemplateReadbackResult {
+	client, identity, err := s.releaseClient(ctx, connection)
+	if err != nil {
+		return seoTemplateReadbackResult{Result: "unavailable", Reason: "native_identity_unavailable"}
 	}
 	artifact := op.Artifact
-	for _, route := range artifact.Evidence.Checks {
-		render, err := wordpress.ProbeTemplateRender(ctx, connection.Origin, route.Route, s.seoWordPressTransport)
+	for _, route := range routes {
+		render, err := wordpress.ProbeTemplateRender(ctx, connection.Origin, route, s.seoWordPressTransport)
 		page := render.Page
-		if err != nil || page.Status != http.StatusOK || !sameSEOAssetPath(page.URL, connection.Origin, route.Route) || !page.MainFound {
-			return false
+		if err == nil && page.Status == http.StatusInternalServerError && sameSEOAssetPath(page.URL, connection.Origin, route) {
+			return seoTemplatePublicObservation(seoTemplatePublicRenderFailure, route)
 		}
-		if expected := op.OriginalPublic[route.Route]; expected != "" && expected != render.Digest {
-			return false
+		if err != nil || page.Status != http.StatusOK || !sameSEOAssetPath(page.URL, connection.Origin, route) || !page.MainFound {
+			return seoTemplatePublicObservation(seoTemplatePublicUnavailable, route)
 		}
-		if !render.HasStylesheets(ctx, artifact.Theme, op.OriginalStyles[route.Route]) {
-			return false
+		if expected := op.OriginalPublic[route]; expected != "" && expected != render.Digest {
+			return seoTemplatePublicObservation(seoTemplatePublicMismatch, route)
 		}
-		if s.checkSEOTemplateComputedStyles(ctx, connection.Origin, route.Route, op.OriginalComputed[route.Route], site) != seoTemplatePublicMatched {
-			return false
+		expectedOriginal, ok := op.OriginalObserved[route]
+		if op.Artifact.Evidence.BatchEvidence != nil && (!ok || !expectedOriginal.Valid()) {
+			return seoTemplatePublicObservation(seoTemplatePublicUnavailable, route)
 		}
-		native, err := client.DiscoverActiveTemplate(ctx, identity, route.Route)
+		if ok {
+			actual := seoTemplateOriginalPublic(render)
+			if expectedOriginal.RenderHash != actual.RenderHash || expectedOriginal.BodyHash != actual.BodyHash || expectedOriginal.NoIndex != actual.NoIndex {
+				return seoTemplatePublicObservation(seoTemplatePublicMismatch, route)
+			}
+		}
+		if !render.HasStylesheets(ctx, artifact.Theme, op.OriginalStyles[route]) {
+			return seoTemplatePublicObservation(seoTemplatePublicMismatch, route)
+		}
+		if computed := s.checkSEOTemplateComputedStyles(ctx, connection.Origin, route, op.OriginalComputed[route], site); computed != seoTemplatePublicMatched {
+			return seoTemplatePublicObservation(computed, route)
+		}
+		native, err := client.DiscoverActiveTemplate(ctx, identity, route)
 		if err != nil || native.Status != "resolved" || native.Theme != artifact.Theme {
-			return false
+			return seoTemplateReadbackResult{Result: "unavailable", Reason: "public_template_discovery_unavailable", Route: route}
 		}
 		var expected string
 		err = s.m.pg.QueryRowContext(ctx, `SELECT v.digest FROM seo.template_implementation_runs run JOIN seo.template_source_versions v
 ON v.site_id=run.site_id AND v.id::text=run.record->'evidence_versions'->>$3
-WHERE (run.site_id,run.task_id)=($1,$2) AND v.route=$3`, site, task, route.Route).Scan(&expected)
-		if err != nil || native.Digest != expected {
-			return false
+WHERE (run.site_id,run.task_id)=($1,$2) AND v.route=$3`, site, task, route).Scan(&expected)
+		if err != nil {
+			return seoTemplateReadbackResult{Result: "unavailable", Reason: "original_source_unavailable", Route: route}
+		}
+		if native.Digest != expected {
+			return seoTemplateReadbackResult{Result: "conflict", Reason: "native_object_version_changed", Route: route}
 		}
 	}
-	return true
+	return seoTemplatePublicObservation(seoTemplatePublicMatched, "")
 }

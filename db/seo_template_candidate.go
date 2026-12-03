@@ -57,6 +57,7 @@ type SEOTemplateImplementationRequest struct {
 	Elementor          *wordpress.ElementorDocument   `json:"native_elementor,omitempty"`
 	Impact             *SEOTemplateImpactManifest     `json:"impact,omitempty"`
 	DirectoryBasis     string                         `json:"directory_basis_hash,omitempty"`
+	BatchContract      string                         `json:"batch_contract,omitempty"`
 }
 
 type SEOTemplateImplementationRun struct {
@@ -100,6 +101,7 @@ type SEOTemplateCandidateInput struct {
 	Candidate      *SEOTemplateCandidate        `json:"prior_candidate,omitempty"`
 	CandidateFiles []SEOTemplateProposedChange  `json:"candidate_files,omitempty"`
 	Review         *SEOTemplateCodeReview       `json:"prior_review,omitempty"`
+	ImpactSummary  *SEOTemplateModelImpact      `json:"impact_summary,omitempty"`
 }
 
 func IsSEOTemplateCandidateStage(kind string) bool {
@@ -107,8 +109,12 @@ func IsSEOTemplateCandidateStage(kind string) bool {
 }
 
 func (s SEOTemplateImplementationSettings) valid(discoveryRoutes []string) bool {
+	return s.validWithLimit(discoveryRoutes, seoMaxTaskPaths)
+}
+
+func (s SEOTemplateImplementationSettings) validWithLimit(discoveryRoutes []string, routeLimit int) bool {
 	if !seoClassicThemeSlug.MatchString(s.Theme) ||
-		len(s.Files) == 0 || len(s.Files) > 4 || !validSEOPaths(s.Routes) || len(s.Routes) == 0 ||
+		len(s.Files) == 0 || len(s.Files) > 4 || !validSEOPathList(s.Routes, routeLimit) || len(s.Routes) == 0 ||
 		s.MaxRepairs < 0 || s.MaxRepairs > 2 {
 		return false
 	}
@@ -147,6 +153,11 @@ func (d *DB) CreateSEOTemplateImplementation(ctx context.Context, request SEOTem
 		paths = append(paths, path)
 	}
 	slices.Sort(paths)
+	if request.BatchContract == seoTemplateBatchContract && len(paths) > seoMaxTaskPaths {
+		// Generic workflow paths are the model projection. The immutable
+		// implementation run holds all routes for preview and authorization.
+		paths = paths[:seoMaxTaskPaths]
+	}
 	task := SEOTaskRequest{SiteID: request.Site, Kind: SEOWorkflowKind, Goal: request.Goal, Paths: paths}
 	return d.createSEOSharedTask(ctx, task, key, "", "", nil, nil, nil, nil, nil, nil, &request)
 }
@@ -161,6 +172,11 @@ func prepareSEOTemplateImplementation(ctx context.Context, tx *sql.Tx, req SEOTe
 	}
 	if err := requireSEOTemplatePolicyOwner(ctx, tx, p); err != nil {
 		return nil, err
+	}
+	if req.BatchContract != "" && (req.BatchContract != seoTemplateBatchContract ||
+		req.Impact == nil || len(req.Impact.Routes) <= seoMaxTaskPaths) ||
+		req.Impact != nil && len(req.Impact.Routes) > seoMaxTaskPaths && req.BatchContract != seoTemplateBatchContract {
+		return nil, ErrSEOReleaseAuthority
 	}
 	implementation := p.Settings.Implementation
 	if p.Settings.Directory != nil {
@@ -378,6 +394,17 @@ func (d *DB) BuildSEOTemplateCandidateInput(ctx context.Context, stage SEOClaime
 		input.Run.Block = &reference
 	}
 	input.Run.SourceManifest = nil
+	if run.UsesBatchedEvidence() {
+		input.ImpactSummary = &SEOTemplateModelImpact{Digest: run.Impact.Digest,
+			RouteCount: len(run.Impact.Routes), DirectoryVersion: run.Impact.DirectoryVersion}
+		input.Run.Impact = nil
+		input.Run.Policy.Routes = run.workflowPaths()
+		input.Run.Native = run.Native[:min(len(run.Native), seoMaxTaskPaths)]
+		input.Run.Evidence = make(map[string]string, seoMaxTaskPaths)
+		for _, path := range input.Run.Policy.Routes {
+			input.Run.Evidence[path] = run.Evidence[path]
+		}
+	}
 	revision := stage.Definition.ProposalRevision
 	if stage.Type == SEOTemplateCodeReviewStage || revision > 1 {
 		var raw []byte
@@ -603,7 +630,7 @@ func advanceSEOTemplateCandidate(ctx context.Context, tx *sql.Tx, w lockedSEOWor
 			if !run.Preview {
 				return closeSEOWorkflow(ctx, tx, w, "done", "template_code_review_passed")
 			}
-			spec := workflowSystemStage(SEOTemplatePreviewStage, SEOTechnicalRole, "在隔离 WordPress 中核验候选模板和实际渲染", run.Policy.Routes, revision, []string{stage.Key})
+			spec := workflowSystemStage(SEOTemplatePreviewStage, SEOTechnicalRole, "在隔离 WordPress 中核验候选模板和实际渲染", run.workflowPaths(), revision, []string{stage.Key})
 			spec.ContractVersion, spec.TokenBudget = seoHostStageContract, 0
 			return nil, insertSEOWorkflowStage(ctx, tx, w.site, w.task, w.shared, w.exploration, 0,
 				SEOTemplatePreviewStage, w.generation, 1, spec, SEOModelSnapshot{})
@@ -621,7 +648,7 @@ func advanceSEOTemplateCandidate(ctx context.Context, tx *sql.Tx, w lockedSEOWor
 	if err := json.Unmarshal(raw, &models); err != nil {
 		return nil, err
 	}
-	return nil, insertSEOTemplateCandidateStage(ctx, tx, w, next, revision, run.Policy.Routes, []string{stage.Key}, 0, models[role])
+	return nil, insertSEOTemplateCandidateStage(ctx, tx, w, next, revision, run.workflowPaths(), []string{stage.Key}, 0, models[role])
 }
 
 type SEOReviewedTemplateCandidate struct {
@@ -703,7 +730,7 @@ func continueSEOTemplateRenderRepair(ctx context.Context, tx *sql.Tx, w lockedSE
 		return false, err
 	}
 	return true, insertSEOTemplateCandidateStage(ctx, tx, w, SEOTemplateImplementationStage, revision+1,
-		run.Policy.Routes, nil, 0, model)
+		run.workflowPaths(), nil, 0, model)
 }
 
 func seoTemplateLatestCandidateRevision(ctx context.Context, tx *sql.Tx, site, task string) (int, error) {

@@ -52,3 +52,31 @@ func TestSEOTemplateStyleRemovalDiffersFromInapplicability(t *testing.T) {
 		t.Fatal("verified removal was confused with a node that never applied to another route")
 	}
 }
+
+func TestSEOTemplateBatchesRequireApplicableStyle(t *testing.T) {
+	probe := wordpress.TemplateComputedStyle{Selector: ".old", Property: "display", OriginalSelector: ".old", Missing: true}
+	missing := wordpress.TemplateComputedStyle{Selector: probe.Selector, Property: probe.Property, Missing: true}
+	old := wordpress.TemplateComputedStyle{Selector: probe.Selector, Property: probe.Property, Value: "block"}
+	makeBatch := func(number int, route string, before wordpress.TemplateComputedStyle) SEOTemplateFrameDigest {
+		t.Helper()
+		packet := SEOTemplateRenderedPreview{BatchNumber: number,
+			StyleBaseline: []SEOTemplateFrameDigest{{Route: route, Width: 1440, ComputedStyles: []wordpress.TemplateComputedStyle{before}}},
+			Captures:      []SEOTemplateRenderCapture{{Route: route, Width: 1440, ComputedStyles: []wordpress.TemplateComputedStyle{missing}}}}
+		if err := packet.ResolveRouteStyles([]wordpress.TemplateComputedStyle{probe}); err != nil {
+			t.Fatal(err)
+		}
+		return SEOTemplateFrameDigest{Route: route, Width: 1440, ComputedStyles: packet.Captures[0].ComputedStyles,
+			StyleRequirements: packet.Captures[0].StyleRequirements}
+	}
+	first := makeBatch(1, "/", missing)
+	proof := SEOTemplatePreviewProof{ImpactManifest: wordpress.Digest("style impact"), StyleProbes: []wordpress.TemplateComputedStyle{probe},
+		Frames: []SEOTemplateFrameDigest{first}}
+	if first.StyleRequirements[0].Status != templateStyleNotApplicable || proof.hasApplicableBatchStyles() {
+		t.Fatalf("an entirely inapplicable candidate passed the combined style gate: %+v", first.StyleRequirements)
+	}
+	later := makeBatch(2, "/article/", old)
+	proof.Frames = append(proof.Frames, later)
+	if later.StyleRequirements[0].Status != templateStyleAbsent || !proof.hasApplicableBatchStyles() {
+		t.Fatalf("the later confirmed removal did not satisfy the combined style gate: %+v", later.StyleRequirements)
+	}
+}

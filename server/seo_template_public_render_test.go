@@ -36,10 +36,12 @@ func TestWordPressTemplateResponsivePublicProof(t *testing.T) {
 		directoryAfter
 		directoryArticleMissing
 		directoryHomeUnexpected
+		blockRestoreStyleChanged
 	)
 	const (
 		oldBlockMarkup = `<main><div class="old-layout"><p>相同正文</p></div></main>`
 		newBlockMarkup = `<main><div class="approved-layout"><p>相同正文</p></div></main>`
+		oldBlockStyle  = `<style>.old-layout {color: rgb(230, 10, 20)}</style>`
 		classicBefore  = `<style>div.feature {background-color: red;} @media(max-width:500px){div.feature{background-color: orange}}</style><main><div class="feature"><p>相同正文</p></div></main>`
 		classicAfter   = `<style>div.feature {background-color: green;} @media(max-width:500px){div.feature{background-color: blue}}</style><main><div class="feature"><p>相同正文</p></div></main>`
 		elementorCSS   = "/wp-content/uploads/elementor/css/post-8.css"
@@ -80,9 +82,11 @@ func TestWordPressTemplateResponsivePublicProof(t *testing.T) {
 		var markup string
 		switch phase.Load() {
 		case blockOld:
-			markup = oldBlockMarkup
+			markup = oldBlockStyle + oldBlockMarkup
 		case blockNew:
 			markup = newBlockMarkup
+		case blockRestoreStyleChanged:
+			markup = strings.Replace(oldBlockStyle, "230, 10, 20", "20, 10, 230", 1) + oldBlockMarkup
 		case classicOld:
 			markup = classicBefore
 		case classicDesktop:
@@ -160,6 +164,33 @@ func TestWordPressTemplateResponsivePublicProof(t *testing.T) {
 	block := proofFromPreview(newBlockMarkup, blockProbes, blockNew)
 	check(blockOld, block, seoTemplatePublicMismatch)
 	check(blockNew, block, seoTemplatePublicMatched)
+	t.Run("OriginalAndCandidateSelectorsDuringRestore", func(t *testing.T) {
+		probe := wordpress.TemplateComputedStyle{Selector: "div.approved-layout", OriginalSelector: "div.old-layout", Property: "color"}
+		approved := db.SEOTemplatePreviewProof{StyleProbes: []wordpress.TemplateComputedStyle{probe}}
+		for _, width := range []int{1440, 412} {
+			approved.Frames = append(approved.Frames, db.SEOTemplateFrameDigest{Route: "/", Width: width,
+				ComputedStyles: []wordpress.TemplateComputedStyle{{Selector: probe.Selector, Property: probe.Property, Value: "rgb(20, 10, 230)"}}})
+		}
+		phase.Store(blockOld)
+		frames, ok := s.captureSEOTemplateOriginalStyles(t.Context(), wpFixtureOrigin, "/", approved, wpFixtureSite)
+		if !ok || len(frames) != 2 {
+			t.Fatalf("missing absolute restoration baseline: %+v", frames)
+		}
+		for _, frame := range frames {
+			if len(frame.ComputedStyles) != 2 || !frame.ComputedStyles[0].Missing || frame.ComputedStyles[0].Selector != probe.Selector ||
+				frame.ComputedStyles[1].Selector != probe.OriginalSelector || frame.ComputedStyles[1].Value != "rgb(230, 10, 20)" {
+				t.Fatalf("unexpected original style at %dpx: %+v", frame.Width, frame.ComputedStyles)
+			}
+		}
+		phase.Store(blockRestoreStyleChanged)
+		if result := s.checkSEOTemplateComputedStyles(t.Context(), wpFixtureOrigin, "/", frames, wpFixtureSite); result != seoTemplatePublicMismatch {
+			t.Fatalf("wrong original selector color passed restoration: %v", result)
+		}
+		phase.Store(blockOld)
+		if result := s.checkSEOTemplateComputedStyles(t.Context(), wpFixtureOrigin, "/", frames, wpFixtureSite); result != seoTemplatePublicMatched {
+			t.Fatalf("actual original style did not verify: %v", result)
+		}
+	})
 	partial := block
 	partial.Frames = append([]db.SEOTemplateFrameDigest(nil), block.Frames...)
 	partial.Frames[1].ComputedStyles = nil

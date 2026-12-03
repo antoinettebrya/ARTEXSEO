@@ -5,16 +5,23 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/google/uuid"
 )
 
 const SEOTemplateVisualStage = "template_visual_qa"
 
+var ErrSEOTemplateVisualBudget = errors.New("template_visual_budget_exceeded")
+
 type SEOTemplateVisualWork struct {
 	AttemptID string
 	Frames    []SEOTemplateRenderCapture
 	Result    *SEOTemplateVisualResult
+	Batch     int
+	Total     int
+	BatchHash string
+	Budget    int
 }
 
 type SEOTemplateVisualResult struct {
@@ -25,6 +32,8 @@ type SEOTemplateVisualResult struct {
 	InputTokens    int    `json:"input_tokens"`
 	OutputTokens   int    `json:"output_tokens"`
 	ImpactManifest string `json:"impact_manifest_sha256,omitempty"`
+	Batch          int    `json:"batch_number,omitempty"`
+	BatchHash      string `json:"batch_sha256,omitempty"`
 }
 
 func (d *DB) BeginSEOTemplateVisual(ctx context.Context, shared, intent int64, token string,
@@ -45,7 +54,7 @@ func (d *DB) BeginSEOTemplateVisual(ctx context.Context, shared, intent int64, t
 	var raw []byte
 	err = tx.q.QueryRowContext(ctx, `SELECT result.record FROM seo.template_visual_attempts a
 LEFT JOIN seo.template_visual_results result ON (result.site_id,result.attempt_id)=(a.site_id,a.id)
-WHERE (a.site_id,a.task_id,a.candidate_sha256)=($1,$2,$3)`, task.site, task.task, candidate).Scan(&raw)
+WHERE (a.site_id,a.task_id,a.candidate_sha256)=($1,$2,$3) AND a.batch_number=0`, task.site, task.task, candidate).Scan(&raw)
 	if err == nil {
 		if len(raw) == 0 {
 			work.Result = &SEOTemplateVisualResult{Status: "unknown", Candidate: candidate, Reason: "template_visual_delivery_unknown", ImpactManifest: impact}
@@ -76,11 +85,31 @@ WHERE profile.id=$1 AND profile.seo_revoked_at IS NULL AND EXISTS(
 	if err != nil {
 		return work, err
 	}
+	routes := run.Policy.Routes
+	if run.UsesBatchedEvidence() {
+		batch, prior, err := nextSEOTemplateVisualBatch(tx, run, task, candidate, model.SEOProfileRef)
+		if err != nil {
+			return work, err
+		}
+		if prior != nil {
+			work.Result = prior
+			return work, tx.Commit()
+		}
+		work.Batch, work.Total, work.BatchHash = batch.Number, len(run.RouteBatches()), batch.digest()
+		work.Budget, err = remainingSEOTemplateVisualBudget(tx, task)
+		if err != nil {
+			return work, err
+		}
+		if work.Budget < 1 {
+			return work, ErrSEOTemplateVisualBudget
+		}
+		routes = batch.Routes
+	}
 	rows, err := tx.q.QueryContext(ctx, `SELECT f.route,f.width,f.image
 FROM seo.template_preview_frames f JOIN seo.template_preview_results v USING(site_id,task_id,revision)
 WHERE (v.site_id,v.task_id)=($1,$2) AND v.record->>'candidate_sha256'=$3
-AND COALESCE(v.record->>'impact_manifest_sha256','')=$4 ORDER BY f.route,f.width DESC`,
-		task.site, task.task, candidate, impact)
+AND COALESCE(v.record->>'impact_manifest_sha256','')=$4 AND f.route=ANY($5::text[]) ORDER BY f.route,f.width DESC`,
+		task.site, task.task, candidate, impact, routes)
 	if err != nil {
 		return work, err
 	}
@@ -90,11 +119,15 @@ AND COALESCE(v.record->>'impact_manifest_sha256','')=$4 ORDER BY f.route,f.width
 			rows.Close()
 			return work, err
 		}
+		if !slices.Contains(routes, frame.Route) {
+			rows.Close()
+			return work, ErrSEOTaskInput
+		}
 		work.Frames = append(work.Frames, frame)
 	}
 	err = rows.Err()
 	rows.Close()
-	if err != nil || len(work.Frames) != 2*len(run.Policy.Routes) {
+	if err != nil || len(work.Frames) != 2*len(routes) {
 		if err == nil {
 			err = ErrSEOTaskInput
 		}
@@ -105,8 +138,8 @@ AND COALESCE(v.record->>'impact_manifest_sha256','')=$4 ORDER BY f.route,f.width
 	if err != nil {
 		return work, err
 	}
-	_, err = tx.q.ExecContext(ctx, `INSERT INTO seo.template_visual_attempts(site_id,id,task_id,candidate_sha256,profile)
-VALUES($1,$2,$3,$4,$5)`, task.site, work.AttemptID, task.task, candidate, raw)
+	_, err = tx.q.ExecContext(ctx, `INSERT INTO seo.template_visual_attempts(site_id,id,task_id,candidate_sha256,profile,batch_number,batch_sha256)
+VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,''))`, task.site, work.AttemptID, task.task, candidate, raw, work.Batch, work.BatchHash)
 	if err != nil {
 		return work, err
 	}
@@ -123,7 +156,7 @@ func (d *DB) FinishSEOTemplateVisual(ctx context.Context, shared, intent int64, 
 	if err != nil {
 		return err
 	}
-	if run.ImpactDigest() != result.ImpactManifest {
+	if run.ImpactDigest() != result.ImpactManifest || run.UsesBatchedEvidence() != (result.Batch > 0) {
 		return ErrSEOReleaseAuthority
 	}
 	raw, err := json.Marshal(result)
@@ -132,14 +165,23 @@ func (d *DB) FinishSEOTemplateVisual(ctx context.Context, shared, intent int64, 
 	}
 	updated, err := tx.q.ExecContext(ctx, `INSERT INTO seo.template_visual_results(site_id,attempt_id,record)
 SELECT site_id,id,$5 FROM seo.template_visual_attempts
-WHERE (site_id,task_id,id,candidate_sha256)=($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
-		task.site, task.task, attempt, result.Candidate, raw)
+WHERE (site_id,task_id,id,candidate_sha256,batch_number)=($1,$2,$3,$4,$6)
+AND COALESCE(batch_sha256,'')=$7 ON CONFLICT DO NOTHING`,
+		task.site, task.task, attempt, result.Candidate, raw, result.Batch, result.BatchHash)
 	if err != nil {
 		return err
 	}
 	count, err := updated.RowsAffected()
 	if err != nil || count != 1 {
 		return ErrIntentClaimLost
+	}
+	if result.Status == "passed" && result.Batch > 0 && result.Batch == len(run.RouteBatches()) {
+		if err := sealSEOTemplateBatchVisual(tx, run, task, result.Candidate); err != nil {
+			if errors.Is(err, ErrSEOTemplateBatchExpired) {
+				return errors.Join(err, tx.Commit())
+			}
+			return err
+		}
 	}
 	return tx.Commit()
 }

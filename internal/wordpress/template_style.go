@@ -239,7 +239,7 @@ func (s templateMarkupStyle) selector(previous templateMarkupStyle) string {
 	// over generic WordPress wrapper classes shared with unrelated containers.
 	classes := strings.Fields(s.class + " " + s.block["className"])
 	oldClasses := strings.Fields(previous.class + " " + previous.block["className"])
-	for _, class := range classes {
+	for _, class := range slices.Backward(classes) {
 		if !slices.Contains(oldClasses, class) && templateIdentifier.MatchString(class) {
 			return s.tag + "." + class
 		}

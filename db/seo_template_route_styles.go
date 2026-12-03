@@ -2,6 +2,7 @@ package db
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/Autumn-27/artex/internal/wordpress"
 )
@@ -27,7 +28,7 @@ type seoTemplateStyleSlot struct {
 }
 
 func (preview *SEOTemplateRenderedPreview) ResolveRouteStyles(probes []wordpress.TemplateComputedStyle) error {
-	resolved, err := resolveSEOTemplateStyleRequirements(probes, preview.Captures, preview.StyleBaseline)
+	resolved, err := resolveSEOTemplateStyleRequirements(probes, preview.Captures, preview.StyleBaseline, preview.BatchNumber > 0)
 	if err != nil {
 		return err
 	}
@@ -36,6 +37,24 @@ func (preview *SEOTemplateRenderedPreview) ResolveRouteStyles(probes []wordpress
 		capture.StyleRequirements = resolved[seoTemplateStyleSlot{capture.Route, capture.Width}]
 	}
 	return nil
+}
+
+// A batch can consist entirely of routes to which an explicitly mapped
+// selector does not apply. The joined preview must still prove that the
+// candidate actually changed or removed each targeted selector somewhere.
+func (proof SEOTemplatePreviewProof) hasApplicableBatchStyles() bool {
+	for i, probe := range proof.StyleProbes {
+		required := templateStylePresent
+		if probe.Missing {
+			required = templateStyleAbsent
+		}
+		if !slices.ContainsFunc(proof.Frames, func(frame SEOTemplateFrameDigest) bool {
+			return i < len(frame.StyleRequirements) && frame.StyleRequirements[i].Status == required && proof.RequiredFrameStylesObserved(frame)
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 func (proof SEOTemplatePreviewProof) RequiredFrameStylesObserved(frame SEOTemplateFrameDigest) bool {
@@ -81,7 +100,7 @@ func (proof SEOTemplatePreviewProof) RequiredFrameStylesObserved(frame SEOTempla
 // original selector is known, an independently captured public baseline
 // distinguishes a route where it does not apply from one broken by the change.
 func resolveSEOTemplateStyleRequirements(probes []wordpress.TemplateComputedStyle, captures []SEOTemplateRenderCapture,
-	baseline []SEOTemplateFrameDigest) (map[seoTemplateStyleSlot][]SEOTemplateStyleRequirement, error) {
+	baseline []SEOTemplateFrameDigest, batched bool) (map[seoTemplateStyleSlot][]SEOTemplateStyleRequirement, error) {
 	if len(probes) == 0 {
 		return nil, nil
 	}
@@ -128,7 +147,7 @@ func resolveSEOTemplateStyleRequirements(probes []wordpress.TemplateComputedStyl
 			case !probe.Missing && !actual.Missing && (probe.Value == "" || actual.Value == probe.Value):
 				status = templateStylePresent
 			case actual.Missing && before[i].Missing && probe.OriginalSelector != "" &&
-				(probe.Missing && seenBefore[i] || !probe.Missing && seenAfter[i]):
+				(batched || probe.Missing && seenBefore[i] || !probe.Missing && seenAfter[i]):
 				status = templateStyleNotApplicable
 			default:
 				return nil, ErrSEOTemplateStyleRelationship

@@ -12,11 +12,12 @@ import (
 
 	"github.com/Autumn-27/artex/internal/wordpress"
 	"github.com/Autumn-27/artex/internal/wordpress/themeartifact"
+	"github.com/Autumn-27/artex/internal/wordpress/templateproof"
 )
 
 const (
 	seoTemplateClassicAdapter      = "classic_theme"
-	seoTemplateDirectoryRouteLimit = 12
+	seoTemplateDirectoryRouteLimit = templateproof.MaxRoutes
 )
 
 type SEOTemplateDirectorySettings struct {
@@ -355,7 +356,7 @@ func currentSEOTemplateDirectory(ctx context.Context, q seoTemplateDirectoryQuer
 			semantic.Routes[i].Observation = ""
 		}
 		op.BasisHash = wordpress.Digest(semantic)
-		op.Priority = min(len(op.Impact.Routes), seoTemplateDirectoryRouteLimit)
+		op.Priority = min(len(op.Impact.Routes), seoMaxTaskPaths)
 		op.Basis = "directory_first_review"
 		out = append(out, *op)
 	}
@@ -416,7 +417,7 @@ func (op SEOTemplateDirectoryOperation) implementation(s *SEOTemplateDirectorySe
 	default:
 		return out, ErrSEOReleaseAuthority
 	}
-	if !out.valid(out.Routes) || !op.Impact.Valid() || op.Impact.Coverage != "complete" || len(op.Impact.Unresolved) != 0 {
+	if !out.validWithLimit(out.Routes, seoTemplateDirectoryRouteLimit) || !op.Impact.Valid() || op.Impact.Coverage != "complete" || len(op.Impact.Unresolved) != 0 {
 		return out, ErrSEOReleaseAuthority
 	}
 	return out, nil

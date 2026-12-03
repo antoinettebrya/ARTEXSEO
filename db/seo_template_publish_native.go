@@ -106,10 +106,11 @@ func (d *DB) PrepareSEONativeTemplateRelease(ctx context.Context, shared, intent
 	}
 	var revision int
 	var expected, previewNative string
-	err = tx.q.QueryRowContext(ctx, `SELECT c.revision,c.record#>>'{changes,0,target_sha256}',COALESCE(preview.record->>'native_target_sha256','')
+	var previewRaw []byte
+	err = tx.q.QueryRowContext(ctx, `SELECT c.revision,c.record#>>'{changes,0,target_sha256}',COALESCE(preview.record->>'native_target_sha256',''),preview.record
 FROM seo.template_candidates c JOIN seo.template_code_reviews review USING(site_id,task_id,revision)
 JOIN seo.template_preview_results preview USING(site_id,task_id,revision)
-JOIN seo.template_visual_attempts visual ON (visual.site_id,visual.task_id,visual.candidate_sha256)=(c.site_id,c.task_id,c.candidate_sha256)
+JOIN seo.template_visual_attempts visual ON (visual.site_id,visual.task_id,visual.candidate_sha256)=(c.site_id,c.task_id,c.candidate_sha256) AND visual.batch_number=0
 JOIN seo.template_visual_results result ON (result.site_id,result.attempt_id)=(visual.site_id,visual.id)
 WHERE (c.site_id,c.task_id,c.candidate_sha256)=($1,$2,$3) AND review.verdict='passed'
 AND result.record->>'status'='passed'
@@ -122,7 +123,7 @@ AND 3=(SELECT count(*) FROM public.llm_profiles p WHERE p.seo_revoked_at IS NULL
  NULLIF(visual.profile->>'profile_id','')::bigint))
 AND ($4 OR preview.created_at>clock_timestamp()-interval '20 minutes')
 AND c.revision=(SELECT max(x.revision) FROM seo.template_candidates x WHERE (x.site_id,x.task_id)=(c.site_id,c.task_id))`,
-		task.site, task.task, candidate, op.Parent != "", impact).Scan(&revision, &expected, &previewNative)
+		task.site, task.task, candidate, op.Parent != "", impact).Scan(&revision, &expected, &previewNative, &previewRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSEOReleaseAuthority
 	}
@@ -134,8 +135,37 @@ AND c.revision=(SELECT max(x.revision) FROM seo.template_candidates x WHERE (x.s
 	}
 	action := "apply"
 	if op.Parent == "" {
+		now, err := tx.Clock()
+		if err != nil {
+			return err
+		}
+		if err := requireSEOTemplateBatchEvidence(tx, run, task.task, candidate, op.Evidence.BatchEvidence, now); err != nil {
+			return err
+		}
 		if op.TargetVersion != expected || op.BaseVersion != sourceVersion {
 			return ErrSEOReleaseAuthority
+		}
+		if run.UsesBatchedEvidence() {
+			var proof SEOTemplatePreviewProof
+			if json.Unmarshal(previewRaw, &proof) != nil ||
+				len(proof.Frames) != len(op.Evidence.Preview) || len(proof.OriginalPublic) != len(original) {
+				return ErrSEOReleaseAuthority
+			}
+			for i, frame := range proof.Frames {
+				if op.Evidence.Preview[i] != (wordpress.TemplatePreviewProof{Path: frame.Route, Width: frame.Width, Hash: frame.SHA}) {
+					return ErrSEOReleaseAuthority
+				}
+			}
+			for path, before := range proof.OriginalPublic {
+				for _, frame := range proof.OriginalComputed {
+					if frame.Route == path {
+						before.ComputedStyles = append(before.ComputedStyles, frame)
+					}
+				}
+				if wordpress.Digest(before) != wordpress.Digest(original[path]) {
+					return ErrSEOReleaseAuthority
+				}
+			}
 		}
 	} else {
 		action = "restore"
@@ -160,6 +190,7 @@ AND event.event='readback_pending'`, task.site, task.task, op.Parent).Scan(&comm
 		}
 		if json.Unmarshal(command, &parent) != nil || json.Unmarshal(evidence, &receipt) != nil ||
 			!receipt.Matches(parent) || parent.Evidence.ImpactManifest != impact ||
+			wordpress.Digest(op.Evidence.BatchEvidence) != wordpress.Digest(parent.Evidence.BatchEvidence) ||
 			op.BaseVersion != receipt.AfterVersion || op.TargetVersion != before {
 			return ErrSEOReleaseAuthority
 		}

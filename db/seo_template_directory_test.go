@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/internal/wordpress"
+	"github.com/Autumn-27/artex/internal/wordpress/templateproof"
 	"github.com/Autumn-27/artex/internal/wordpress/themeartifact"
 	"github.com/google/uuid"
 )
@@ -163,11 +164,13 @@ func newSEOTemplateDirectoryFixture(t *testing.T, database string) seoTemplateDi
 	request := func(selection SEOTemplateImplementationDue) SEOTemplateImplementationRequest {
 		op := selection.Directory
 		digest := wordpress.Hash([]byte(body[op.NativeID]))
-		return SEOTemplateImplementationRequest{Site: f.site, Connection: conn.ID, ConnectionRevision: conn.Revision,
+		req := SEOTemplateImplementationRequest{Site: f.site, Connection: conn.ID, ConnectionRevision: conn.Revision,
 			PolicyRevision: 1, Goal: "检查共享任务的冻结目录依据", Evidence: selection.Evidence,
 			Impact: &op.Impact, DirectoryBasis: selection.DirectoryBasis,
 			Files:          []SEOTemplateSourceFile{{Path: op.NativeID, Hash: digest, Text: body[op.NativeID]}},
 			SourceManifest: []themeartifact.File{{Path: op.NativeID, Hash: digest}}}
+		req.EnableBatchedEvidence()
+		return req
 	}
 	return seoTemplateDirectoryFixture{workflowLedgerFixture: f, exec: exec, scan: scan, find: find, due: due,
 		request: request, body: body, builderOverlap: &builderOverlap, policy: policy, connection: conn, owner: owner}
@@ -184,8 +187,9 @@ func TestSEOTemplateDirectoryCoverageFairnessAndNoOp(t *testing.T) {
 	}
 	scan()
 	large := find("header.php")
-	if large.State != "waiting_impact_limit" || len(large.Impact.Routes) != 13 || large.Impact.Coverage != "complete" || !large.Impact.Valid() {
-		t.Fatalf("oversize shared object lost its full influence: %s %s %d", large.State, large.Impact.Coverage, len(large.Impact.Routes))
+	const sharedRoutes = 13
+	if large.State != "ready" || len(large.Impact.Routes) != sharedRoutes || large.Impact.Coverage != "complete" || !large.Impact.Valid() {
+		t.Fatalf("shared object lost its full influence: %s %s %d", large.State, large.Impact.Coverage, len(large.Impact.Routes))
 	}
 	var reviewCadence bool
 	if err := f.d.QueryRowContext(ctx, `SELECT bool_and(r.next_at-v.observed_at BETWEEN interval '24 hours' AND interval '24 hours 1 minute')
@@ -194,8 +198,40 @@ WHERE r.site_id=$1`, f.site).Scan(&reviewCadence); err != nil || !reviewCadence 
 		t.Fatalf("catalog recapture was not scheduled for the shorter review interval: %t %v", reviewCadence, err)
 	}
 	choices := due()
-	if len(choices) != 2 {
-		t.Fatalf("oversize targets blocked the independent objects: %d choices", len(choices))
+	if len(choices) != 4 {
+		t.Fatalf("shared targets blocked the independent objects: %d choices", len(choices))
+	}
+	for _, selected := range choices {
+		name := selected.Directory.NativeID
+		if name != "index.php" && name != "header.php" {
+			continue
+		}
+		id, task, err := f.d.CreateSEOTemplateImplementation(ctx, request(selected), selected.IdempotencyKey(selected.Directory.Version))
+		if err != nil || task == nil {
+			t.Fatalf("admit shared target across batches: %s %v", id, err)
+		}
+		f.task = task
+		if err := f.d.Dequeue(task.ID, false); err != nil {
+			t.Fatal(err)
+		}
+		claim := f.claim("template_implementation-1")
+		frozen, err := readSEOTemplateImplementationRun(ctx, f.d, f.site, id)
+		digest := selected.Directory.Impact.Digest
+		if err != nil || !frozen.UsesBatchedEvidence() || frozen.Impact.Digest != digest ||
+			len(frozen.Evidence) != sharedRoutes || len(frozen.RouteBatches()) != 2 ||
+			len(frozen.RouteBatches()[0]) != 12 || len(frozen.RouteBatches()[1]) != 1 {
+			t.Fatalf("admission did not freeze all 13 routes and two batches: %v", err)
+		}
+		input, err := f.d.BuildSEOTemplateCandidateInput(ctx, claim.stage)
+		if err != nil || input.ImpactSummary == nil || input.ImpactSummary.Digest != digest ||
+			input.ImpactSummary.RouteCount != sharedRoutes || input.Run.Impact != nil || len(input.Run.Evidence) != 12 ||
+			len(claim.stage.Definition.Paths) != 12 {
+			t.Fatalf("model input projected the full run incorrectly: %v", err)
+		}
+		f.dispatch(claim)
+		if terminal := f.finish(claim, `{"changes":[]}`, "", false); terminal == nil || terminal.Status != "done" {
+			t.Fatalf("shared no-op target did not finish: %+v", terminal)
+		}
 	}
 	// A completed deployment invalidates its affected relationship before the
 	// next scheduler tick. The unrelated object in this scope can still run.
@@ -250,8 +286,12 @@ WHERE r.site_id=$1`, f.site).Scan(&reviewCadence); err != nil || !reviewCadence 
 	scan()
 	scan()
 	unchanged := find("exclusive.php")
-	if unchanged.State != "unchanged" || unchanged.Impact.Digest == chosen.Directory.Impact.Digest || len(due()) != 1 {
-		t.Fatalf("equivalent recapture repeated the no-op: %s %s", unchanged.State, unchanged.Impact.Digest)
+	if next := due(); unchanged.State != "unchanged" || unchanged.Impact.Digest == chosen.Directory.Impact.Digest || len(next) != 1 {
+		var pending []string
+		for _, choice := range next {
+			pending = append(pending, choice.Directory.NativeID)
+		}
+		t.Fatalf("equivalent recapture repeated the no-op: %s %s, due %v", unchanged.State, unchanged.Impact.Digest, pending)
 	}
 	if _, _, err = f.d.CreateSEOTemplateImplementation(ctx, request(chosen), "stale-directory-test"); !errors.Is(err, ErrSEOReleaseAuthority) {
 		t.Fatalf("replayed old influence snapshot with a different key: %v", err)
@@ -274,7 +314,7 @@ WHERE r.site_id=$1`, f.site).Scan(&reviewCadence); err != nil || !reviewCadence 
 	var stored int
 	err = f.d.QueryRowContext(ctx, `SELECT jsonb_array_length(record#>'{impact,routes}') FROM seo.template_directory_objects
 WHERE (site_id,connection_id,policy_revision,object_key)=($1,$2,1,$3)`, f.site, conn.ID, large.ObjectKey).Scan(&stored)
-	if err != nil || stored != 13 || len(find("header.php").Impact.Routes) != 13 {
+	if err != nil || stored != sharedRoutes || len(find("header.php").Impact.Routes) != sharedRoutes {
 		t.Fatalf("shared scope disappeared across review cycles: %v", err)
 	}
 	*setup.builderOverlap = true
@@ -306,9 +346,19 @@ WHERE (site_id,connection_id,policy_revision,object_key)=($1,$2,1,$3)`, f.site, 
 	}
 	exec(`INSERT INTO seo.page_catalog_cycles(site_id,connection_id,connection_revision,last_completed_at,last_full_at,watermark)
 VALUES($1,$2,$3,clock_timestamp(),clock_timestamp(),'current-fixture-snapshot')`, f.site, conn.ID, conn.Revision)
+	const assets = templateproof.MaxRoutes - sharedRoutes + 1
+	exec(`INSERT INTO seo.page_assets(site_id,connection_id,object_type,object_id,path,url,title,author_id,remote_modified_at,
+ remote_version,content_format,capability,catalog_cycle)
+SELECT $1,$2,'page',i,'/new-affected-'||i||'/',$3||'/new-affected-'||i||'/', '页面',2,clock_timestamp(),
+ 'fixture','block','observed',1 FROM generate_series(1,$4) i`, f.site, conn.ID, "https://workflow.example", assets)
 	exec(`UPDATE seo.template_route_states SET next_at=clock_timestamp() WHERE site_id=$1`, f.site)
-	scan()
-	scan()
+	for i := 0; i < sharedRoutes+2+assets; i += policy.Batch {
+		scan()
+	}
+	if over := find("header.php"); over.State != "waiting_impact_limit" || over.Impact.Coverage != "complete" ||
+		len(over.Impact.Routes) != templateproof.MaxRoutes+1 || !over.Impact.Valid() {
+		t.Fatalf("oversize manifest failed to preserve its full scope: %s %s %d", over.State, over.Impact.Coverage, len(over.Impact.Routes))
+	}
 	if len(due()) != 2 {
 		t.Fatal("completed inventory did not unlock otherwise ready candidates")
 	}
@@ -397,11 +447,13 @@ func TestSEOTemplateDirectoryReadmitsFailedTaskWithFreshEvidence(t *testing.T) {
 		t.Fatal("retry reused the failed shared task")
 	}
 	f.dispatch(retryClaim)
-	if terminal := f.finish(retryClaim, "", "model_delivery_unknown", false); terminal == nil || terminal.Status != "failed" {
-		t.Fatalf("unknown on the new attempt was not terminal: %+v", terminal)
+	setup.exec(`UPDATE public.tasks SET deadline_at=clock_timestamp()-interval '1 minute' WHERE id=$1`, retryTask.ID)
+	if terminal, err := f.d.ExpireSEOWorkflow(ctx, retryTask.ID); err != nil || terminal == nil || terminal.Status != "timeout" {
+		t.Fatalf("worker loss after dispatch did not expire the task: %+v %v", terminal, err)
 	}
 	setup.exec(`UPDATE public.tasks SET completed_at=clock_timestamp()-interval '1 hour' WHERE id=$1`, retryTask.ID)
-	if got := setup.find("exclusive.php"); got.State != "delivery_unknown" || got.LastTaskID != retriedID || catalogDue() {
+	if got := setup.find("exclusive.php"); got.State != "delivery_unknown" || got.LastTaskID != retriedID ||
+		got.Reason != "workflow_timeout" || catalogDue() {
 		t.Fatalf("unknown response opened a new action: %+v", got)
 	}
 	setup.exec(`UPDATE seo.template_route_states SET next_at=clock_timestamp() WHERE site_id=$1 AND route='/exclusive/'`, f.site)

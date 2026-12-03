@@ -465,6 +465,9 @@ output_hash=encode(sha256(convert_to(($3::jsonb)::text,'UTF8')),'hex'),completed
 			return nil, tx.Commit()
 		}
 		retryLimit := SEOHostMaxAttempts
+		if (stage.Type == SEOTemplatePreviewStage || stage.Type == SEOTemplateVisualStage) && out.Error == SEOTemplateBatchPending {
+			retryLimit = 12
+		}
 		if stage.Type == SEOTemplatePublishStage && out.Retry {
 			pending, err := templateRecoveryPending(ctx, tx, w)
 			if err != nil {
