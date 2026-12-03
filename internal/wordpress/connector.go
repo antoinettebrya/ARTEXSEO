@@ -105,6 +105,10 @@ func New(origin, site string, credential Credential, transport http.RoundTripper
 	if !validOrigin(origin) || site == "" || err != nil {
 		return Connector{}, ErrInvalid
 	}
+	return Connector{origin, site, credential, key, connectorHTTPClient(transport)}, nil
+}
+
+func connectorHTTPClient(transport http.RoundTripper) *http.Client {
 	if transport == nil {
 		transport = &http.Transport{
 			DialContext: pinnedDial, TLSHandshakeTimeout: 2 * time.Second,
@@ -112,10 +116,10 @@ func New(origin, site string, credential Credential, transport http.RoundTripper
 			DisableKeepAlives: true,
 		}
 	}
-	return Connector{origin, site, credential, key, &http.Client{
+	return &http.Client{
 		Transport: transport, Timeout: requestTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}, nil
+	}
 }
 
 func (c Connector) request(ctx context.Context, method, route string, query url.Values, payload []byte, dst any) (int, error) {
