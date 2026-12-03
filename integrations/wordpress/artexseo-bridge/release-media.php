@@ -47,14 +47,16 @@ function artexseo_media_valid_url(string $url): bool {
 function artexseo_media_command(array $wire, array $identity, string $id): string {
     if (!artexseo_bridge_keys($wire, array('contract_version','media_operation_id','site_id','remote_site_identity',
         'connection_id','connection_revision','capability_version','task_id','approval_id','approval_version','path',
-        'manifest_sha256','asset_id','asset_sha256','width','height','alt','data')) ||
+        'manifest_sha256','asset_id','asset_sha256','width','height','alt','data'), array('topic_admission_id')) ||
         $wire['contract_version'] !== ARTEXSEO_MEDIA_CONTRACT || $wire['media_operation_id'] !== $id ||
         $wire['site_id'] !== $identity['site_id'] || $wire['remote_site_identity'] !== $identity['remote_site_identity'] ||
         ($identity['media_contract'] ?? '') !== ARTEXSEO_MEDIA_CONTRACT || !$identity['actions'] ||
         $wire['capability_version'] !== $identity['capability_version'] || !artexseo_bridge_uuid($wire['connection_id']) ||
         !is_int($wire['connection_revision']) || $wire['connection_revision'] < 1 ||
         !artexseo_bridge_uuid($wire['task_id']) || !artexseo_bridge_uuid($wire['approval_id']) || $wire['approval_version'] !== 1 ||
-        !is_string($wire['path']) || !artexseo_release_path($wire['path']) ||
+        !is_string($wire['path']) ||
+        (array_key_exists('topic_admission_id', $wire) && !artexseo_bridge_uuid($wire['topic_admission_id'])) ||
+        !artexseo_release_path_authorized($wire['path'], 'create_reviewed_draft', $wire['topic_admission_id'] ?? null, $identity) ||
         !artexseo_bridge_hash($wire['manifest_sha256']) || !artexseo_bridge_hash($wire['asset_sha256']) ||
         !is_string($wire['asset_id']) || preg_match('/^[a-z0-9][a-z0-9_-]{0,63}$/D', $wire['asset_id']) !== 1 ||
         !is_string($wire['alt']) || preg_match('/^[^<>\p{Cc}]{0,125}$/uD', $wire['alt']) !== 1 ||

@@ -58,6 +58,7 @@ function artexseo_release_media_assets(mysqli $db, array $wire, array $grant): a
             $r['media_operation_id'] !== $id || $r['site_id'] !== $grant['site_id'] ||
             $r['remote_site_identity'] !== $grant['remote_site_identity'] || $r['path'] !== $wire['path'] ||
             $r['task_id'] !== $grant['task_id'] || $r['approval_id'] !== $grant['approval_id'] ||
+            ($r['topic_admission_id'] ?? '') !== ($grant['topic_admission_id'] ?? '') ||
             $r['approval_version'] !== $grant['approval_version'] || $r['connection_id'] !== $grant['connection_id'] ||
             $r['connection_revision'] !== $grant['connection_revision'] || $r['capability_version'] !== $grant['capability_version'] ||
             $r['manifest_sha256'] !== $wire['media']['manifest_sha256'] || isset($slots[$r['asset_id']]) ||

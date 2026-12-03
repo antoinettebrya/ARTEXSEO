@@ -213,6 +213,8 @@
     "grant": {
       "type": "object",
       "additionalProperties": false,
+      "if": {"required": ["topic_admission_id"]},
+      "then": {"properties": {"allowed_action": {"enum": ["create_reviewed_draft", "publish_owned_draft"]}}},
       "required": [
         "release_id",
         "contract_version",
@@ -263,6 +265,9 @@
           "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
         },
         "task_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "topic_admission_id": {
           "$ref": "#/$defs/uuid"
         },
         "proposal_id": {

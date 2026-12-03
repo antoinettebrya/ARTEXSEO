@@ -51,6 +51,9 @@
     "task_id": {
       "$ref": "#/$defs/uuid"
     },
+    "topic_admission_id": {
+      "$ref": "#/$defs/uuid"
+    },
     "approval_id": {
       "$ref": "#/$defs/uuid"
     },

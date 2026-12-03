@@ -6,6 +6,7 @@ require_once __DIR__ . '/release-effects.php';
 require_once __DIR__ . '/release-body.php';
 require_once __DIR__ . '/release-media.php';
 require_once __DIR__ . '/release-rich-body.php';
+require_once __DIR__ . '/release-create-routes.php';
 
 const ARTEXSEO_PUBLISH_CONTRACT = 'WordPressPublish@1';
 const ARTEXSEO_DRAFT_CONTRACT = 'WordPressDraft@1';
@@ -24,9 +25,12 @@ function artexseo_release_auth(): bool {
     return true;
 }
 
+function artexseo_release_path_format(string $path): bool {
+    return strlen($path) <= 161 && preg_match('#^/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?:/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?)*/?$#D', $path) === 1;
+}
+
 function artexseo_release_path(string $path): bool {
-    return strlen($path) <= 161 && preg_match('#^/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?:/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?)*/?$#D', $path) === 1 &&
-        defined('ARTEXSEO_BRIDGE_RELEASE_PATHS') && is_array(ARTEXSEO_BRIDGE_RELEASE_PATHS) &&
+    return artexseo_release_path_format($path) && defined('ARTEXSEO_BRIDGE_RELEASE_PATHS') && is_array(ARTEXSEO_BRIDGE_RELEASE_PATHS) &&
         in_array($path, ARTEXSEO_BRIDGE_RELEASE_PATHS, true);
 }
 
@@ -35,17 +39,16 @@ function artexseo_release_permalink(): string {
     return is_string($pattern) && preg_match('#^/(?:[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?/)*%postname%/?$#D', $pattern) === 1 ? $pattern : '';
 }
 
-function artexseo_release_actions(): array {
+function artexseo_release_actions(array $rules): array {
     $actions = array();
+    $paths = defined('ARTEXSEO_BRIDGE_RELEASE_PATHS') ? ARTEXSEO_BRIDGE_RELEASE_PATHS : array();
     if (!defined('ARTEXSEO_BRIDGE_RELEASE_ENABLED') || ARTEXSEO_BRIDGE_RELEASE_ENABLED !== true ||
-        !defined('ARTEXSEO_BRIDGE_RELEASE_PATHS') || !is_array(ARTEXSEO_BRIDGE_RELEASE_PATHS) ||
-        ARTEXSEO_BRIDGE_RELEASE_PATHS === array() ||
-        artexseo_release_permalink() === '' ||
+        !is_array($paths) || (!$paths && !$rules) || artexseo_release_permalink() === '' ||
         !artexseo_release_storage() || !post_type_supports('post', 'revisions') ||
         !wp_revisions_enabled((object) array('post_type' => 'post'))) {
         return $actions;
     }
-    foreach (ARTEXSEO_BRIDGE_RELEASE_PATHS as $path) {
+    foreach ($paths as $path) {
         if (!is_string($path) || !artexseo_release_path($path)) {
             return array();
         }
@@ -54,7 +57,7 @@ function artexseo_release_actions(): array {
         $actions[] = 'create_reviewed_draft';
         $actions[] = 'publish_owned_draft';
     }
-    if (current_user_can('artexseo_update_published_posts')) {
+    if ($paths && current_user_can('artexseo_update_published_posts')) {
         $actions[] = 'update_published_post';
         if (defined('ARTEXSEO_BRIDGE_RELEASE_RESTORE') && ARTEXSEO_BRIDGE_RELEASE_RESTORE === true) {
             $actions[] = 'restore_release_update';
@@ -64,13 +67,19 @@ function artexseo_release_actions(): array {
 }
 
 function artexseo_release_identity_record(): array {
+    $permalink = artexseo_release_permalink();
+    $rules = artexseo_release_create_rules($permalink);
     $record = array(
         'site_id' => artexseo_bridge_scope(), 'origin' => rtrim(home_url(), '/'),
         'remote_site_identity' => get_option('artexseo_bridge_identity', ''), 'user_id' => get_current_user_id(),
-        'actions' => artexseo_release_actions(), 'body_contract' => ARTEXSEO_BODY_CONTRACT,
+        'actions' => artexseo_release_actions($rules), 'body_contract' => ARTEXSEO_BODY_CONTRACT,
     );
     if ($record['actions'] && artexseo_media_enabled()) {
         $record['media_contract'] = ARTEXSEO_MEDIA_CONTRACT;
+    }
+    if ($rules && in_array('create_reviewed_draft', $record['actions'], true)) {
+        $record['create_permalink'] = $permalink;
+        $record['create_rules'] = $rules;
     }
     $record['capability_version'] = hash('sha256', wp_json_encode(array($record, get_bloginfo('version'),
         get_option('permalink_structure'), defined('ARTEXSEO_BRIDGE_RELEASE_PATHS') ? ARTEXSEO_BRIDGE_RELEASE_PATHS : array(), 3)));
@@ -92,6 +101,7 @@ function artexseo_release_identity(WP_REST_Request $request): WP_REST_Response|W
     if (isset($identity['media_contract'])) {
         $proof[] = $identity['media_contract'];
     }
+    $proof = array_merge($proof, artexseo_release_route_proof($identity));
     $identity['proof'] = hash_hmac('sha256', implode("\n", $proof), $secret);
     return artexseo_bridge_uncached($identity);
 }
@@ -135,7 +145,7 @@ function artexseo_release_object(WP_REST_Request $request): WP_REST_Response|WP_
     $media = $request->get_param('media');
     $now = (int) floor(microtime(true) * 1000);
     if ($site === '' || !artexseo_bridge_uuid($remote) || $secret === '' || !is_string($path) ||
-        !artexseo_release_path($path) || !artexseo_bridge_uuid($nonce) || !is_string($expires) ||
+        !artexseo_release_path_format($path) || !artexseo_bridge_uuid($nonce) || !is_string($expires) ||
         !ctype_digit($expires) || (int) $expires <= $now || (int) $expires > $now + 12000 ||
         !in_array($media, array(null, '1'), true) ||
         !artexseo_bridge_hash($proof) || !hash_equals(hash_hmac('sha256', implode("\n",
@@ -153,7 +163,8 @@ function artexseo_release_object(WP_REST_Request $request): WP_REST_Response|WP_
         }
         $row = artexseo_bridge_row($db, $wpdb->prepare("SELECT * FROM $wpdb->posts WHERE ID=%d", $id));
         if (!$row || (int) $row['post_author'] !== get_current_user_id() ||
-            !in_array($row['post_status'], array('draft','publish'), true) || !artexseo_release_path_matches($row, $path)) {
+            !in_array($row['post_status'], array('draft','publish'), true) || !artexseo_release_path_matches($row, $path) ||
+            (!artexseo_release_path($path) && artexseo_release_read_admission($db, $id, $site, $remote, $path, false) === '')) {
             $db->rollback();
             return artexseo_bridge_error('target_absent', 404);
         }
@@ -214,7 +225,7 @@ function artexseo_release_command(array $wire, array $identity, string $id, int 
     $media = is_string($wire['contract_version'] ?? null) && artexseo_release_media_contract($wire['contract_version']);
     if (!artexseo_bridge_keys($wire, array('contract_version','grant','path','fields'), array('parent_operation_id','body','media')) ||
         !is_array($wire['grant']) || !is_array($wire['fields']) || !is_string($wire['path']) ||
-        !artexseo_release_path($wire['path']) || !artexseo_release_valid_fields($wire['fields'], $structured, $media) ||
+        !artexseo_release_valid_fields($wire['fields'], $structured, $media) ||
         $media !== array_key_exists('media', $wire)) {
         throw new DomainException('release_scope');
     }
@@ -239,7 +250,7 @@ function artexseo_release_command(array $wire, array $identity, string $id, int 
         'proposal_id','proposal_revision','policy_id','policy_revision','content_hash','source_hash','qa_hash',
         'remote_site_identity','connection_id','connection_revision','capability_version','remote_object_type','remote_object_id',
         'remote_object_revision','expected_before_hash','expected_after_hash','allowed_action','idempotency_key',
-        'issued_at','expires_at','revoked_at'))) {
+        'issued_at','expires_at','revoked_at'), array('topic_admission_id'))) {
         throw new DomainException('release_scope');
     }
     foreach (array('approval_id','task_id','proposal_id','policy_id','connection_id') as $field) {
@@ -253,6 +264,10 @@ function artexseo_release_command(array $wire, array $identity, string $id, int 
         }
     }
     $action = $grant['allowed_action'];
+    if (!is_string($action) || (array_key_exists('topic_admission_id', $grant) && !artexseo_bridge_uuid($grant['topic_admission_id'])) ||
+        !artexseo_release_path_authorized($wire['path'], $action, $grant['topic_admission_id'] ?? null, $identity)) {
+        throw new DomainException('release_scope');
+    }
     if ($structured && (!is_array($wire['body']) || !artexseo_bridge_keys($wire['body'], array('contract_version','source_content_sha256')) ||
         $wire['body']['contract_version'] !== ($media ? ARTEXSEO_MEDIA_BODY_CONTRACT : ARTEXSEO_BODY_CONTRACT) ||
         !artexseo_bridge_hash($wire['body']['source_content_sha256']) ||
@@ -287,7 +302,7 @@ function artexseo_release_command(array $wire, array $identity, string $id, int 
     return $grant;
 }
 
-function artexseo_release_parent(mysqli $db, string $id, array $grant, string $action): array {
+function artexseo_release_parent(mysqli $db, string $id, array $grant, string $action, string $path): array {
     global $wpdb;
     $table = artexseo_bridge_table();
     $row = artexseo_bridge_row($db, $wpdb->prepare("SELECT owner_id,result FROM $table WHERE execution_id=%s FOR UPDATE", $id));
@@ -302,7 +317,9 @@ function artexseo_release_parent(mysqli $db, string $id, array $grant, string $a
         $record['policy_revision'] !== $grant['policy_revision'] || $record['capability_version'] !== $grant['capability_version'] ||
         $record['task_id'] !== $grant['task_id'] || $record['proposal_id'] !== $grant['proposal_id'] ||
         $record['proposal_revision'] !== $grant['proposal_revision'] || $record['content_hash'] !== $grant['content_hash'] ||
-        $record['source_hash'] !== $grant['source_hash'] || $record['qa_hash'] !== $grant['qa_hash']) {
+        $record['source_hash'] !== $grant['source_hash'] || $record['qa_hash'] !== $grant['qa_hash'] ||
+        ($record['topic_admission_id'] ?? '') !== ($grant['topic_admission_id'] ?? '') ||
+        (isset($grant['topic_admission_id']) && ($record['path'] ?? '') !== $path)) {
         throw new DomainException('parent_changed');
     }
     return $record;
@@ -337,6 +354,9 @@ function artexseo_release_apply(mysqli $db, array $wire, array $grant, int $expi
         }
         $object = artexseo_bridge_insert_post($db, $fields['title'], $fields['content'], $user, 'post', 0);
         artexseo_bridge_query($db, $wpdb->prepare("UPDATE $wpdb->posts SET post_name=%s WHERE ID=%d", $slug, $object));
+        if (isset($grant['topic_admission_id'])) {
+            artexseo_release_mark_admission($db, $object, $path, $grant);
+        }
         artexseo_release_default_category($db, $object);
         if ($media) {
             artexseo_release_set_featured($db, $object, 0, $featured);
@@ -354,7 +374,11 @@ function artexseo_release_apply(mysqli $db, array $wire, array $grant, int $expi
             throw new DomainException('object_version_changed');
         }
         if ($action === 'publish_owned_draft') {
-            $parent = artexseo_release_parent($db, $wire['parent_operation_id'], $grant, 'create_reviewed_draft');
+            $parent = artexseo_release_parent($db, $wire['parent_operation_id'], $grant, 'create_reviewed_draft', $path);
+            if (isset($grant['topic_admission_id']) && $grant['topic_admission_id'] !==
+                artexseo_release_read_admission($db, $object, $grant['site_id'], $grant['remote_site_identity'], $path, true)) {
+                throw new DomainException('parent_changed');
+            }
             if ($row['post_title'] !== $fields['title'] || $row['post_content'] !== $fields['content'] || $old_featured !== $featured ||
                 $media && ($parent['manifest_sha256'] ?? '') !== $wire['media']['manifest_sha256']) {
                 throw new DomainException('field_changed');
@@ -368,7 +392,7 @@ function artexseo_release_apply(mysqli $db, array $wire, array $grant, int $expi
             artexseo_release_check_body($wire, $row['post_content']);
         }
         if ($action === 'restore_release_update') {
-            $prior = artexseo_release_parent($db, $wire['parent_operation_id'], $grant, 'update_published_post');
+            $prior = artexseo_release_parent($db, $wire['parent_operation_id'], $grant, 'update_published_post', $path);
             if (!hash_equals($prior['before_hash'], $grant['expected_after_hash']) ||
                 $media && ($prior['manifest_sha256'] ?? '') !== $wire['media']['manifest_sha256']) {
                 throw new DomainException('field_changed');
@@ -448,11 +472,12 @@ function artexseo_release_execute(WP_REST_Request $request): WP_REST_Response|WP
         $slugValid = true;
         $path = $decoded['path'] ?? '';
         $target = $decoded['grant']['remote_object_id'] ?? null;
-        if (is_string($path) && artexseo_release_path($path) && is_int($target) && $target >= 0 &&
-            in_array(($decoded['grant']['allowed_action'] ?? ''), array('create_reviewed_draft', 'publish_owned_draft'), true)) {
-            $slug = basename(rtrim($path, '/'));
-            $slugValid = str_replace('%postname%', $slug, artexseo_release_permalink()) === $path &&
-                sanitize_title($slug) === $slug && wp_unique_post_slug($slug, $target, 'publish', 'post', 0) === $slug;
+        $action = $decoded['grant']['allowed_action'] ?? '';
+        $admission = $decoded['grant']['topic_admission_id'] ?? null;
+        if (is_string($path) && is_int($target) && $target >= 0 &&
+            in_array($action, array('create_reviewed_draft', 'publish_owned_draft'), true) &&
+            artexseo_release_path_authorized($path, $action, $admission, $identity)) {
+            $slugValid = artexseo_release_slug_available($path, $target);
         }
         $db = $wpdb->dbh;
         artexseo_bridge_query($db, 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
@@ -493,6 +518,10 @@ function artexseo_release_execute(WP_REST_Request $request): WP_REST_Response|WP
         if (isset($decoded['parent_operation_id'])) {
             $result['parent_operation_id'] = $decoded['parent_operation_id'];
         }
+        if (isset($grant['topic_admission_id'])) {
+            $result['topic_admission_id'] = $grant['topic_admission_id'];
+            $result['path'] = $decoded['path'];
+        }
         if (artexseo_release_media_contract($decoded['contract_version'])) {
             $result['manifest_sha256'] = $decoded['media']['manifest_sha256'];
         }
@@ -523,6 +552,7 @@ function artexseo_release_execute(WP_REST_Request $request): WP_REST_Response|WP
 add_action('rest_api_init', static function (): void {
     foreach (array(
         array('/identity', 'GET', 'artexseo_release_identity'),
+        array('/create-target', 'GET', 'artexseo_release_create_target'),
         array('/objects/(?P<id>[1-9][0-9]*)', 'GET', 'artexseo_release_object'),
         array('/releases/(?P<id>[0-9a-f-]{36})', 'GET', 'artexseo_release_result'),
         array('/releases', 'POST', 'artexseo_release_execute'),

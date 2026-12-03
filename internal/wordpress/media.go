@@ -33,6 +33,7 @@ type MediaCommand struct {
 	ConnectionRevision int    `json:"connection_revision"`
 	Capability         string `json:"capability_version"`
 	Task               string `json:"task_id"`
+	Admission          string `json:"topic_admission_id,omitempty"`
 	Approval           string `json:"approval_id"`
 	ApprovalVersion    int    `json:"approval_version"`
 	Path               string `json:"path"`
@@ -48,6 +49,7 @@ type MediaCommand struct {
 func (m MediaCommand) Valid() bool {
 	return m.Contract == MediaContract && ValidID(m.ID) && m.Site != "" && ValidID(m.Remote) &&
 		ValidID(m.Connection) && m.ConnectionRevision > 0 && ValidHash(m.Capability) && ValidID(m.Task) &&
+		(m.Admission == "" || ValidID(m.Admission)) &&
 		ValidID(m.Approval) && m.ApprovalVersion == 1 && ValidReleasePath(m.Path) && ValidHash(m.Manifest) &&
 		mediaAssetPattern.MatchString(m.Asset) && m.SHA256 == Hash(m.Data) && len(m.Data) > 0 &&
 		len(m.Data) <= MaxMediaBytes && m.Width > 0 && m.Width <= 4096 && m.Height > 0 && m.Height <= 4096 &&
@@ -71,6 +73,7 @@ type MediaReceipt struct {
 	ConnectionRevision int                  `json:"connection_revision"`
 	Capability         string               `json:"capability_version"`
 	Task               string               `json:"task_id"`
+	Admission          string               `json:"topic_admission_id,omitempty"`
 	Approval           string               `json:"approval_id"`
 	ApprovalVersion    int                  `json:"approval_version"`
 	Path               string               `json:"path"`
@@ -93,6 +96,7 @@ func (r MediaReceipt) BoundTo(command MediaCommand, raw []byte) bool {
 		r.PayloadHash == Hash(raw) && r.Site == command.Site && r.Remote == command.Remote &&
 		r.Connection == command.Connection && r.ConnectionRevision == command.ConnectionRevision &&
 		r.Capability == command.Capability && r.Task == command.Task && r.Approval == command.Approval &&
+		r.Admission == command.Admission &&
 		r.ApprovalVersion == command.ApprovalVersion && r.Path == command.Path && r.Manifest == command.Manifest &&
 		r.Asset == command.Asset && r.SHA256 == command.SHA256 && r.Alt == command.Alt &&
 		r.Width == command.Width && r.Height == command.Height && r.Size == len(command.Data) &&

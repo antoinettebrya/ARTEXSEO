@@ -104,6 +104,7 @@ wp user add-cap "$id" upload_files
 docker cp integrations/wordpress/artexseo-bridge "$prefix-wp:/var/www/html/wp-content/plugins/"
 check PHP_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/artexseo-bridge.php
 check PHP_release_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release.php
+check PHP_create_routes_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-create-routes.php
 check PHP_release_body_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-body.php
 check PHP_media_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-media.php
 check PHP_rich_body_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-rich-body.php
@@ -160,7 +161,7 @@ verify_legacy_rest
 export ARTEX_WP_FIXTURE_COMMAND="$fixture/command.json"
 export ARTEX_WP_FIXTURE_REQUIRED=1
 export ARTEX_TEST_REQUIRE_POSTGRES=1
-if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(R504|R603(Media|ImageWorkflow))$' > "$fixture/go-tests.json"; then
+if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(R504|R603(Media|ImageWorkflow)|R604CreateRoutes)$' > "$fixture/go-tests.json"; then
   go_result=0
 else
   go_result=$?
@@ -250,12 +251,16 @@ set_bridge_config "define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');
 define('ARTEXSEO_PILOT_USER_ID', $release_user);
 define('ARTEXSEO_BRIDGE_RELEASE_ENABLED', true);
 define('ARTEXSEO_BRIDGE_RELEASE_PATHS', array('/r603-media/', '/r603-shared-zero/', '/r603-shared-one/', '/r603-shared-multi/'));
+define('ARTEXSEO_BRIDGE_CREATE_RULES', array(
+    array('prefix' => '/', 'slug_prefix' => 'r604-topic'),
+    array('prefix' => '/guides/', 'slug_prefix' => 'r604-topic')
+));
 define('ARTEXSEO_BRIDGE_RELEASE_RESTORE', true);
 define('ARTEXSEO_BRIDGE_MEDIA_ENABLED', true);"
 export ARTEX_WP_FIXTURE_MEDIA_REQUIRED=1
 export ARTEX_WP_FIXTURE_MEDIA_COMMAND="$fixture/media-command.json"
 export ARTEX_WP_FIXTURE_RICH_COMMAND="$fixture/rich-command.json"
-if go test -json -race -p 1 -count=1 ./server -run '^TestWordPressR603(Media|ImageWorkflow)$' > "$fixture/media-tests.json"; then
+if go test -json -race -p 1 -count=1 ./server -run '^TestWordPress(R603(Media|ImageWorkflow)|R604CreateRoutes)$' > "$fixture/media-tests.json"; then
   go_result=0
 else
   go_result=$?
