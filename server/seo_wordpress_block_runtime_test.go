@@ -136,6 +136,10 @@ FROM seo.tasks task JOIN seo.task_stages stage ON (task.site_id,task.id)=(stage.
 			t.Logf("renderer: %.2000s", raw)
 		}
 	}()
+	originalPublic, ok := f.s.captureSEONativeBlockPublic(ctx, site.Origin, page)
+	if !ok {
+		t.Fatal("could not read the original isolated public block rendering")
+	}
 	scheduler := newScheduler(f.s)
 	scheduler.tick = 150 * time.Millisecond
 	scheduleCtx, cancel := context.WithCancel(ctx)
@@ -173,6 +177,10 @@ FROM seo.tasks task JOIN seo.task_stages stage ON (task.site_id,task.id)=(stage.
 		scope.dropped.Load() != 1 || lookedUp == nil || *lookedUp != operationID || scope.sources.Load() == 0 {
 		t.Fatalf("wrong native deployment count: operations=%d verified=%d unknown=%d target_version=%d POST=%d dropped=%d receipts=%d source=%d: %v",
 			operations, verified, unknown, version, scope.posts.Load(), scope.dropped.Load(), scope.lookups.Load(), scope.sources.Load(), err)
+	}
+	frozenPublic, err := f.pg.SEONativeTemplateOriginalPublic(ctx, site.ID, taskID, operationID)
+	if err != nil || frozenPublic[page] != originalPublic {
+		t.Fatalf("original public render was not frozen under the persisted apply operation: %+v %v", frozenPublic, err)
 	}
 	public, err := wordpress.ProbePublicPage(ctx, site.Origin, page, scope)
 	if err != nil || public.BodyHash != proof.Frames[0].PublicBodyHash || public.Title == "" {

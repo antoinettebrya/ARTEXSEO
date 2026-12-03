@@ -110,13 +110,20 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 		}
 		// The permit binds the complete Bridge capability revision, which already includes the template adapter revision.
 		var command wordpress.TemplateDeployment
+		var originalPublic map[string]db.SEONativeTemplatePublicProof
 		if block != nil {
+			originalPublic = make(map[string]db.SEONativeTemplatePublicProof, len(run.Policy.Routes))
 			for _, route := range run.Policy.Routes {
 				evidence, err := client.DiscoverActiveTemplate(ctx, identity, route)
 				source, found := db.FindSEOTemplateBlock(evidence, block.BlockID)
 				if err != nil || !found || evidence.Status != "resolved" || !nativeBlockSourceMatches(source, *block) {
 					return out("template_source_changed", false, map[string]string{"route": route})
 				}
+				before, ok := s.captureSEONativeBlockPublic(ctx, connection.Origin, route)
+				if !ok {
+					return out("template_source_recheck_pending", true, map[string]string{"route": route})
+				}
+				originalPublic[route] = before
 			}
 			command, err = s.seoBlockReleaseCommand(ctx, stage, prepared, proof, identity, connection)
 		} else {
@@ -125,7 +132,7 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 		if err != nil {
 			return out("template_artifact_unverified", false, nil)
 		}
-		if err := ledger.PrepareSEONativeTemplateRelease(ctx, stage.SharedTaskID, stage.Intent, token, proof.Candidate, command); err != nil {
+		if err := ledger.PrepareSEONativeTemplateRelease(ctx, stage.SharedTaskID, stage.Intent, token, proof.Candidate, command, originalPublic); err != nil {
 			if errors.Is(err, db.ErrSEOReleaseAuthority) {
 				return out("template_scope_changed", false, nil)
 			}
@@ -290,9 +297,16 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 			return out("template_readback_pending", true, receipt)
 		}
 	}
+	var originalBlockPublic map[string]db.SEONativeTemplatePublicProof
+	if restore != nil && block != nil {
+		originalBlockPublic, err = ledger.SEONativeTemplateOriginalPublic(ctx, stage.SiteID, stage.TaskID, apply.OperationID)
+		if err != nil {
+			return db.SEOWorkflowOutput{}, err
+		}
+	}
 	verify := func(restoring bool) bool {
 		if block != nil {
-			return s.verifySEONativeBlockReadback(ctx, client, connection, *block, operation.TargetVersion, operation, proof, restoring)
+			return s.verifySEONativeBlockReadback(ctx, client, connection, *block, operation, proof, restoring, originalBlockPublic)
 		}
 		return s.verifySEONativeElementorReadback(ctx, client, connection, *elementor, *apply, operation, proof, restoring)
 	}
@@ -347,7 +361,7 @@ WHERE (site_id,operation_id,event)=($1,$2,$3)`, stage.SiteID, prior.OperationID,
 				return out("template_release_conflict", false, receipt)
 			}
 		}
-		if err := ledger.PrepareSEONativeTemplateRelease(ctx, stage.SharedTaskID, stage.Intent, token, proof.Candidate, rollback); err != nil {
+		if err := ledger.PrepareSEONativeTemplateRelease(ctx, stage.SharedTaskID, stage.Intent, token, proof.Candidate, rollback, nil); err != nil {
 			if errors.Is(err, db.ErrSEOReleaseAuthority) {
 				return out("template_restore_authority_changed", false, receipt)
 			}
@@ -509,23 +523,20 @@ func (s *Server) verifySEONativeElementorReadback(ctx context.Context, client wo
 }
 
 func (s *Server) verifySEONativeBlockReadback(ctx context.Context, client wordpress.Connector, connection db.SEOBridgeConnection,
-	block wordpress.BlockTemplateSource, expected string, op wordpress.TemplateDeployment, proof db.SEOTemplatePreviewProof, restoring bool) bool {
+	block wordpress.BlockTemplateSource, op wordpress.TemplateDeployment, proof db.SEOTemplatePreviewProof, restoring bool,
+	original map[string]db.SEONativeTemplatePublicProof) bool {
 	identity, err := client.GetReleaseIdentity(ctx, connection.Profile.Identity)
 	if err != nil || identity.Revision != op.Capability || !wordpress.ValidHash(identity.TemplateDeployRevision) {
 		return false
 	}
 	for _, route := range op.Evidence.AffectedRoutes {
-		page, err := wordpress.ProbePublicPage(ctx, connection.Origin, route, s.seoWordPressTransport)
-		if err != nil || page.Status != http.StatusOK || !sameSEOAssetPath(page.URL, connection.Origin, route) {
-			return false
-		}
 		native, err := client.DiscoverActiveTemplate(ctx, identity, route)
 		source, found := db.FindSEOTemplateBlock(native, block.BlockID)
-		if err != nil || !found || native.Status != "resolved" || native.Theme != block.Theme || source.Hash != expected {
+		if err != nil || !found || native.Status != "resolved" || native.Theme != block.Theme || source.Hash != op.TargetVersion {
 			return false
 		}
 		if restoring {
-			if source.Origin != block.Origin || !page.MainFound {
+			if source.Origin != block.Origin || !s.verifyRestoredSEONativeBlockPublic(ctx, connection.Origin, route, original[route]) {
 				return false
 			}
 			continue

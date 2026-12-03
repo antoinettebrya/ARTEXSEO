@@ -111,22 +111,8 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 		if err != nil {
 			return state("template_artifact_unverified", false, nil)
 		}
-		op.OriginalPublic = make(map[string]string, len(policy.Routes))
-		op.OriginalStyles = make(map[string][]wordpress.TemplateStylesheetProof)
-		for _, route := range policy.Routes {
-			before, err := wordpress.ProbeTemplateRender(ctx, connection.Origin, route, s.seoWordPressTransport)
-			if err != nil || before.Page.Status != http.StatusOK || !sameSEOAssetPath(before.Page.URL, connection.Origin, route) || !wordpress.ValidHash(before.Digest) {
-				return state("template_source_recheck_pending", true, map[string]string{"route": route})
-			}
-			op.OriginalPublic[route] = before.Digest
-			for _, change := range op.Artifact.Changes {
-				if strings.HasSuffix(change.Path, ".css") {
-					stylesheet := wordpress.TemplateStylesheetProof{Path: change.Path, Hash: change.Before}
-					if before.HasStylesheets(ctx, policy.Theme, []wordpress.TemplateStylesheetProof{stylesheet}) {
-						op.OriginalStyles[route] = append(op.OriginalStyles[route], stylesheet)
-					}
-				}
-			}
+		if err := s.captureClassicTemplatePublicBaseline(ctx, connection, prepared.Run, op); err != nil {
+			return state("template_source_recheck_pending", true, nil)
 		}
 		if err := ledger.AuthorizeSEOTemplateFileRelease(ctx, stage.SharedTaskID, stage.Intent, token, proof.Candidate, *op); err != nil {
 			if errors.Is(err, db.ErrSEOReleaseAuthority) {
@@ -334,6 +320,51 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 		return db.SEOWorkflowOutput{}, err
 	}
 	return finish("apply", "verified", "template_release_verified", report)
+}
+
+func (s *Server) captureClassicTemplatePublicBaseline(ctx context.Context, connection db.SEOBridgeConnection,
+	run *db.SEOTemplateImplementationRun, op *db.SEOTemplateFileRelease) error {
+	op.OriginalPublic = make(map[string]string, len(run.Policy.Routes))
+	op.OriginalStyles = make(map[string][]wordpress.TemplateStylesheetProof)
+	changedStyles := make(map[string]string)
+	for _, change := range op.Artifact.Changes {
+		if strings.HasSuffix(change.Path, ".css") {
+			changedStyles[change.Path] = change.Before
+		}
+	}
+	observed := make(map[string]bool)
+	for _, route := range run.Policy.Routes {
+		before, err := wordpress.ProbeTemplateRender(ctx, connection.Origin, route, s.seoWordPressTransport)
+		if err != nil || before.Page.Status != http.StatusOK || !sameSEOAssetPath(before.Page.URL, connection.Origin, route) || !wordpress.ValidHash(before.Digest) {
+			return wordpress.ErrRemote
+		}
+		op.OriginalPublic[route] = before.Digest
+		if len(changedStyles) == 0 {
+			continue
+		}
+		var raw []byte
+		if err := s.m.pg.QueryRowContext(ctx, `SELECT record#>'{evidence,parts}' FROM seo.template_source_versions
+WHERE (site_id,id,route,connection_id)=($1,$2,$3,$4)`, run.Site, run.Evidence[route], route, run.Connection).Scan(&raw); err != nil {
+			return err
+		}
+		var parts []wordpress.TemplateSource
+		if err := json.Unmarshal(raw, &parts); err != nil {
+			return err
+		}
+		for _, part := range parts {
+			if original := changedStyles[part.RelativePath]; original != "" && original == part.Hash && part.Kind == "classic_css" {
+				op.OriginalStyles[route] = append(op.OriginalStyles[route], wordpress.TemplateStylesheetProof{Path: part.RelativePath, Hash: original})
+				observed[part.RelativePath] = true
+			}
+		}
+		if !before.HasStylesheets(ctx, op.Artifact.Theme, op.OriginalStyles[route]) {
+			return wordpress.ErrRemote
+		}
+	}
+	if len(observed) != len(changedStyles) {
+		return wordpress.ErrIdentity
+	}
+	return nil
 }
 
 func (s *Server) checkSEOThemeReleaseSources(ctx context.Context, connection db.SEOBridgeConnection, site, task string, artifact themeartifact.Artifact) (bool, error) {

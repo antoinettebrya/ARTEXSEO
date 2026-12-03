@@ -62,6 +62,25 @@ func (s *Server) verifySEOTemplateRender(ctx context.Context, origin, theme, rou
 	})
 }
 
+func (s *Server) captureSEONativeBlockPublic(ctx context.Context, origin, route string) (db.SEONativeTemplatePublicProof, bool) {
+	render, err := wordpress.ProbeTemplateRender(ctx, origin, route, s.seoWordPressTransport)
+	proof := db.SEONativeTemplatePublicProof{RenderHash: render.Digest, NoIndex: render.Page.NoIndex}
+	if !render.Page.BodyEmpty {
+		proof.BodyHash = render.Page.BodyHash
+	}
+	return proof, err == nil && proof.Valid() && render.Page.Status == http.StatusOK &&
+		render.Page.MainFound && sameSEOAssetPath(render.Page.URL, origin, route)
+}
+
+func (s *Server) verifyRestoredSEONativeBlockPublic(ctx context.Context, origin, route string, expected db.SEONativeTemplatePublicProof) bool {
+	if !expected.Valid() {
+		return false
+	}
+	actual, ok := s.captureSEONativeBlockPublic(ctx, origin, route)
+	return ok && expected.RenderHash == actual.RenderHash && expected.NoIndex == actual.NoIndex &&
+		(expected.BodyHash == "" || expected.BodyHash == actual.BodyHash)
+}
+
 func verifyPublishedStyles(ctx context.Context, executable string, request seoTemplatePublicStyleRequest) bool {
 	if executable == "" {
 		return false

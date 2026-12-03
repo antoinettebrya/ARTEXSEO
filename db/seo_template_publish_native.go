@@ -44,8 +44,32 @@ func (d *DB) SEONativeTemplateReleaseRun(ctx context.Context, site, task string)
 	return readSEOTemplateImplementationRun(ctx, d, site, task)
 }
 
+type SEONativeTemplatePublicProof struct {
+	RenderHash string `json:"render_sha256"`
+	BodyHash   string `json:"body_sha256,omitempty"`
+	NoIndex    bool   `json:"noindex"`
+}
+
+func (p SEONativeTemplatePublicProof) Valid() bool {
+	return wordpress.ValidHash(p.RenderHash) && (p.BodyHash == "" || wordpress.ValidHash(p.BodyHash))
+}
+
+// The original public proof belongs to the immutable local reservation. It is
+// deliberately outside the signed WordPress command.
+func (d *DB) SEONativeTemplateOriginalPublic(ctx context.Context, site, task, operation string) (map[string]SEONativeTemplatePublicProof, error) {
+	var raw []byte
+	err := d.QueryRowContext(ctx, `SELECT COALESCE(record->'original_public','{}'::jsonb) FROM seo.template_native_releases
+WHERE (site_id,task_id,action,operation_id)=($1,$2,'apply',$3)`, site, task, operation).Scan(&raw)
+	if err != nil {
+		return nil, err
+	}
+	var original map[string]SEONativeTemplatePublicProof
+	err = json.Unmarshal(raw, &original)
+	return original, err
+}
+
 func (d *DB) PrepareSEONativeTemplateRelease(ctx context.Context, shared, intent int64, token, candidate string,
-	op wordpress.TemplateDeployment) error {
+	op wordpress.TemplateDeployment, original map[string]SEONativeTemplatePublicProof) error {
 	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)
 	if err != nil {
 		return err
@@ -120,7 +144,22 @@ AND c.revision=(SELECT max(x.revision) FROM seo.template_candidates x WHERE (x.s
 			return ErrSEOReleaseAuthority
 		}
 	}
-	body, err := json.Marshal(op)
+	if run.Block != nil && action == "apply" {
+		if len(original) != len(op.Evidence.AffectedRoutes) {
+			return ErrSEOReleaseAuthority
+		}
+		for _, route := range op.Evidence.AffectedRoutes {
+			if !original[route].Valid() {
+				return ErrSEOReleaseAuthority
+			}
+		}
+	} else if len(original) != 0 {
+		return ErrSEOReleaseAuthority
+	}
+	body, err := json.Marshal(struct {
+		wordpress.TemplateDeployment
+		OriginalPublic map[string]SEONativeTemplatePublicProof `json:"original_public,omitempty"`
+	}{op, original})
 	if err != nil {
 		return err
 	}
