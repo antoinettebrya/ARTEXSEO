@@ -5,6 +5,7 @@ defined('ABSPATH') || exit;
 const ARTEXSEO_INVENTORY_CONTRACT = 'WordPressInventory@1';
 const ARTEXSEO_MANAGED_PUBLISH_CONTRACT = 'WordPressPublish@3';
 const ARTEXSEO_MANAGED_BODY_CONTRACT = 'WordPressBody@3';
+const ARTEXSEO_MANAGED_BODY_REPAIR_CONTRACT = 'WordPressBody@4';
 
 function artexseo_inventory_enabled(): bool {
     return defined('ARTEXSEO_BRIDGE_INVENTORY_ENABLED') && ARTEXSEO_BRIDGE_INVENTORY_ENABLED === true &&
@@ -55,6 +56,9 @@ function artexseo_release_managed_proof(array $identity): array {
         $rules = array_map(static fn(array $rule): string => $rule['object_type'] . '|' . $rule['prefix'] . '|' .
             implode(':', $rule['fields']) . (!empty($rule['static_home']) ? '|static-home' : ''), $identity['managed_update_rules']);
         array_push($proof, ARTEXSEO_MANAGED_PUBLISH_CONTRACT, ARTEXSEO_MANAGED_BODY_CONTRACT, implode(',', $rules));
+        if (isset($identity['managed_body_repair_contract'])) {
+            $proof[] = ARTEXSEO_MANAGED_BODY_REPAIR_CONTRACT;
+        }
     }
     return $proof;
 }

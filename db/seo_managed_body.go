@@ -1,6 +1,7 @@
 package db
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 
@@ -10,6 +11,7 @@ import (
 const (
 	SEOManagedEditorialContract  = 7
 	SEOManagedBodyUpdateContract = "SEOManagedWordPressUpdate@1"
+	SEOManagedBodyRepairContract = "SEOManagedWordPressUpdate@2"
 	SEOBodyManagedBlocks         = "managed_blocks"
 )
 
@@ -17,6 +19,11 @@ type SEOManagedBodyUpdate struct {
 	Contract   string                      `json:"contract"`
 	SourceHash string                      `json:"source_content_sha256"`
 	Edits      []wordpress.ManagedBodyEdit `json:"edits"`
+}
+
+func ValidSEOManagedBodyContract(body *wordpress.ManagedBody, contract string) bool {
+	return body != nil && ((!body.Repair && contract == SEOManagedBodyUpdateContract) ||
+		(body.Repair && contract == SEOManagedBodyRepairContract))
 }
 
 func (o *SEOOriginalContent) UsesManagedWordPressBody() bool {
@@ -28,7 +35,7 @@ func (o *SEOOriginalContent) UsesManagedWordPressBody() bool {
 func validManagedEditorialUpdate(draft SEOArticleDraft, original *SEOOriginalContent, fields []string) bool {
 	update := draft.ManagedUpdate
 	return original.UsesManagedWordPressBody() && update != nil &&
-		update.Contract == SEOManagedBodyUpdateContract && update.SourceHash == original.WordPressBodyHash &&
+		ValidSEOManagedBodyContract(original.ManagedBody, update.Contract) && update.SourceHash == original.WordPressBodyHash &&
 		(draft.Title == original.Title || slices.Contains(fields, "title")) &&
 		(len(update.Edits) == 0 || slices.Contains(fields, "body")) &&
 		wordpress.ValidateManagedBodyEdits(*original.ManagedBody, update.Edits) == nil
@@ -62,7 +69,20 @@ func managedArticleDiff(draft SEOArticleDraft, prior *SEOArticleVersion, origina
 
 func managedSlotText(slot wordpress.ManagedBodySlot, edit wordpress.ManagedBodyEdit) string {
 	switch slot.Kind {
-	case "paragraph", "heading", "plain":
+	case "heading":
+		level := slot.Level
+		if edit.Level != 0 {
+			level = edit.Level
+		}
+		content := slot.HTML
+		if edit.HTML != "" {
+			content = edit.HTML
+		}
+		if level != 0 {
+			return fmt.Sprintf("h%d: %s", level, content)
+		}
+		return content
+	case "paragraph", "plain":
 		if edit.HTML != "" {
 			return edit.HTML
 		}

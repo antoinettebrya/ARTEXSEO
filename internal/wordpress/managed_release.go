@@ -15,9 +15,14 @@ import (
 )
 
 const (
-	ManagedPublishContract = "WordPressPublish@3"
-	ManagedBodyContract    = "WordPressBody@3"
+	ManagedPublishContract    = "WordPressPublish@3"
+	ManagedBodyContract       = "WordPressBody@3"
+	ManagedBodyRepairContract = "WordPressBody@4"
 )
+
+func IsManagedBodyContract(contract string) bool {
+	return contract == ManagedBodyContract || contract == ManagedBodyRepairContract
+}
 
 type ManagedUpdateRule struct {
 	Kind       string   `json:"object_type"`
@@ -57,7 +62,7 @@ func (i ReleaseIdentity) managedProof() ([]string, bool) {
 		proof = append(proof, i.Inventory)
 	}
 	if i.ManagedUpdate == "" && len(i.ManagedRules) == 0 {
-		return proof, true
+		return proof, i.ManagedBodyRepair == ""
 	}
 	if i.ManagedUpdate != ManagedPublishContract || len(i.ManagedRules) == 0 || len(i.ManagedRules) > 32 ||
 		!slices.Contains(i.Actions, UpdateReleased) {
@@ -74,7 +79,11 @@ func (i ReleaseIdentity) managedProof() ([]string, bool) {
 		}
 		rules = append(rules, encoded)
 	}
-	return append(proof, ManagedPublishContract, ManagedBodyContract, strings.Join(rules, ",")), true
+	proof = append(proof, ManagedPublishContract, ManagedBodyContract, strings.Join(rules, ","))
+	if i.ManagedBodyRepair == ManagedBodyRepairContract {
+		return append(proof, i.ManagedBodyRepair), true
+	}
+	return proof, i.ManagedBodyRepair == ""
 }
 
 // ReadManagedReleaseObject verifies the typed raw object via a signed Bridge

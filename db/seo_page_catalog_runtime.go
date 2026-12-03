@@ -38,12 +38,14 @@ type SEOPageCatalogWork struct {
 }
 
 type SEOPageCheckResult struct {
-	Asset    SEOPageAsset
-	Status   string
-	Reason   string
-	Public   wordpress.PublicPage
-	Original *SEOOriginalContent
-	Reasons  []string
+	Asset             SEOPageAsset
+	Status            string
+	Reason            string
+	Public            wordpress.PublicPage
+	Original          *SEOOriginalContent
+	Reasons           []string
+	BodyLinks         []string
+	CapabilityVersion string
 }
 
 const dueSEOPageCatalog = `WITH due AS (
@@ -482,45 +484,72 @@ WHERE (site_id,connection_id)=($1,$2)`, c.Site, c.ID)
 		if seoPageSearchDeclined(gsc) {
 			reasons = append(reasons, "search_clicks_declined")
 		}
-		if len(result.Public.InternalPaths) > 0 {
-			var target string
-			err := x.q.QueryRowContext(x.ctx, `SELECT p.path FROM seo.page_assets p
+		var missing []string
+		if len(result.BodyLinks) > 0 {
+			var missingJSON []byte
+			err := x.q.QueryRowContext(x.ctx, `SELECT COALESCE(jsonb_agg(target.path ORDER BY target.path),'[]') FROM (SELECT DISTINCT p.path FROM seo.page_assets p
 WHERE (p.site_id,p.connection_id)=($1,$2) AND p.path=ANY($3::text[]) AND p.asset_state='missing'
 AND NOT EXISTS(SELECT 1 FROM seo.page_assets replacement
 WHERE (replacement.site_id,replacement.connection_id,replacement.path)=(p.site_id,p.connection_id,p.path)
-AND replacement.asset_state='published') ORDER BY p.path LIMIT 1`, c.Site, c.ID, result.Public.InternalPaths).Scan(&target)
-			if err == nil {
-				reasons = append(reasons, "link_target_missing")
-				evidence["missing_internal_target"] = target
-			} else if !errors.Is(err, sql.ErrNoRows) {
+AND replacement.asset_state='published') ORDER BY p.path LIMIT 128) target`, c.Site, c.ID, result.BodyLinks).Scan(&missingJSON)
+			if err != nil {
 				return "", err
+			}
+			if err := json.Unmarshal(missingJSON, &missing); err != nil {
+				return "", err
+			}
+			if len(missing) > 0 {
+				reasons = append(reasons, wordpress.PageIssueLinkTarget)
+				evidence["missing_internal_targets"] = missing
 			}
 		}
 		slices.Sort(reasons)
 		reasons = slices.Compact(reasons)
 		opportunityID := "page-" + seoDigest([]byte(c.ID+":"+asset.Kind+":"+strconv.FormatInt(asset.ID, 10)))
 		if len(reasons) > 0 {
-			status, reason = "opportunity", reasons[0]
-			raw, err := json.Marshal(map[string]any{"path": asset.Path, "author_id": asset.Author, "title": asset.Title,
-				"object_type": asset.Kind, "object_id": asset.ID, "connection_id": c.ID,
-				"remote_version": asset.Version, "evidence_version": evidenceVersion, "reasons": reasons})
+			basis, err := x.pageAutomationBasis(work, asset, result.CapabilityVersion, reasons, missing, topics, gsc)
 			if err != nil {
 				return "", err
 			}
-			var revision int
-			err = x.q.QueryRowContext(x.ctx, `INSERT INTO seo.optimization_opportunities AS current
+			evidence["automation_basis"] = basis
+			var attempted string
+			err = x.q.QueryRowContext(x.ctx, `SELECT wait.reason FROM seo.optimization_opportunities i
+JOIN seo.page_update_deferrals wait ON (wait.site_id,wait.connection_id,wait.object_type,wait.object_id,wait.opportunity_revision)=
+(i.site_id,$3,$4,$5,i.revision)
+WHERE (i.site_id,i.id)=($1,$2) AND i.record->>'automation_basis'=$6
+ AND wait.reason IN ('page_issues_unresolved','no_optimization_needed','optimization_outcome_pending')`,
+				c.Site, opportunityID, c.ID, asset.Kind, asset.ID, basis).Scan(&attempted)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return "", err
+			}
+			if attempted != "" {
+				status, reason = "unchanged", attempted
+				if attempted != "no_optimization_needed" {
+					status = "issues_unresolved"
+				}
+			} else {
+				status, reason = "opportunity", reasons[0]
+				raw, err := json.Marshal(map[string]any{"path": asset.Path, "author_id": asset.Author, "title": asset.Title,
+					"object_type": asset.Kind, "object_id": asset.ID, "connection_id": c.ID,
+					"remote_version": asset.Version, "evidence_version": evidenceVersion, "reasons": reasons, "automation_basis": basis})
+				if err != nil {
+					return "", err
+				}
+				var revision int
+				err = x.q.QueryRowContext(x.ctx, `INSERT INTO seo.optimization_opportunities AS current
 (site_id,id,rule,state,revision,first_seen_at,record) VALUES($1,$2,'page','new',1,clock_timestamp(),$3)
 ON CONFLICT(site_id,id) DO UPDATE SET state='new',revision=current.revision+1,record=EXCLUDED.record
 RETURNING revision`, c.Site, opportunityID, raw).Scan(&revision)
-			if err != nil {
-				return "", err
-			}
-			_, err = x.q.ExecContext(x.ctx, `INSERT INTO seo.page_optimization_opportunities
+				if err != nil {
+					return "", err
+				}
+				_, err = x.q.ExecContext(x.ctx, `INSERT INTO seo.page_optimization_opportunities
 (site_id,connection_id,object_type,object_id,revision,opportunity_id,remote_version,evidence_version,reasons)
 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-				c.Site, c.ID, asset.Kind, asset.ID, revision, opportunityID, asset.Version, evidenceVersion, reasons)
-			if err != nil {
-				return "", err
+					c.Site, c.ID, asset.Kind, asset.ID, revision, opportunityID, asset.Version, evidenceVersion, reasons)
+				if err != nil {
+					return "", err
+				}
 			}
 		} else if _, err := x.q.ExecContext(x.ctx, `UPDATE seo.optimization_opportunities
 SET state='dismissed' WHERE (site_id,id)=($1,$2) AND state='new'`, c.Site, opportunityID); err != nil {
@@ -543,6 +572,32 @@ last_page_version=$10,result=$8,failure=$9,asset_state=$11
 WHERE (site_id,connection_id,object_type,object_id)=($1,$2,$3,$4) AND remote_version=$10`,
 		c.Site, c.ID, asset.Kind, asset.ID, now, next, evidenceVersion, status, reason, asset.Version, state)
 	return status, err
+}
+
+func (x *SEOBridgeTx) pageAutomationBasis(work SEOPageCatalogWork, asset SEOPageAsset, capability string, reasons, missing []string,
+	topics []SEOPageTopicEvidence, search []SEOPageSearchEvidence) (string, error) {
+	var linkVersions []string
+	if slices.Contains(reasons, wordpress.PageIssueLinkTarget) || slices.Contains(reasons, wordpress.PageIssueLinkDestination) {
+		targets, err := selectSEOPageLinks(x.ctx, x.q, work.Connection.Site, work.Connection.ID, asset.Path, asset.Title, work.Plan.Settings.EvidenceMaxHours)
+		if err != nil {
+			return "", err
+		}
+		for _, target := range targets {
+			linkVersions = append(linkVersions, target.Canonical+":"+target.Version)
+		}
+	}
+	data, err := json.Marshal(struct {
+		Version, Capability            string
+		ConnectionRevision             int
+		Reasons, Missing, LinkVersions []string
+		Topics                         []SEOPageTopicEvidence
+		Search                         []SEOPageSearchEvidence
+		Fields                         []string
+	}{asset.Version, capability, work.Connection.Revision, reasons, missing, linkVersions, topics, search, work.Plan.Settings.Fields})
+	if err != nil {
+		return "", err
+	}
+	return seoDigest(data), nil
 }
 
 func seoPageTopicContext(content *SEOOriginalContent) string {

@@ -38,6 +38,9 @@ type PublicPage struct {
 	mediaBodyHash     string
 	mediaBodyFound    bool
 	mediaBodyEmpty    bool
+	managedBodyHash   string
+	managedBodyFound  bool
+	managedBodyEmpty  bool
 }
 
 func (c Connector) releasePublicURL(u *url.URL) bool {
@@ -176,6 +179,10 @@ func (c Connector) releaseHTML(doc *html.Node, base *url.URL, p *PublicPage) {
 			p.mediaBodyHash = Hash([]byte(strings.Join(blocks, "\x00")))
 			p.mediaBodyFound, p.mediaBodyEmpty = true, len(blocks) == 0
 		}
+		if blocks, ok := releaseBodyBlocksWithMode(body, true, true); ok {
+			p.managedBodyHash = Hash([]byte(strings.Join(blocks, "\x00")))
+			p.managedBodyFound, p.managedBodyEmpty = true, len(blocks) == 0
+		}
 	}
 	p.MainFound = main != nil
 	if main == nil {
@@ -283,6 +290,14 @@ func (p *PublicPage) VerifyMediaBody(expected string) {
 // list items, captions and in-article Alt. Classic plain text uses the native
 // paragraph and line-break projection. Unknown templates remain unverifiable.
 func (p *PublicPage) VerifyManagedBody(expected string) {
+	p.verifyManagedBody(expected, false)
+}
+
+func (p *PublicPage) VerifyManagedRepairBody(expected string) {
+	p.verifyManagedBody(expected, true)
+}
+
+func (p *PublicPage) verifyManagedBody(expected string, repair bool) {
 	if managedPlain(expected) {
 		expected = strings.ReplaceAll(strings.ReplaceAll(expected, "\r\n", "\n"), "\r", "\n")
 		var blocks []string
@@ -293,8 +308,27 @@ func (p *PublicPage) VerifyManagedBody(expected string) {
 		}
 		expected = strings.Join(blocks, "\n\n")
 	}
-	p.VerifyMediaBody(expected)
-	p.BodyComparison = "wordpress-managed-v1"
+	if !repair {
+		p.VerifyMediaBody(expected)
+		p.BodyComparison = "wordpress-managed-v1"
+		return
+	}
+	p.BodyStatus, p.BodyComparison = "unknown", "wordpress-managed-v2"
+	exact := releaseBodyDigestWithMode(expected, true, true)
+	if !p.managedBodyFound || exact == "" {
+		return
+	}
+	p.ContentHash = p.managedBodyHash
+	switch {
+	case p.managedBodyEmpty:
+		p.BodyStatus = "empty"
+	case p.managedBodyHash == exact || p.managedBodyHash == releaseBodyTypographyWithMode(expected, "", true, true):
+		p.BodyStatus = "matched"
+	case releaseQuoteLocale(p.locale) != "" && p.managedBodyHash == releaseBodyTypographyWithMode(expected, releaseQuoteLocale(p.locale), true, true):
+		p.BodyStatus = "matched"
+	default:
+		p.BodyStatus = "stale"
+	}
 }
 
 func releaseHidden(node *html.Node) bool {
@@ -311,6 +345,10 @@ func releaseBodyBlocks(root *html.Node) ([]string, bool) {
 }
 
 func releaseBodyBlocksVersion(root *html.Node, media bool) ([]string, bool) {
+	return releaseBodyBlocksWithMode(root, media, false)
+}
+
+func releaseBodyBlocksWithMode(root *html.Node, media, repair bool) ([]string, bool) {
 	var blocks []string
 	var walk func(*html.Node) bool
 	walk = func(node *html.Node) bool {
@@ -322,11 +360,14 @@ func releaseBodyBlocksVersion(root *html.Node, media bool) ([]string, bool) {
 				return true
 			}
 			switch node.Data {
-			case "p", "h2", "h3":
+			case "p", "h1", "h2", "h3", "h4", "h5", "h6":
+				if !repair && node.Data != "p" && node.Data != "h2" && node.Data != "h3" {
+					return false
+				}
 				text := strings.Join(strings.Fields(releaseNodeText(node)), " ")
 				if text != "" {
 					if media {
-						block, ok := releaseStaticBodyBlock(node)
+						block, ok := releaseStaticBodyBlockVersion(node, repair)
 						if ok {
 							blocks = append(blocks, block)
 						}
@@ -336,7 +377,7 @@ func releaseBodyBlocksVersion(root *html.Node, media bool) ([]string, bool) {
 				}
 				return true
 			case "ul", "ol", "figure", "hr":
-				block, ok := releaseStaticBodyBlock(node)
+				block, ok := releaseStaticBodyBlockVersion(node, repair)
 				if ok {
 					blocks = append(blocks, block)
 				}

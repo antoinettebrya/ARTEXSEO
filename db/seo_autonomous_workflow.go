@@ -31,6 +31,9 @@ type SEOEditorialInput struct {
 	Original               *SEOOriginalContent  `json:"original,omitempty"`
 	PreserveWordPressSlots bool                 `json:"preserve_wordpress_slots,omitempty"`
 	ManagedFields          []string             `json:"managed_fields,omitempty"`
+	ManagedLinkTargets     []SEOPageLinkTarget  `json:"managed_link_targets,omitempty"`
+	ManagedProblems        []string             `json:"managed_problems,omitempty"`
+	ManagedMissingTargets  []string             `json:"managed_missing_link_targets,omitempty"`
 	ImageCount             *int                 `json:"image_count,omitempty"`
 	ImagePolicy            *SEOImagePolicy      `json:"image_policy,omitempty"`
 	Sources                []SEOEditorialSource `json:"sources"`
@@ -236,6 +239,11 @@ func (d *DB) BuildSEOEditorialInput(ctx context.Context, stage SEOClaimedWorkflo
 			return nil, ErrSEOContentSource
 		}
 		input.ManagedFields = run.PageUpdate.Fields
+		if run.Original.ManagedBody.Repair {
+			input.ManagedLinkTargets = modelSEOPageLinks(run.PageUpdate.LinkTargets)
+			input.ManagedProblems = run.PageUpdate.Reasons
+			input.ManagedMissingTargets = run.PageUpdate.MissingTargets
+		}
 	}
 	if stage.Definition.ContractVersion == SEOImageEditorialContract {
 		if run.ImageCount == nil || run.ReleasePolicy == nil || run.ReleasePolicy.Images == nil {
@@ -501,6 +509,11 @@ func sealSEOEditorialOutput(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow
 	}
 	if stage.Definition.ContractVersion == SEOManagedEditorialContract &&
 		(w.content.PageUpdate == nil || !slices.Equal(input.ManagedFields, w.content.PageUpdate.Fields)) {
+		return nil, ErrSEOAutonomousConflict
+	}
+	if stage.Definition.ContractVersion == SEOManagedEditorialContract && w.content.Original.ManagedBody.Repair &&
+		(!slices.Equal(input.ManagedLinkTargets, modelSEOPageLinks(w.content.PageUpdate.LinkTargets)) || !slices.Equal(input.ManagedProblems, w.content.PageUpdate.Reasons) ||
+			!slices.Equal(input.ManagedMissingTargets, w.content.PageUpdate.MissingTargets)) {
 		return nil, ErrSEOAutonomousConflict
 	}
 	sourceJSON, err := json.Marshal(struct {

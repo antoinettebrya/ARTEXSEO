@@ -33,12 +33,22 @@ func TestWordPressR604ManagedWorkflow(t *testing.T) {
 	t.Run("StaticHomepage", func(t *testing.T) {
 		runWordPressManagedWorkflowFixture(t, "/", "managed-static-home", false, 1)
 	})
+	t.Run("UnresolvedNoOpDoesNotReadmit", func(t *testing.T) {
+		runWordPressManagedWorkflowFixture(t, "/managed-unresolved-page/", "managed-unresolved-page", false, 0)
+	})
 }
 
 func runWordPressManagedWorkflowFixture(t *testing.T, target, slug string, nested bool, rounds int) {
 	t.Helper()
 	ctx := t.Context()
 	wp := newWPFixture(t)
+	var guideID, guideBody string
+	if nested {
+		guideBody = "服务使用指南和相关说明。"
+		guideID = wpFixtureCLI(t, "post", "create", "--post_type=page", "--post_status=publish", "--post_author=1",
+			"--post_name=managed-link-guide", "--post_title=服务说明指南", "--post_content="+guideBody, "--porcelain")
+		defer wpFixtureCLI(t, "post", "update", guideID, "--post_status=draft")
+	}
 	rawID := wpFixtureCLI(t, "eval", "$slug = "+strconv.Quote(slug)+"; $nested = "+strconv.FormatBool(nested)+";"+`
 $parent = get_page_by_path('services');
 $parent_id = !$nested ? 0 : ($parent ? $parent->ID : wp_insert_post(array('post_type'=>'page','post_name'=>'services',
@@ -66,8 +76,11 @@ $body = <<<'BODY'
 </ul>
 <!-- /wp:list -->
 BODY;
+if ($nested) {
+    $body = str_replace('，了解原文。','，另见<a>查看指南</a>。', $body);
+}
 $body .= "\n\n<!-- wp:image {\"id\":" . $attachment . ",\"sizeSlug\":\"full\"} -->\n" .
-    '<figure class="wp-block-image size-full"><img src="' . esc_url($image['url']) . '" alt="原服务说明" class="wp-image-' .
+    '<figure class="wp-block-image size-full"><img src="' . esc_url($image['url']) . '" class="wp-image-' .
     $attachment . '"/><figcaption class="wp-element-caption">原图注</figcaption></figure>' . "\n<!-- /wp:image -->";
 echo wp_insert_post(array('post_type'=>'page','post_name'=>$slug,'post_title'=>'服务说明','post_content'=>$body,
     'post_status'=>'publish','post_author'=>1,'post_parent'=>$parent_id), true);
@@ -135,7 +148,7 @@ echo wp_insert_post(array('post_type'=>'page','post_name'=>$slug,'post_title'=>'
 	f.call(http.MethodPut, "/api/seo/v1/sites/"+site.ID+"/page-catalog/policy", config, "", http.StatusOK)
 
 	var writerCalls, reviewerCalls, finalCalls atomic.Int32
-	f.s.engine.seoPlanProvider = managedWorkflowFixtureModel(t, target, &writerCalls, &reviewerCalls, &finalCalls)
+	f.s.engine.seoPlanProvider = managedWorkflowFixtureModel(t, target, rounds == 0, &writerCalls, &reviewerCalls, &finalCalls)
 	scheduleCtx, cancel := context.WithCancel(ctx)
 	scheduler := newScheduler(f.s)
 	scheduler.tick = 150 * time.Millisecond
@@ -163,11 +176,38 @@ FROM seo.page_assets WHERE (site_id,object_type,object_id)=($1,'page',$2)`, site
 	}()
 
 	var previousVersion string
-	for round := 1; round <= rounds; round++ {
+	for round := 1; round <= max(rounds, 2); round++ {
+		if (rounds == 1 && round > 1) || (rounds == 3 && round > 3) {
+			break
+		}
 		if round > 1 {
 			// Advance the disposable catalog's next check without waiting an hour.
 			f.exec(`UPDATE seo.page_assets SET next_due_at=clock_timestamp()
 WHERE site_id=$1 AND object_type='page' AND object_id=$2`, site.ID, objectID)
+		}
+		if round == 3 || rounds == 0 && round == 2 {
+			want := "unchanged"
+			writes := int32(2)
+			if rounds == 0 {
+				want, writes = "issues_unresolved", 0
+			}
+			var count int
+			waitSEOAcceptanceFor(t, 25*time.Second, "page recheck after optimization", func() bool {
+				var status string
+				err := f.pg.QueryRowContext(ctx, `SELECT a.result,(SELECT count(*) FROM seo.page_check_observations c
+WHERE (c.site_id,c.connection_id,c.object_type,c.object_id)=(a.site_id,a.connection_id,a.object_type,a.object_id))
+FROM seo.page_assets a WHERE (a.site_id,a.object_type,a.object_id)=($1,'page',$2)`, site.ID, objectID).Scan(&status, &count)
+				return err == nil && status == want && count >= round
+			})
+			var admissions, addressed int
+			err := f.pg.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER(WHERE i.state='addressed')
+FROM seo.page_update_admissions a JOIN seo.page_optimization_opportunities o USING(site_id,connection_id,object_type,object_id)
+JOIN seo.optimization_opportunities i ON (i.site_id,i.id)=(o.site_id,o.opportunity_id)
+WHERE (a.site_id,a.object_type,a.object_id)=($1,'page',$2) AND a.opportunity_revision=o.revision`, site.ID, objectID).Scan(&admissions, &addressed)
+			if err != nil || admissions != round-1 || rounds == 0 && addressed != 0 || scope.posts.Load() != writes {
+				t.Fatalf("unexpected repeat admission or write: admissions=%d addressed=%d writes=%d %v", admissions, addressed, scope.posts.Load(), err)
+			}
+			continue
 		}
 		var taskID, admission, evidenceVersion string
 		waitSEOAcceptanceFor(t, 35*time.Second, "shared page update admitted", func() bool {
@@ -192,14 +232,11 @@ WHERE (site_id,object_type,object_id,opportunity_revision)=($1,'page',$2,$3)`, s
 			t.Fatalf("round %d did not complete independent QA: state=%s reason=%s approval=%v",
 				round, task.State, task.EndReason, task.AutonomousApproval != nil)
 		}
-		if round == 3 {
-			if scope.posts.Load() != 2 || len(task.Releases) != 0 {
-				t.Fatalf("an unchanged page generated a WordPress write: posts=%d releases=%+v", scope.posts.Load(), task.Releases)
-			}
+		if rounds == 0 {
 			var result string
 			err := f.pg.QueryRowContext(ctx, `SELECT result FROM seo.page_assets WHERE (site_id,object_type,object_id)=($1,'page',$2)`,
 				site.ID, objectID).Scan(&result)
-			if err != nil || result != "unchanged" {
+			if err != nil || result != "issues_unresolved" || scope.posts.Load() != 0 || len(task.Releases) != 0 {
 				t.Fatalf("the catalog did not record the no-op: result=%s err=%v", result, err)
 			}
 			continue
@@ -216,9 +253,17 @@ WHERE (site_id,object_type,object_id,opportunity_revision)=($1,'page',$2,$3)`, s
 		if scope.posts.Load() != int32(round) || scope.drop.Load() {
 			t.Fatalf("round %d issued repeated writes or did not exercise the first lost response: posts=%d", round, scope.posts.Load())
 		}
+		want := "issues_resolved"
+		if nested && round == 1 {
+			want = "issues_partially_resolved"
+		}
+		if outcome := op.Observed.PageOptimization; outcome == nil || outcome.Status != want || !outcome.WriteSucceeded {
+			t.Fatalf("round %d did not independently verify issue closure: %+v", round, outcome)
+		}
 	}
 	expectedWrites := int32(min(rounds, 2))
-	if writerCalls.Load() != int32(rounds) || reviewerCalls.Load() != int32(rounds) || finalCalls.Load() != int32(rounds) ||
+	expectedReviews := max(1, expectedWrites)
+	if writerCalls.Load() != expectedReviews || reviewerCalls.Load() != expectedReviews || finalCalls.Load() != expectedReviews ||
 		scope.posts.Load() != expectedWrites {
 		t.Fatalf("unexpected calls: writer=%d reviewer=%d final=%d WordPress POST=%d", writerCalls.Load(), reviewerCalls.Load(),
 			finalCalls.Load(), scope.posts.Load())
@@ -228,10 +273,17 @@ WHERE (site_id,object_type,object_id,opportunity_revision)=($1,'page',$2,$3)`, s
 		t.Fatalf("the original WordPress author changed to %s", author)
 	}
 	content := wpFixtureCLI(t, "post", "get", id, "--field=post_content")
+	if rounds == 0 {
+		return
+	}
 	if !strings.Contains(content, `<a href="/services/"><strong>现有服务</strong></a>`) ||
 		!strings.Contains(content, "<li>保留现有正文</li>") ||
-		!strings.Contains(content, `alt="服务范围示意图"`) || rounds > 1 && !strings.Contains(content, "按站点范围核对") {
+		!strings.Contains(content, `alt="服务范围示意图"`) || !strings.Contains(content, `<h2 class="wp-block-heading">服务须知</h2>`) ||
+		len(wordpress.ManagedBodyIssues(content, nil)) != 0 || nested && !strings.Contains(content, `<a href="/managed-link-guide/">查看指南</a>`) {
 		t.Fatalf("repeated updates did not preserve the real rich page: %s", content)
+	}
+	if nested && wpFixtureCLI(t, "post", "get", guideID, "--field=post_content") != guideBody {
+		t.Fatal("read-only link destination was modified")
 	}
 	if home {
 		client, err := wordpress.New(site.Origin, site.ID, credential, scope)
@@ -254,7 +306,7 @@ WHERE (site_id,object_type,object_id,opportunity_revision)=($1,'page',$2,$3)`, s
 	}
 }
 
-func managedWorkflowFixtureModel(t *testing.T, target string, writers, reviewers, finals *atomic.Int32) seoPlanProvider {
+func managedWorkflowFixtureModel(t *testing.T, target string, noOp bool, writers, reviewers, finals *atomic.Int32) seoPlanProvider {
 	t.Helper()
 	return func(_ db.SEOProfileRef, _ *db.LLMProfile) (llm.Provider, error) {
 		return seoWorkflowFixtureProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
@@ -287,7 +339,7 @@ func managedWorkflowFixtureModel(t *testing.T, target string, writers, reviewers
 				}
 				var source string
 				for _, evidence := range e.Sources {
-					if evidence.Kind == "page_check" && strings.Contains(string(evidence.Data), "heading_level_gap") &&
+					if evidence.Kind == "page_check" &&
 						strings.Contains(string(evidence.Data), e.SourcePageVersion) {
 						source = evidence.ID
 					}
@@ -297,26 +349,33 @@ func managedWorkflowFixtureModel(t *testing.T, target string, writers, reviewers
 				}
 				switch input.Definition.Role {
 				case db.SEOContentRole:
-					if !strings.Contains(input.Skills["content-writing"], db.SEOManagedBodyUpdateContract) {
+					if !strings.Contains(input.Skills["content-writing"], db.SEOManagedBodyRepairContract) {
 						return llm.Message{}, "", llm.Usage{}, errors.New("managed writing skill was not frozen into the writer input")
 					}
 					call := writers.Add(1)
-					update := db.SEOManagedBodyUpdate{Contract: db.SEOManagedBodyUpdateContract,
+					update := db.SEOManagedBodyUpdate{Contract: db.SEOManagedBodyRepairContract,
 						SourceHash: e.Original.WordPressBodyHash, Edits: []wordpress.ManagedBodyEdit{}}
 					for _, slot := range e.Original.ManagedBody.Slots {
-						if slot.Kind != "image" {
-							continue
+						if noOp {
+							break
 						}
-						switch call {
-						case 1:
+						switch {
+						case call == 1 && slot.Kind == "heading":
+							update.Edits = append(update.Edits, wordpress.ManagedBodyEdit{ID: slot.ID, Level: 2})
+						case call == 1 && slot.Kind == "image" && slot.Alt == nil:
 							alt := "服务范围示意图"
 							update.Edits = append(update.Edits, wordpress.ManagedBodyEdit{ID: slot.ID, Alt: &alt})
-						case 2:
-							caption := "按站点范围核对"
-							update.Edits = append(update.Edits, wordpress.ManagedBodyEdit{ID: slot.ID, Caption: &caption})
+						case call == 2 && strings.Contains(slot.HTML, "<a>查看指南</a>"):
+							if !slices.ContainsFunc(e.ManagedLinkTargets, func(target db.SEOPageLinkTarget) bool {
+								return target.Path == "/managed-link-guide/" && target.Canonical == wpFixtureOrigin+target.Path && target.Evidence != ""
+							}) || !slices.Equal(input.Scope.Paths, []string{target}) {
+								return llm.Message{}, "", llm.Usage{}, errors.New("missing frozen link reference or modified write scope")
+							}
+							update.Edits = append(update.Edits, wordpress.ManagedBodyEdit{ID: slot.ID, HTML: strings.Replace(slot.HTML,
+								"<a>查看指南</a>", `<a href="/managed-link-guide/">查看指南</a>`, 1)})
 						}
 					}
-					if call < 3 && len(update.Edits) != 1 {
+					if !noOp && len(update.Edits) == 0 {
 						return llm.Message{}, "", llm.Usage{}, errors.New("frozen media slot cannot be edited")
 					}
 					result = map[string]any{
@@ -329,7 +388,7 @@ func managedWorkflowFixtureModel(t *testing.T, target string, writers, reviewers
 					}
 				case db.SEOReviewerRole, db.SEOFinalQARole:
 					if e.Prior == nil || e.Prior.Draft.ManagedUpdate == nil || e.Prior.Draft.ManagedUpdate.SourceHash != e.Original.WordPressBodyHash ||
-						!strings.Contains(input.Skills["seo-quality-assurance"], db.SEOManagedBodyUpdateContract) {
+						!strings.Contains(input.Skills["seo-quality-assurance"], db.SEOManagedBodyRepairContract) {
 						return llm.Message{}, "", llm.Usage{}, errors.New("independent QA received the wrong revision")
 					}
 					if input.Definition.Role == db.SEOReviewerRole {

@@ -98,6 +98,7 @@ function artexseo_release_identity_record(): array {
     $managed = artexseo_release_managed_rules();
     if ($managed) {
         $record['managed_update_contract'] = ARTEXSEO_MANAGED_PUBLISH_CONTRACT;
+        $record['managed_body_repair_contract'] = ARTEXSEO_MANAGED_BODY_REPAIR_CONTRACT;
         $record['managed_update_rules'] = $managed;
         if (!in_array('update_published_post', $record['actions'], true)) {
             $record['actions'][] = 'update_published_post';
@@ -311,8 +312,10 @@ function artexseo_release_command(array $wire, array $identity, string $id, int 
             !artexseo_release_path_authorized($wire['path'], $action, $grant['topic_admission_id'] ?? null, $identity)))) {
         throw new DomainException('release_scope');
     }
+    $body_contracts = $managed ? array_filter(array(ARTEXSEO_MANAGED_BODY_CONTRACT, $identity['managed_body_repair_contract'] ?? null)) :
+        array($media ? ARTEXSEO_MEDIA_BODY_CONTRACT : ARTEXSEO_BODY_CONTRACT);
     if ($structured && (!is_array($wire['body']) || !artexseo_bridge_keys($wire['body'], array('contract_version','source_content_sha256')) ||
-        $wire['body']['contract_version'] !== ($managed ? ARTEXSEO_MANAGED_BODY_CONTRACT : ($media ? ARTEXSEO_MEDIA_BODY_CONTRACT : ARTEXSEO_BODY_CONTRACT)) ||
+        !in_array($wire['body']['contract_version'], $body_contracts, true) ||
         !artexseo_bridge_hash($wire['body']['source_content_sha256']) ||
         !$media && !in_array($action, array('update_published_post','restore_release_update'), true))) {
         throw new DomainException('release_scope');

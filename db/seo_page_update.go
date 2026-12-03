@@ -23,24 +23,26 @@ type SEOPageUpdateRequest struct {
 }
 
 type SEOPageUpdateAdmission struct {
-	ID                  string          `json:"admission_id"`
-	Site                string          `json:"site_id"`
-	Path                string          `json:"path"`
-	Connection          string          `json:"connection_id"`
-	ConnectionRevision  int             `json:"connection_revision"`
-	Remote              string          `json:"remote_identity"`
-	Kind                string          `json:"object_type"`
-	ObjectID            int64           `json:"object_id"`
-	AuthorID            int64           `json:"author_id"`
-	Version             string          `json:"remote_version"`
-	OpportunityRevision int             `json:"opportunity_revision"`
-	PolicyRevision      int             `json:"policy_revision"`
-	EvidenceVersion     string          `json:"evidence_version"`
-	Fields              []string        `json:"fields"`
-	Reasons             []string        `json:"reasons"`
-	Evidence            json.RawMessage `json:"evidence"`
-	QuotaDay            string          `json:"quota_day"`
-	Timezone            string          `json:"timezone"`
+	ID                  string              `json:"admission_id"`
+	Site                string              `json:"site_id"`
+	Path                string              `json:"path"`
+	Connection          string              `json:"connection_id"`
+	ConnectionRevision  int                 `json:"connection_revision"`
+	Remote              string              `json:"remote_identity"`
+	Kind                string              `json:"object_type"`
+	ObjectID            int64               `json:"object_id"`
+	AuthorID            int64               `json:"author_id"`
+	Version             string              `json:"remote_version"`
+	OpportunityRevision int                 `json:"opportunity_revision"`
+	PolicyRevision      int                 `json:"policy_revision"`
+	EvidenceVersion     string              `json:"evidence_version"`
+	Fields              []string            `json:"fields"`
+	Reasons             []string            `json:"reasons"`
+	Evidence            json.RawMessage     `json:"evidence"`
+	LinkTargets         []SEOPageLinkTarget `json:"link_targets,omitempty"`
+	MissingTargets      []string            `json:"missing_link_targets,omitempty"`
+	QuotaDay            string              `json:"quota_day"`
+	Timezone            string              `json:"timezone"`
 }
 
 const latestSEOPageOpportunity = `
@@ -139,9 +141,9 @@ func prepareSEOPageUpdate(ctx context.Context, tx *sql.Tx, profile SEOSiteProfil
 	r := &SEOPageUpdateAdmission{ID: uuid.NewString(), Site: req.Site, Path: req.Path, Kind: req.Kind, ObjectID: req.ObjectID,
 		Connection: req.Connection, Version: req.Version, PolicyRevision: p.Revision, OpportunityRevision: req.OpportunityRevision,
 		Fields: slices.Clone(p.Settings.Fields), Timezone: p.Settings.Timezone}
-	var managed string
+	var managed, title string
 	var reasons []byte
-	err = tx.QueryRowContext(ctx, `SELECT a.author_id,a.managed_source,c.revision,c.remote_identity,o.evidence_version,to_jsonb(o.reasons),obs.evidence
+	err = tx.QueryRowContext(ctx, `SELECT a.author_id,a.managed_source,c.revision,c.remote_identity,o.evidence_version,to_jsonb(o.reasons),obs.evidence,a.title
 FROM seo.page_assets a
 JOIN seo.cms_connections c ON (c.site_id,c.id)=(a.site_id,a.connection_id) AND c.is_current AND c.status='verified' AND c.bridge_v2
 `+latestSEOPageOpportunity+`
@@ -159,7 +161,7 @@ WHERE (a.site_id,a.connection_id,a.object_type,a.object_id)=($1,$2,$3,$4)
  AND v.record#>>'{wordpress_asset,author_id}'=a.author_id::text
 ORDER BY obs.observed_at DESC LIMIT 1 FOR UPDATE OF a`,
 		req.Site, req.Connection, req.Kind, req.ObjectID, req.Path, req.Version, req.OpportunityRevision,
-		p.Settings.EvidenceMaxHours, profile.Origin).Scan(&r.AuthorID, &managed, &r.ConnectionRevision, &r.Remote, &r.EvidenceVersion, &reasons, &r.Evidence)
+		p.Settings.EvidenceMaxHours, profile.Origin).Scan(&r.AuthorID, &managed, &r.ConnectionRevision, &r.Remote, &r.EvidenceVersion, &reasons, &r.Evidence, &title)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && !p.Settings.allowsManagedSource(managed) {
 		return nil, ErrSEOPageUpdateStale
 	}
@@ -170,6 +172,21 @@ ORDER BY obs.observed_at DESC LIMIT 1 FOR UPDATE OF a`,
 		return nil, err
 	}
 	if err := requireSEOPageUpdateEvidence(ctx, tx, r, p); err != nil {
+		return nil, err
+	}
+	var observation struct {
+		Missing       []string `json:"missing_internal_targets"`
+		LegacyMissing string   `json:"missing_internal_target"`
+	}
+	if err := json.Unmarshal(r.Evidence, &observation); err != nil {
+		return nil, err
+	}
+	r.MissingTargets = observation.Missing
+	if len(r.MissingTargets) == 0 && observation.LegacyMissing != "" {
+		r.MissingTargets = []string{observation.LegacyMissing}
+	}
+	r.LinkTargets, err = selectSEOPageLinks(ctx, tx, r.Site, r.Connection, r.Path, title, p.Settings.EvidenceMaxHours)
+	if err != nil {
 		return nil, err
 	}
 	var used int

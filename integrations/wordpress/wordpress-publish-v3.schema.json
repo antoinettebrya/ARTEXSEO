@@ -40,7 +40,7 @@
       ],
       "properties": {
         "contract_version": {
-          "const": "WordPressBody@3"
+          "enum": ["WordPressBody@3", "WordPressBody@4"]
         },
         "source_content_sha256": {
           "$ref": "#/$defs/hash"

@@ -6,12 +6,10 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/wordpress"
-	"golang.org/x/net/html"
 )
 
 const seoPageCatalogRoute = "/api/seo/v1/sites/{site}/page-catalog"
@@ -132,7 +130,7 @@ func seoPageCatalogFailure(err error) string {
 
 func checkSEOPage(ctx context.Context, client wordpress.Connector, identity wordpress.ReleaseIdentity,
 	settings db.SEOPageOperationSettings, asset db.SEOPageAsset) db.SEOPageCheckResult {
-	out := db.SEOPageCheckResult{Asset: asset}
+	out := db.SEOPageCheckResult{Asset: asset, CapabilityVersion: identity.Revision}
 	if asset.Path == "" || asset.Capability == "unsupported_permalink" {
 		out.Status, out.Reason = "unsupported", "wordpress_permalink_unsupported"
 		return out
@@ -177,19 +175,25 @@ func checkSEOPage(ctx context.Context, client wordpress.Connector, identity word
 		out.Status, out.Reason = "waiting_evidence", "wordpress_object_version_changed"
 		return out
 	}
-	original := wpManagedCapturedSource(object.Fields)
+	repair := identity.ManagedBodyRepair == wordpress.ManagedBodyRepairContract
+	original := wpManagedCapturedSourceVersion(object.Fields, repair)
 	if original == nil {
 		out.Status, out.Reason = "unsupported", "wordpress_body_contract_unsupported"
 		return out
 	}
-	public.VerifyManagedBody(object.Fields.Content)
+	if repair {
+		public.VerifyManagedRepairBody(object.Fields.Content)
+	} else {
+		public.VerifyManagedBody(object.Fields.Content)
+	}
 	out.Public = public
 	if public.BodyStatus != "matched" {
 		out.Status, out.Reason = "waiting_evidence", "public_body_"+public.BodyStatus
 		return out
 	}
 	out.Status, out.Original = "checked", original
-	out.Reasons = seoPageContentIssues(object.Fields.Content)
+	out.Reasons = wordpress.ManagedBodyIssues(object.Fields.Content, nil)
+	out.BodyLinks = managedLinkTargets(object.Fields.Content)
 	return out
 }
 
@@ -197,42 +201,4 @@ func sameSEOAssetPath(raw, origin, path string) bool {
 	u, err := url.Parse(raw)
 	return err == nil && u.User == nil && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" &&
 		u.Scheme+"://"+u.Host == origin && (u.Path == path || path == "/" && u.Path == "")
-}
-
-func seoPageContentIssues(body string) []string {
-	reader := html.NewTokenizer(strings.NewReader(body))
-	lastHeading := 1
-	var missingAlt, headingJump, emptyLink bool
-	for token := reader.Next(); token != html.ErrorToken; token = reader.Next() {
-		if token != html.StartTagToken && token != html.SelfClosingTagToken {
-			continue
-		}
-		node := reader.Token()
-		if len(node.Data) == 2 && node.Data[0] == 'h' && node.Data[1] >= '1' && node.Data[1] <= '6' {
-			level := int(node.Data[1] - '0')
-			headingJump = headingJump || level > lastHeading+1
-			lastHeading = level
-		}
-		if node.Data != "img" && node.Data != "a" {
-			continue
-		}
-		var hasAlt, hasHref bool
-		for _, attr := range node.Attr {
-			hasAlt = hasAlt || attr.Key == "alt"
-			hasHref = hasHref || attr.Key == "href" && strings.TrimSpace(attr.Val) != ""
-		}
-		missingAlt = missingAlt || node.Data == "img" && !hasAlt
-		emptyLink = emptyLink || node.Data == "a" && !hasHref
-	}
-	var issues []string
-	if missingAlt {
-		issues = append(issues, "image_alt_missing")
-	}
-	if headingJump {
-		issues = append(issues, "heading_level_gap")
-	}
-	if emptyLink {
-		issues = append(issues, "link_destination_missing")
-	}
-	return issues
 }

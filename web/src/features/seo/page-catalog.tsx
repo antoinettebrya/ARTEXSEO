@@ -63,8 +63,17 @@ const states: Record<string, string> = {
   template_delivery_unknown: "主题发布待对账", template_readback_pending: "主题发布等待公开回读",
   template_restore_pending: "等待原操作恢复", template_restore_readback_pending: "主题恢复等待公开回读",
   template_release_conflict: "主题版本冲突",
+  template_deployment_rejected: "Bridge 明确拒绝部署", template_release_rejected: "主题工作进程拒绝部署",
+  template_restore_rejected: "主题工作进程拒绝恢复", template_source_changed: "主题来源版本已变化",
+  template_scope_changed: "模板策略或发布授权已变化", template_apply_permit_expired: "许可过期并确认未执行",
+  template_pilot_authority_unavailable: "当前站点发布授权不可用", template_restore_authority_changed: "当前授权已变更，停止自动恢复",
+  template_readback_authority_changed: "连接已变更，无法继续原回读", template_source_recheck_pending: "等待重新核对主题来源",
+  worker_response_unavailable: "主题工作进程响应不明", workflow_timeout: "任务时限已到",
   total: "总资产", checked: "已检查", pending: "待检查", recorded: "已归档", checked_page: "已检查", inventory_absent: "等待核实目录缺失",
   unchanged: "无需修改", opportunity: "待优化", executing: "执行中", verified: "已验证更新", verified_update: "已验证更新",
+  issues_resolved: "原问题已解决", issues_partially_resolved: "部分问题仍在", issues_unresolved: "当前提案无法修复",
+  page_issues_unresolved: "原问题仍在，等待内容、证据或能力变化", optimization_outcome_pending: "已写入，等待验证优化效果",
+  managed_link_target_changed: "引用目标变化，等待重新采集", no_optimization_needed: "无需修改",
   waiting_evidence: "等待证据", unsupported: "暂不支持", out_of_scope: "范围外", conflict: "对象冲突",
   missing: "页面已移除", redirected: "规范地址已变更", published: "已发布",
   managed_update: "支持受控更新", scope_excluded: "Bridge 范围外", unsupported_body: "正文类型暂不支持",
@@ -111,7 +120,7 @@ export function SEOPageCatalog({ site, mode }: { site: string; mode: "assets" | 
       <CardContent className="space-y-4">
         {!data.policy?.settings.enabled && <p className="text-sm text-muted-foreground">页面自动运营未启用。</p>}
         <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm sm:grid-cols-3 lg:grid-cols-5">
-          {["total", "checked", "unchanged", "opportunity", "executing", "verified", "waiting_evidence", "unsupported", "out_of_scope"].map((key) => (
+          {["total", "checked", "unchanged", "opportunity", "executing", "verified", "issues_partially_resolved", "issues_unresolved", "optimization_outcome_pending", "waiting_evidence", "unsupported", "out_of_scope"].map((key) => (
             <div key={key} className="flex justify-between gap-2 border-b pb-1"><dt>{pageCatalogStateLabel(key)}</dt><dd className="tabular-nums">{data.counts[key] ?? 0}</dd></div>
           ))}
         </dl>

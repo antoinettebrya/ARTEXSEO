@@ -10,6 +10,10 @@ import (
 // Capture the visible structure of supported preserved Gutenberg blocks.
 // WordPress may add layout classes and image loading attributes on render.
 func releaseStaticBodyBlock(root *html.Node) (string, bool) {
+	return releaseStaticBodyBlockVersion(root, false)
+}
+
+func releaseStaticBodyBlockVersion(root *html.Node, repair bool) (string, bool) {
 	var projection []string
 	images, items := 0, 0
 	var walk func(*html.Node) bool
@@ -38,6 +42,14 @@ func releaseStaticBodyBlock(root *html.Node) (string, bool) {
 			}
 			images++
 			projection = append(projection, "src:"+src, "alt:"+releaseAttr(n, "alt"))
+			if repair {
+				for _, attr := range n.Attr {
+					if attr.Key == "alt" && attr.Namespace == "" {
+						projection = append(projection, "declared-alt")
+						break
+					}
+				}
+			}
 		case "li":
 			items++
 			projection = append(projection, "value:"+releaseAttr(n, "value"))
@@ -50,8 +62,8 @@ func releaseStaticBodyBlock(root *html.Node) (string, bool) {
 			}
 		case "a":
 			projection = append(projection, "href:"+releaseAttr(n, "href"))
-		case "p", "h2", "h3":
-			if n != root {
+		case "p", "h1", "h2", "h3", "h4", "h5", "h6":
+			if n != root || !repair && n.Data != "p" && n.Data != "h2" && n.Data != "h3" {
 				return false
 			}
 		case "ul", "figure", "figcaption", "hr", "em", "strong", "b", "i", "span", "br":

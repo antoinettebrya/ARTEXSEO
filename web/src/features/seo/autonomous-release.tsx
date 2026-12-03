@@ -13,6 +13,7 @@ import { setVisibleInterval } from "@/lib/polling";
 import { CreateRouteFields, type SEOCreateRule } from "./create-route-fields";
 import { Notice } from "./records";
 import { ImagePolicyFields, type SEOImagePolicy } from "./image-policy";
+import { pageCatalogStateLabel } from "./page-catalog";
 import { sitePath, useSEORequest, type SEOSite } from "./session";
 
 type ReleaseSettings = {
@@ -61,7 +62,10 @@ export interface ReleaseEntry {
     revoked_at?: string;
   };
   receipt?: { remote_object_id: number; remote_revision_id: number };
-  readback?: { url: string; fields_hash: string; post_status: string; observed_at: string };
+  readback?: {
+    url: string; fields_hash: string; post_status: string; observed_at: string;
+    page_optimization?: { status: string; write_succeeded: boolean; resolved?: string[]; remaining?: string[] };
+  };
 }
 
 interface ReleaseRecovery {
@@ -277,6 +281,11 @@ export function ReleaseHistory({ releases, monitoring, origin, onAction, working
                 {t("Post ID")} {release.receipt.remote_object_id} · {t("Remote revision")} {release.receipt.remote_revision_id}
               </p>}
               {release.readback && <p className="break-all text-xs">{t("Independent readback")} · {release.readback.fields_hash}</p>}
+              {release.readback?.page_optimization && <>
+                <p>{pageCatalogStateLabel(release.readback.page_optimization.status)}</p>
+                {!!release.readback.page_optimization.resolved?.length && <p>已解决 {release.readback.page_optimization.resolved.map(pageCatalogStateLabel).join("、")}</p>}
+                {!!release.readback.page_optimization.remaining?.length && <p>仍待处理 {release.readback.page_optimization.remaining.map(pageCatalogStateLabel).join("、")}</p>}
+              </>}
               {finalURL && <a className="break-all underline" href={finalURL} target="_blank" rel="noopener noreferrer">{finalURL}</a>}
               {onAction && (unresolved || release.status === "reserved") && <div className="flex flex-wrap gap-2">
                 {unresolved && <Button variant="outline" size="sm" disabled={working}

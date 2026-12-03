@@ -230,16 +230,26 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 			if errors.Is(err, wordpress.ErrConflict) {
 				return nil, false, refreshManagedReleaseSource(tx, "managed_object_changed")
 			}
-			if errors.Is(err, errWPReleaseUnchanged) {
-				if markErr := tx.MarkManagedPageUnchanged(); markErr != nil {
+			if err == nil && run.Original.ManagedBody.Repair {
+				err = validatePageOptimization(update, before.Fields.Content, fields.Content)
+			}
+			if errors.Is(err, errWPReleaseUnchanged) || errors.Is(err, errWPManagedIssuesUnresolved) {
+				outcome := update.OptimizationOutcome(before.Fields.Content, false)
+				if markErr := tx.MarkManagedPageUnchanged(outcome); markErr != nil {
 					return nil, false, markErr
 				}
 				if commitErr := tx.Commit(); commitErr != nil {
 					return nil, false, commitErr
 				}
+				if len(outcome.Remaining) != 0 {
+					return nil, false, errWPManagedIssuesUnresolved
+				}
 				return nil, false, errWPReleaseUnchanged
 			}
 			body = &wordpress.ReleaseBody{Contract: wordpress.ManagedBodyContract, Source: run.Original.WordPressBodyHash}
+			if run.Original.ManagedBody.Repair {
+				body.Contract = wordpress.ManagedBodyRepairContract
+			}
 			break
 		}
 		var mapping db.SEOBridgeObject
@@ -304,7 +314,7 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 			if parent.Command.Grant.PageAdmission != run.PageUpdate.ID || before.Author != run.PageUpdate.AuthorID {
 				return nil, false, wordpress.ErrConflict
 			}
-			body = &wordpress.ReleaseBody{Contract: wordpress.ManagedBodyContract, Source: wordpress.Hash([]byte(before.Fields.Content))}
+			body = &wordpress.ReleaseBody{Contract: parent.Command.Body.Contract, Source: wordpress.Hash([]byte(before.Fields.Content))}
 		} else if parent.Command.Body != nil && !mediaRelease {
 			if identity.Body != wordpress.BodyContract {
 				return nil, false, wordpress.ErrUnsupported
@@ -367,9 +377,10 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 }
 
 var (
-	errWPReleasePilot     = errors.New("wrt30_blocked")
-	errWPReleaseUnchanged = errors.New("wordpress_content_unchanged")
-	errWPSourceRecaptured = errors.New("source_recaptured")
+	errWPReleasePilot            = errors.New("wrt30_blocked")
+	errWPReleaseUnchanged        = errors.New("wordpress_content_unchanged")
+	errWPManagedIssuesUnresolved = errors.New("page_issues_unresolved")
+	errWPSourceRecaptured        = errors.New("source_recaptured")
 )
 
 func (s *Server) sendSEORelease(ctx context.Context, stage db.SEOClaimedWorkflowStage, token string,
@@ -426,6 +437,18 @@ func (s *Server) sendSEORelease(ctx context.Context, stage db.SEOClaimedWorkflow
 				return err
 			}
 			return tx.Commit()
+		}
+		if managed != nil && g.Action == wordpress.UpdateReleased && current.Command.Body.Contract == wordpress.ManagedBodyRepairContract {
+			err := verifyManagedLinkTargets(ctx, tx, client, object.Fields.Content, current.Command.Fields.Content)
+			if errors.Is(err, db.ErrSEOPageUpdateStale) || errors.Is(err, wordpress.ErrUnsupported) {
+				if err := tx.QueueManagedPageRecheck("managed_link_target_changed"); err != nil {
+					return err
+				}
+				return denySEORelease(tx.SEOBridgeTx, current, "managed_link_target_changed")
+			}
+			if err != nil {
+				return err
+			}
 		}
 	}
 	now, err := tx.Clock()
@@ -575,6 +598,11 @@ func (s *Server) readSEORelease(ctx context.Context, tx *db.SEOBridgeTx, c db.SE
 			}
 			return storeSEOReleaseObservation(tx, op, "readback_pending", reason, &receipt, evidence)
 		}
+		evidence.PageOptimization, err = tx.ManagedPageOutcome(op, object.Fields.Content)
+		if err != nil {
+			return nil, err
+		}
+		op.Summary.Observed = evidence
 		if err := tx.RememberPublishedReleaseObject(c, op, object); err != nil {
 			return nil, err
 		}
@@ -711,6 +739,8 @@ func (s *Server) runSEOHostStage(ctx context.Context, stage db.SEOClaimedWorkflo
 			status.Reason = "target_or_capability_changed"
 		case errors.Is(err, errWPReleaseUnchanged):
 			status.Status, status.Reason = "unchanged", "already_current"
+		case errors.Is(err, errWPManagedIssuesUnresolved):
+			status.Status, status.Reason = "unsupported", errWPManagedIssuesUnresolved.Error()
 		case wpReleaseTemporary(err):
 			status.Reason = "connection_unavailable"
 		case err != nil:

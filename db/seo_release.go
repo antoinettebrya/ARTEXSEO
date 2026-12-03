@@ -176,13 +176,14 @@ type SEOReleaseSummary struct {
 }
 
 type SEOReleaseObservation struct {
-	URL           string    `json:"url"`
-	Version       string    `json:"remote_version"`
-	Hash          string    `json:"fields_hash"`
-	Status        string    `json:"post_status"`
-	Modified      string    `json:"modified_gmt,omitempty"`
-	At            time.Time `json:"observed_at"`
-	FeaturedMedia *int64    `json:"featured_media,omitempty"`
+	URL              string                      `json:"url"`
+	Version          string                      `json:"remote_version"`
+	Hash             string                      `json:"fields_hash"`
+	Status           string                      `json:"post_status"`
+	Modified         string                      `json:"modified_gmt,omitempty"`
+	At               time.Time                   `json:"observed_at"`
+	FeaturedMedia    *int64                      `json:"featured_media,omitempty"`
+	PageOptimization *SEOPageOptimizationOutcome `json:"page_optimization,omitempty"`
 }
 
 // Applies to queries which join an operation or run's exact immutable policy
@@ -275,7 +276,7 @@ func (x *SEOReleaseTx) validUpdateSource(proof *wordpress.ReleaseBody) bool {
 		return false
 	}
 	if x.run.PageUpdate != nil {
-		return original.UsesManagedWordPressBody() && proof != nil && proof.Contract == wordpress.ManagedBodyContract &&
+		return original.UsesManagedWordPressBody() && proof != nil && wordpress.IsManagedBodyContract(proof.Contract) &&
 			original.WordPressBodyHash == proof.Source
 	}
 	if proof == nil {
@@ -304,7 +305,8 @@ func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.
 	managed := run.PageUpdate
 	if managed != nil {
 		changedTitle, changedBody := before.Fields.Title != after.Title, before.Fields.Content != after.Content
-		if media != nil || a.ImageManifest != nil || proof == nil || proof.Contract != wordpress.ManagedBodyContract ||
+		if media != nil || a.ImageManifest != nil || proof == nil || !wordpress.IsManagedBodyContract(proof.Contract) ||
+			proof.Contract == wordpress.ManagedBodyRepairContract && identity.ManagedBodyRepair != wordpress.ManagedBodyRepairContract ||
 			proof.Source != wordpress.Hash([]byte(before.Fields.Content)) || c.ID != managed.Connection ||
 			c.Revision != managed.ConnectionRevision || c.Remote != managed.Remote || before.Kind != managed.Kind ||
 			before.ID != managed.ObjectID || before.Author != managed.AuthorID || before.URL != run.TargetURL ||
@@ -538,19 +540,32 @@ func (x *SEOReleaseTx) QueueManagedPageRecheck(reason string) error {
 	return recordSEOPageUpdateRecheck(x.ctx, x.q, x.Site.ID, x.run.PageUpdate.ID, reason)
 }
 
-func (x *SEOReleaseTx) MarkManagedPageUnchanged() error {
+func (x *SEOReleaseTx) MarkManagedPageUnchanged(outcome SEOPageOptimizationOutcome) error {
 	r := x.run.PageUpdate
 	if r == nil {
 		return ErrSEOReleaseAuthority
 	}
+	reason := "no_optimization_needed"
+	if outcome.Status == "issues_unresolved" {
+		reason = "page_issues_unresolved"
+	}
 	_, err := x.q.ExecContext(x.ctx, `UPDATE seo.page_assets
-SET result='unchanged',failure=''
+SET result=$8,failure=$9
 WHERE (site_id,connection_id,object_type,object_id,path,remote_version,evidence_version)=($1,$2,$3,$4,$5,$6,$7)`,
-		r.Site, r.Connection, r.Kind, r.ObjectID, r.Path, r.Version, r.EvidenceVersion)
+		r.Site, r.Connection, r.Kind, r.ObjectID, r.Path, r.Version, r.EvidenceVersion, outcome.Status, reason)
 	if err != nil {
 		return err
 	}
-	return setSEOPageOpportunityState(x.ctx, x.q, r.Site, r.ID, "addressed")
+	_, err = x.q.ExecContext(x.ctx, `INSERT INTO seo.page_update_deferrals
+(site_id,connection_id,object_type,object_id,opportunity_revision,reason,next_at)
+VALUES ($1,$2,$3,$4,$5,$6,'infinity')
+ON CONFLICT (site_id,connection_id,object_type,object_id,opportunity_revision)
+DO UPDATE SET reason=excluded.reason,next_at=excluded.next_at,checked_at=clock_timestamp()`,
+		r.Site, r.Connection, r.Kind, r.ObjectID, r.OpportunityRevision, reason)
+	if err != nil || len(outcome.Remaining) != 0 {
+		return err
+	}
+	return setSEOPageOpportunityState(x.ctx, x.q, r.Site, r.ID, "dismissed")
 }
 
 func recordSEOPageUpdateRecheck(ctx context.Context, tx *sql.Tx, site, admission, reason string) error {
@@ -626,6 +641,9 @@ WHERE (site_id,id,connection_id,object_type,object_id,task_id)=($1,$2,$3,$4,$5,$
 		return err
 	}
 	result := "verified_update"
+	if op.Summary.Observed != nil && op.Summary.Observed.PageOptimization != nil {
+		result = op.Summary.Observed.PageOptimization.Status
+	}
 	if g.Action == wordpress.RestoreRelease {
 		result = "restored"
 	}
@@ -641,6 +659,8 @@ WHERE (a.site_id,a.connection_id,a.object_type,a.object_id)=($1,$2,$3,$4)
 	state := "addressed"
 	if g.Action == wordpress.RestoreRelease {
 		state = "new"
+	} else if result != "issues_resolved" {
+		state = "planned"
 	}
 	return setSEOPageOpportunityState(x.ctx, x.q, c.Site, g.PageAdmission, state)
 }

@@ -235,7 +235,7 @@ ON (t.site_id,t.id)=(r.site_id,r.task_id) WHERE r.site_id=$1 AND t.state IN ('qu
 	if err != nil {
 		return v, err
 	}
-	rows, err := x.q.QueryContext(x.ctx, `SELECT CASE WHEN asset_state<>'published' THEN asset_state WHEN result='verified_update' THEN 'verified' ELSE result END AS bucket,
+	rows, err := x.q.QueryContext(x.ctx, `SELECT CASE WHEN asset_state<>'published' THEN asset_state WHEN result IN ('verified_update','issues_resolved') THEN 'verified' ELSE result END AS bucket,
 count(*) FROM seo.page_assets WHERE (site_id,connection_id)=($1,$2) GROUP BY bucket`, x.Site.ID, connection)
 	if err != nil {
 		return v, err
@@ -268,7 +268,7 @@ FROM seo.page_assets p LEFT JOIN LATERAL (
  WHERE (d.site_id,d.connection_id,d.object_type,d.object_id)=(p.site_id,p.connection_id,p.object_type,p.object_id)
  ORDER BY created_at DESC LIMIT 1
 ) update_run ON true WHERE (p.site_id,p.connection_id)=($1,$2) AND p.object_id>$3
-AND ($5='' OR o.revision IS NOT NULL AND p.result IN ('opportunity','executing'))
+AND ($5='' OR p.result IN ('issues_unresolved','issues_partially_resolved','optimization_outcome_pending') OR o.revision IS NOT NULL AND p.result IN ('opportunity','executing'))
 ORDER BY p.object_id LIMIT $4`, x.Site.ID, connection, after, size+1, filter)
 	if err != nil {
 		return v, err

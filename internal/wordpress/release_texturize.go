@@ -12,11 +12,15 @@ func releaseBodyDigest(source string) string {
 }
 
 func releaseBodyDigestVersion(source string, media bool) string {
+	return releaseBodyDigestWithMode(source, media, false)
+}
+
+func releaseBodyDigestWithMode(source string, media, repair bool) string {
 	doc, err := html.Parse(strings.NewReader(source))
 	if err != nil {
 		return ""
 	}
-	blocks, ok := releaseBodyBlocksVersion(doc, media)
+	blocks, ok := releaseBodyBlocksWithMode(doc, media, repair)
 	if !ok || len(blocks) == 0 {
 		return ""
 	}
@@ -40,6 +44,10 @@ func releaseBodyTypography(source, quoteLocale string) string {
 }
 
 func releaseBodyTypographyVersion(source, quoteLocale string, media bool) string {
+	return releaseBodyTypographyWithMode(source, quoteLocale, media, false)
+}
+
+func releaseBodyTypographyWithMode(source, quoteLocale string, media, repair bool) string {
 	var markup strings.Builder
 	tokens := html.NewTokenizer(strings.NewReader(source))
 	quoteDepth := 0
@@ -56,6 +64,10 @@ func releaseBodyTypographyVersion(source, quoteLocale string, media bool) string
 					quoteDepth--
 				}
 			case "p", "h2", "h3", "ul", "ol", "figure", "img", "hr", "a", "span", "b", "strong", "i", "em", "br":
+			case "h1", "h4", "h5", "h6":
+				if !repair {
+					return ""
+				}
 			default:
 				return "" // Unrecognized markup has no typography projection.
 			}
@@ -70,7 +82,7 @@ func releaseBodyTypographyVersion(source, quoteLocale string, media bool) string
 		}
 		markup.WriteString(raw)
 	}
-	return releaseBodyDigestVersion(markup.String(), media)
+	return releaseBodyDigestWithMode(markup.String(), media, repair)
 }
 
 var (

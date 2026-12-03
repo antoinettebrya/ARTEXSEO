@@ -48,6 +48,7 @@ type ReleaseIdentity struct {
 	CreateRules            []CreateRule        `json:"create_rules,omitempty"`
 	Inventory              string              `json:"inventory_contract,omitempty"`
 	ManagedUpdate          string              `json:"managed_update_contract,omitempty"`
+	ManagedBodyRepair      string              `json:"managed_body_repair_contract,omitempty"`
 	ManagedRules           []ManagedUpdateRule `json:"managed_update_rules,omitempty"`
 	TemplateDiscovery      string              `json:"template_discovery_contract,omitempty"`
 	TemplateRevision       string              `json:"template_capability_version,omitempty"`
@@ -234,7 +235,7 @@ func (c Connector) SendRelease(ctx context.Context, command ReleaseCommand, raw 
 		g.Admission != "" && (!ValidID(g.Admission) || g.Action != StageDraft && g.Action != PublishDraft) ||
 		managed != (g.PageAdmission != "") || managed && (!ValidID(g.PageAdmission) || !validManagedKind(g.ObjectType) ||
 		g.Admission != "" || g.Action != UpdateReleased && g.Action != RestoreRelease || command.Fields.FeaturedMedia == nil ||
-		command.Body == nil || command.Body.Contract != ManagedBodyContract || !ValidHash(command.Body.Source) || command.Media != nil) {
+		command.Body == nil || !IsManagedBodyContract(command.Body.Contract) || !ValidHash(command.Body.Source) || command.Media != nil) {
 		return ErrInvalid
 	}
 	var ignored ReleaseReceipt
