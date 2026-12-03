@@ -11,3 +11,9 @@
 旧 Bridge 继续使用原有签名路由读取合同。站点要具备前台探测同时失效时的恢复能力，需要部署本阶段 Bridge 的签名后置条件读取支持。
 
 `TestWordPressNativeBlockSharedRuntime` 必跑 `render_500_lost_restore` 和 `render_500_conflict`。前者在同一次发布后令公开页面与签名探测实际返回 500，保留可读的原生 REST 与回执，再丢弃恢复响应与首次回执读取。后者在同样故障期间执行独立修改，验证原生版本冲突停止恢复。两个场景使用固定 WordPress、PostgreSQL 与 Chromium 夹具。
+
+## Bridge 目录授权
+
+受信任站点可通过 `ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_DIRECTORY` 授权当前主题中的 `wp_template`、`wp_template_part` 或两者。配置包含确切 `theme`、允许的 `kinds` 与布尔值 `create_override`。原精确规则优先，包括拒绝创建数据库覆盖。格式错误的精确规则阻止目录授权。目录配置进入同一 Bridge 能力指纹，继续要求原部署权限、各次签名命令中的确切原生对象及版本检查。
+
+Elementor 普通文档复用现有受管对象类型和同站路径前缀规则。Classic 使用原主题工作进程已授权的主题、文件和路由。

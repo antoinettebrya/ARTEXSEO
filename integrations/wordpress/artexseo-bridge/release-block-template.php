@@ -2,9 +2,13 @@
 
 defined('ABSPATH') || exit;
 
+function artexseo_block_template_operator(): bool {
+    return defined('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_DEPLOY_ENABLED') && ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_DEPLOY_ENABLED === true &&
+        current_user_can('artexseo_deploy_block_templates');
+}
+
 function artexseo_block_template_rules(): array {
-    if (!defined('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_DEPLOY_ENABLED') || ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_DEPLOY_ENABLED !== true ||
-        !defined('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_TARGETS') || !current_user_can('artexseo_deploy_block_templates')) {
+    if (!artexseo_block_template_operator() || !defined('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_TARGETS')) {
         return array();
     }
     $rules = ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_TARGETS;
@@ -21,23 +25,55 @@ function artexseo_block_template_rules(): array {
     return $rules;
 }
 
+function artexseo_block_template_directory(): array {
+    if (!artexseo_block_template_operator() || !defined('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_DIRECTORY')) {
+        return array();
+    }
+    if (defined('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_TARGETS') && ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_TARGETS !== array() &&
+        artexseo_block_template_rules() === array()) {
+        return array();
+    }
+    $scope = ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_DIRECTORY;
+    if (!is_array($scope) || !artexseo_bridge_keys($scope, array('theme','kinds','create_override')) ||
+        !is_string($scope['theme']) || $scope['theme'] !== get_stylesheet() ||
+        !is_bool($scope['create_override']) || !is_array($scope['kinds']) ||
+        !array_is_list($scope['kinds']) || count($scope['kinds']) < 1 || count($scope['kinds']) > 2 ||
+        array_filter($scope['kinds'], static fn(mixed $kind): bool => !in_array($kind, array('wp_template','wp_template_part'), true)) ||
+        count(array_unique($scope['kinds'])) !== count($scope['kinds'])) {
+        return array();
+    }
+    $kinds = $scope['kinds'];
+    sort($kinds, SORT_STRING);
+    return array('theme' => $scope['theme'], 'kinds' => $kinds, 'create_override' => $scope['create_override']);
+}
+
 function artexseo_block_template_slug(string $block): bool {
     $prefix = get_stylesheet() . '//';
     return str_starts_with($block, $prefix) && preg_match('/^[a-z0-9][a-z0-9_-]{0,95}$/D', substr($block, strlen($prefix))) === 1;
 }
 
 function artexseo_block_template_deployment_enabled(): bool {
-    return current_theme_supports('block-templates') && artexseo_block_template_rules() !== array();
+    return current_theme_supports('block-templates') &&
+        (artexseo_block_template_rules() !== array() || artexseo_block_template_directory() !== array());
 }
 
 function artexseo_block_template_deployment_proof(): string {
-    return hash('sha256', wp_json_encode(artexseo_block_template_rules()));
+    $targets = artexseo_block_template_rules();
+    $directory = artexseo_block_template_directory();
+    return hash('sha256', wp_json_encode($directory ? array('targets' => $targets, 'directory' => $directory) : $targets));
 }
 
 function artexseo_block_template_rule(string $kind, string $block): array {
     $rules = array_values(array_filter(artexseo_block_template_rules(),
         static fn(array $rule): bool => $rule['kind'] === $kind && $rule['block_id'] === $block));
-    return count($rules) === 1 ? $rules[0] : array();
+    if ($rules) {
+        return count($rules) === 1 ? $rules[0] : array();
+    }
+    $directory = artexseo_block_template_directory();
+    if (!$directory || !in_array($kind, $directory['kinds'], true) || !artexseo_block_template_slug($block)) {
+        return array();
+    }
+    return array('kind' => $kind, 'block_id' => $block, 'create_override' => $directory['create_override']);
 }
 
 function artexseo_block_template_supported(string $name): bool {
