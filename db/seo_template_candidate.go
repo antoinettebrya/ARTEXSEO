@@ -203,14 +203,16 @@ AND v.observed_at>=statement_timestamp()-make_interval(hours=>$7)`,
 			return nil, ErrSEOReleaseAuthority
 		}
 		if elementor {
-			buf, err := json.Marshal(req.Elementor)
 			builder := observation.Evidence.Builder
-			if err != nil || builder == nil || builder.Type != "elementor" || builder.Version != req.Elementor.Engine ||
+			file := req.Files[0]
+			origin := strings.TrimSuffix(observation.Evidence.URL, (&url.URL{Path: path}).EscapedPath())
+			if builder == nil || builder.Type != "elementor" || builder.Version != req.Elementor.Engine ||
 				observation.Evidence.ObjectID != req.Elementor.ObjectID || observation.Evidence.ObjectType != req.Elementor.ObjectType ||
-				observation.Evidence.URL != req.Elementor.URL || !req.Elementor.Valid(strings.TrimSuffix(observation.Evidence.URL, (&url.URL{Path: path}).EscapedPath())) {
+				observation.Evidence.URL != req.Elementor.URL || file.Path != "document.json" || len(file.Text) > 18000 ||
+				!req.Elementor.MatchesSourceSnapshot(origin, []byte(file.Text)) {
 				return nil, ErrSEOReleaseAuthority
 			}
-			available["document.json\n"+wordpress.Hash(buf)] = true
+			available["document.json\n"+wordpress.Hash([]byte(file.Text))] = true
 			resolved = append(resolved, SEOTemplateResolvedRoute{Route: path, Context: observation.Evidence.Context, Evidence: id,
 				Source: fmt.Sprintf("elementor:%d", req.Elementor.ObjectID), TemplateHash: req.Elementor.SourceHash})
 			continue

@@ -28,8 +28,10 @@ bash integrations/wordpress/test/elementor-isolated.sh
 
 原 Scheduler 可为已授权的普通 Elementor 文档创建共享候选任务。该任务使用原模型池生成结构化提案，经过独立审核、签名预检、同一候选的隔离预览和视觉 QA，再由机器授权派发给原 Bridge。独立适配器验收和共享工作流端到端验收分别记录。
 
+共享 Runtime 隔离验收使用两个独立 WordPress 安装。预览站真实保存候选并重开原生编辑器，录得 1440px 和 412px 画面。独立视觉模型夹具收到对应的两张归档 WebP。共享任务向目标站发送一次签名预检和一次签名部署。预检原生保存为零，部署后原生保存为一次。实际公开正文摘要匹配隔离预览，且两个尺寸渲染和已发布文档的原生编辑器再次通过。原归档字节与摘要保持冻结，读取 PostgreSQL JSONB 后比较链接、正文和附件 ID 的原生类型和值。普通 Elementor 文档的适配器验收继续在常规 WordPress CI 运行，双站共享任务验收另行进行。
+
 ## 共享库来源
 
 Elementor Core 4.4.2 的库插入流程将元素复制到目标文档。已授权站点的 PHP 集成也可以直接调用 Elementor 提供的公开渲染接口，在多个页面实时嵌入同一个库文档。原匿名签名探测只在 Elementor 渲染该库对象并将其原生文档标记输出到当前公开响应时，记录 `elementor_library` 的对象 ID、版本摘要和 `observe_only` 能力。 [Core 库读取与复制](https://plugins.svn.wordpress.org/elementor/tags/4.4.2/includes/template-library/sources/local.php) · [Core 原生渲染接口](https://plugins.svn.wordpress.org/elementor/tags/4.4.2/includes/frontend.php)
 
-隔离站的两个实际嵌入页追踪到同一原生来源，且随隔离管理员调用 Elementor 原生保存和恢复一起变化。原生导入产生的副本保留原内容，渲染结果被丢弃的路径也未出现活跃来源。共享库对象的 Bridge 签名写入被拒绝。对给定 URL 的实际来源观察无法枚举任意主题、插件、动态条件和缓存下的完整影响范围。Pro Template Widget 和 Atomic 共享组件的写入资格仍待双方授权的实样验收。 [Pro Template Widget](https://elementor.com/help/template-widget-pro/) · [共享组件权限](https://elementor.com/help/components-2/)
+隔离站的两个实际嵌入页追踪到同一原生来源，且随隔离管理员调用 Elementor 原生保存和恢复一起变化。原生导入产生的副本保留原内容，渲染结果被丢弃的路径也未出现活跃来源。共享库对象的 Bridge 签名写入被拒绝。对给定 URL 的实际来源观察无法枚举任意主题、插件、动态条件和缓存下的完整影响范围。Pro Template Widget 和 Atomic 共享组件的写入资格仍待实样验收。 [Pro Template Widget](https://elementor.com/help/template-widget-pro/) · [共享组件权限](https://elementor.com/help/components-2/)

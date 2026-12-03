@@ -38,6 +38,12 @@ WHERE (site_id,task_id,action)=($1,$2,$3)`, task.site, task.task, action).Scan(&
 	return &out, tx.Commit()
 }
 
+// SEONativeTemplateReleaseRun reads the frozen dispatch input for an existing
+// operation. Current write authority is checked separately by Prepare.
+func (d *DB) SEONativeTemplateReleaseRun(ctx context.Context, site, task string) (*SEOTemplateImplementationRun, error) {
+	return readSEOTemplateImplementationRun(ctx, d, site, task)
+}
+
 func (d *DB) PrepareSEONativeTemplateRelease(ctx context.Context, shared, intent int64, token, candidate string,
 	op wordpress.TemplateDeployment) error {
 	tx, task, err := d.beginSEOHost(ctx, shared, intent, token, SEOTemplatePublishStage)

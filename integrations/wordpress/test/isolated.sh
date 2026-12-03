@@ -173,7 +173,7 @@ verify_legacy_rest
 export ARTEX_WP_FIXTURE_COMMAND="$fixture/command.json"
 export ARTEX_WP_FIXTURE_REQUIRED=1
 export ARTEX_TEST_REQUIRE_POSTGRES=1
-if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(ThemeArtifactLifecycle|R504|R603(Media|ImageWorkflow)|R604(CreateRoutes|TopicWorkflow|Managed(Bridge|Workflow)|TemplateSources|ElementorDeployment))$' > "$fixture/go-tests.json"; then
+if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(ThemeArtifactLifecycle|NativeBlockSharedRuntime|R504|R603(Media|ImageWorkflow)|R604(CreateRoutes|TopicWorkflow|Managed(Bridge|Workflow)|TemplateSources|ElementorDeployment))$' > "$fixture/go-tests.json"; then
   go_result=0
 else
   go_result=$?
@@ -315,7 +315,8 @@ wp eval '
 global $wpdb;
 $table = artexseo_bridge_table();
 $counts = array("v2_transactions" => 0, "v2_actions" => 0, "v3_drafts" => 0, "v3_releases" => 0, "v3_managed_releases" => 0,
-    "v3_imported_assets" => 0, "v3_block_template_deployments" => 0, "v3_elementor_deployments" => 0);
+    "v3_imported_assets" => 0, "v3_block_template_deployments" => 0, "v3_shared_block_template_deployments" => 0,
+    "v3_elementor_deployments" => 0);
 foreach ($wpdb->get_col("SELECT result FROM $table WHERE result<>\"\"") as $raw) {
     $receipt = json_decode($raw, true, 24, JSON_THROW_ON_ERROR);
     switch ($receipt["contract_version"] ?? "") {
@@ -340,12 +341,17 @@ foreach ($wpdb->get_col("SELECT result FROM $table WHERE result<>\"\"") as $raw)
             }
             break;
         case "WordPressTemplateDeployment@1":
-            if ($receipt["adapter"] === "block_theme") { $counts["v3_block_template_deployments"]++; }
+            if ($receipt["adapter"] === "block_theme") {
+                $key = ($receipt["theme"] ?? "") === "artex-runtime-block"
+                    ? "v3_shared_block_template_deployments" : "v3_block_template_deployments";
+                $counts[$key]++;
+            }
             if ($receipt["adapter"] === "elementor_document") { $counts["v3_elementor_deployments"]++; }
             break;
     }
 }
-if ($wpdb->last_error || min(array_diff_key($counts, array("v3_elementor_deployments" => 0))) < 1 || $counts["v3_block_template_deployments"] !== 8) {
+if ($wpdb->last_error || min(array_diff_key($counts, array("v3_elementor_deployments" => 0, "v3_shared_block_template_deployments" => 0))) < 1 ||
+    $counts["v3_block_template_deployments"] !== 8 || $counts["v3_shared_block_template_deployments"] !== '"$shared_block_runtime_expected"') {
     WP_CLI::error("Missing isolated write evidence");
 }
 WP_CLI::log("Isolated WordPress writes: " . wp_json_encode($counts));

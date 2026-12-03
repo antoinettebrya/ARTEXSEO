@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -187,6 +188,40 @@ func (d ElementorDocument) Valid(origin string) bool {
 		seen[key] = true
 	}
 	return true
+}
+
+// MatchesSourceSnapshot compares the archived projection after a JSONB round
+// trip without changing its original file bytes or the signed native hash.
+func (d ElementorDocument) MatchesSourceSnapshot(origin string, raw []byte) bool {
+	var archived ElementorDocument
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&archived) != nil || dec.Decode(new(json.RawMessage)) != io.EOF ||
+		!d.Valid(origin) || !archived.Valid(origin) || len(d.Slots) != len(archived.Slots) {
+		return false
+	}
+	for i, slot := range d.Slots {
+		previous := archived.Slots[i]
+		if slot.Node != previous.Node || slot.Kind != previous.Kind || slot.Field != previous.Field || slot.Format != previous.Format {
+			return false
+		}
+		if slot.Format == "media" {
+			var current, before *int64
+			if json.Unmarshal(slot.Value, &current) != nil || json.Unmarshal(previous.Value, &before) != nil ||
+				current == nil || before == nil || *current != *before {
+				return false
+			}
+			continue
+		}
+		var current, before *string
+		if json.Unmarshal(slot.Value, &current) != nil || json.Unmarshal(previous.Value, &before) != nil ||
+			current == nil || before == nil || *current != *before {
+			return false
+		}
+	}
+	return d.Contract == archived.Contract && d.Engine == archived.Engine && d.DocumentType == archived.DocumentType &&
+		d.ObjectID == archived.ObjectID && d.ObjectType == archived.ObjectType && d.AuthorID == archived.AuthorID &&
+		d.URL == archived.URL && d.SourceHash == archived.SourceHash
 }
 
 func (s ElementorSlot) valid() bool {

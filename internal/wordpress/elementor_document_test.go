@@ -41,3 +41,36 @@ func TestElementorEditsBindFrozenDocumentAndApprovedSlots(t *testing.T) {
 		t.Fatal("an independently frozen document accepted another source digest")
 	}
 }
+
+func TestElementorSnapshotMatchesTypedValuesAfterJSONBNormalization(t *testing.T) {
+	const origin = "https://editor.example"
+	doc := ElementorDocument{Contract: ElementorDocumentContract, Engine: ElementorVerifiedVersion, DocumentType: "wp-page",
+		ObjectID: 7, ObjectType: "page", AuthorID: 1, URL: origin + "/docs/overview/", SourceHash: Hash([]byte("source")),
+		Slots: []ElementorSlot{
+			{Node: "aa001", Kind: "button", Field: "link", Format: "link", Value: json.RawMessage(`"/guide/"`)},
+			{Node: "ab002", Kind: "text-editor", Field: "editor", Format: "rich", Value: json.RawMessage(`"<p>保持原文</p>"`)},
+			{Node: "ab003", Kind: "image", Field: "image", Format: "media", Value: json.RawMessage(`71`)},
+		},
+	}
+	archived := doc
+	archived.Slots = append([]ElementorSlot{}, doc.Slots...)
+	archived.Slots[0].Value = json.RawMessage(`"\/guide\/"`)
+	archived.Slots[1].Value = json.RawMessage(`"<p>保持原文<\/p>"`)
+	raw, err := json.Marshal(archived)
+	if err != nil || !doc.MatchesSourceSnapshot(origin, raw) {
+		t.Fatalf("semantically identical native projection did not match archived escaping: %v", err)
+	}
+	for _, value := range []string{`"71"`, `70`, `null`} {
+		archived.Slots[2].Value = json.RawMessage(value)
+		tampered, err := json.Marshal(archived)
+		if err != nil || doc.MatchesSourceSnapshot(origin, tampered) {
+			t.Fatalf("snapshot accepted changed media value %s: %v", value, err)
+		}
+	}
+	archived.Slots[2] = doc.Slots[2]
+	archived.Slots[0].Value = json.RawMessage(`"/different/"`)
+	changed, err := json.Marshal(archived)
+	if err != nil || doc.MatchesSourceSnapshot(origin, changed) {
+		t.Fatalf("snapshot accepted a changed link: %v", err)
+	}
+}

@@ -23,37 +23,43 @@ func (s *Server) runSEONativeTemplatePublish(ctx context.Context, stage db.SEOCl
 		}
 		return result, err
 	}
-	prepared, err := ledger.ReviewedSEOTemplateCandidate(ctx, stage.SiteID, stage.TaskID)
-	if errors.Is(err, db.ErrSEOReleaseAuthority) {
-		return out("template_scope_changed", false, nil)
+	apply, err := ledger.SEONativeTemplateRelease(ctx, stage.SharedTaskID, stage.Intent, token, "apply")
+	if err != nil {
+		return db.SEOWorkflowOutput{}, err
+	}
+	var prepared db.SEOReviewedTemplateCandidate
+	if apply == nil {
+		prepared, err = ledger.ReviewedSEOTemplateCandidate(ctx, stage.SiteID, stage.TaskID)
+		if errors.Is(err, db.ErrSEOReleaseAuthority) {
+			return out("template_scope_changed", false, nil)
+		}
+	} else {
+		prepared.Run, err = ledger.SEONativeTemplateReleaseRun(ctx, stage.SiteID, stage.TaskID)
 	}
 	if err != nil {
 		return db.SEOWorkflowOutput{}, err
 	}
-	block, elementor := prepared.Run.Block, prepared.Run.Elementor
-	if block == nil && elementor == nil || len(prepared.Candidate.Changes) != 1 {
+	run := prepared.Run
+	block, elementor := run.Block, run.Elementor
+	if block == nil && elementor == nil || apply == nil && len(prepared.Candidate.Changes) != 1 {
 		return out("template_native_patch_unverified", false, nil)
 	}
 	proof, exists, err := ledger.SEOTemplatePreview(ctx, stage.SiteID, stage.TaskID)
 	if err != nil {
 		return db.SEOWorkflowOutput{}, err
 	}
-	if !exists || proof.Candidate != prepared.Candidate.Hash {
+	if !exists || apply == nil && proof.Candidate != prepared.Candidate.Hash {
 		return out("template_preview_evidence_missing", false, nil)
 	}
 	tx, err := ledger.BeginSEOBridge(ctx, stage.SiteID, "")
 	if err != nil {
 		return db.SEOWorkflowOutput{}, err
 	}
-	connection, err := tx.Connection(prepared.Run.Connection)
+	connection, err := tx.Connection(run.Connection)
 	active := tx.Site.Status == "active"
 	tx.Close()
-	if err != nil || connection.Revision != prepared.Run.ConnectionRevision || connection.Status != "verified" {
+	if err != nil || connection.Revision != run.ConnectionRevision || connection.Status != "verified" {
 		return out("template_deployment_connection_unavailable", true, nil)
-	}
-	apply, err := ledger.SEONativeTemplateRelease(ctx, stage.SharedTaskID, stage.Intent, token, "apply")
-	if err != nil {
-		return db.SEOWorkflowOutput{}, err
 	}
 	restore, err := ledger.SEONativeTemplateRelease(ctx, stage.SharedTaskID, stage.Intent, token, "restore")
 	if err != nil {
@@ -86,9 +92,10 @@ func (s *Server) runSEONativeTemplatePublish(ctx context.Context, stage db.SEOCl
 			!wordpress.ValidHash(identity.TemplateDeployRevision) {
 			return out("template_capability_unavailable", false, nil)
 		}
+		// The permit binds the complete Bridge capability revision, which already includes the template adapter revision.
 		var command wordpress.TemplateDeployment
 		if block != nil {
-			for _, route := range prepared.Run.Policy.Routes {
+			for _, route := range run.Policy.Routes {
 				evidence, err := client.DiscoverActiveTemplate(ctx, identity, route)
 				source, found := db.FindSEOTemplateBlock(evidence, block.BlockID)
 				if err != nil || !found || evidence.Status != "resolved" || !nativeBlockSourceMatches(source, *block) {
@@ -181,7 +188,7 @@ func (s *Server) runSEONativeTemplatePublish(ctx context.Context, stage db.SEOCl
 		if block != nil {
 			patch = wordpress.BlockTemplatePatch{Kind: block.Kind, BlockID: block.BlockID, PostID: target.PostID, SourceHash: receipt.AfterState}
 		} else {
-			patch = wordpress.ElementorDeploymentPatch{ElementorDeploymentTarget: elementorTarget(*elementor, prepared.Run.Policy.Routes[0]),
+			patch = wordpress.ElementorDeploymentPatch{ElementorDeploymentTarget: elementorTarget(*elementor, run.Policy.Routes[0]),
 				Edits:                 wordpress.ElementorEdits{Contract: wordpress.ElementorEditContract, SourceHash: receipt.AfterState, Changes: []wordpress.ElementorEdit{}},
 				ApprovedAttachmentIDs: []int64{}}
 		}

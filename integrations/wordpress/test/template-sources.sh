@@ -21,3 +21,5 @@ else
   go_result=$?
 fi
 python3 integrations/wordpress/test/go-results.py "$fixture/template-tests.json" "$results" "$go_result" template-sources
+# shellcheck source=integrations/wordpress/test/block-template-runtime.sh
+source integrations/wordpress/test/block-template-runtime.sh

@@ -74,7 +74,7 @@ func assertSharedWordPressTemplateRuntime(t *testing.T, staging, driver, socket 
 		t.Fatal("the fixture did not supply a meaningful native template change")
 	}
 	f.s.engine.seoPlanProvider = sharedThemeTextModel(t, f, originalCode, nextCode, &writer, &review)
-	v := httptest.NewServer(sharedThemeVisualModel(t, f.pg, &visual))
+	v := httptest.NewServer(sharedThemeVisualModel(t, f.pg, 4, &visual))
 	defer v.Close()
 	f.bind(db.SEOVisualQARole, db.LLMProfile{Name: "共享模板视觉审核", Format: "openai", Model: "isolated-template-vision",
 		BaseURL: v.URL + "/v1", APIKey: "loopback-fixture", VisionInput: true, MaxTokens: 1800,
@@ -193,7 +193,7 @@ func sharedThemeTextModel(t *testing.T, f *seoImageWorkflowTest, source, candida
 	}
 }
 
-func sharedThemeVisualModel(t *testing.T, pg *db.DB, calls *atomic.Int32) http.HandlerFunc {
+func sharedThemeVisualModel(t *testing.T, pg *db.DB, frames int, calls *atomic.Int32) http.HandlerFunc {
 	t.Helper()
 	return func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
@@ -208,8 +208,8 @@ func sharedThemeVisualModel(t *testing.T, pg *db.DB, calls *atomic.Int32) http.H
 			} `json:"messages"`
 		}
 		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&request) != nil ||
-			request.Model != "isolated-template-vision" || len(request.Messages) != 1 || len(request.Messages[0].Content) != 9 {
-			t.Error("the isolated visual model did not receive four labelled frames")
+			request.Model != "isolated-template-vision" || len(request.Messages) != 1 || len(request.Messages[0].Content) != 1+2*frames {
+			t.Errorf("the isolated visual model did not receive %d labelled frames", frames)
 			http.Error(w, "visual request", http.StatusBadRequest)
 			return
 		}
@@ -240,7 +240,7 @@ func sharedThemeVisualModel(t *testing.T, pg *db.DB, calls *atomic.Int32) http.H
 			seen = append(seen, label)
 		}
 		calls.Add(1)
-		verdict, _ := json.Marshal(map[string]string{"status": "passed", "reason": "两个路径的桌面与移动预览均清晰", "candidate_sha256": candidate})
+		verdict, _ := json.Marshal(map[string]string{"status": "passed", "reason": "桌面与移动预览均清晰", "candidate_sha256": candidate})
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []any{map[string]any{"finish_reason": "stop", "message": map[string]string{"content": string(verdict)}}},
