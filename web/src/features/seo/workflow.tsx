@@ -70,6 +70,14 @@ export interface Workflow {
   usage: Usage;
   report?: Result;
   recovery?: string;
+  template_batches?: {
+    route_count: number;
+    unresolved_count: number;
+    directory_version: string;
+    coverage: string;
+    total_batches: number;
+    phases: { phase: string; completed_batches: number; state: string; reason?: string; next_attempt_at?: string }[];
+  };
   template_dispatch?: { operation_id: string; action: string; state: string; attempts: number; next_at?: string; reason?: string }[];
 }
 
@@ -78,6 +86,14 @@ const templateDispatchStatus: Record<string, string> = {
   readback_pending: "等待独立回读", rejected: "发布端明确拒绝", not_executed: "已确认未执行", verified: "已公开验证",
   restored: "已完成恢复并回读", conflict: "当前版本冲突", expired: "许可过期", authority_changed: "当前授权已变更",
   exhausted: "对账时限已用完", cancelled: "任务已取消",
+};
+
+const templateBatchLabels: Record<string, string> = {
+  preview: "隔离预览", visual: "独立视觉审核", apply: "发布后公开验证", restore: "恢复后公开验证",
+};
+const templateBatchStates: Record<string, string> = {
+  waiting: "等待执行", running: "执行中", succeeded: "已完成", failed: "失败",
+  unknown: "等待核对", cancelled: "已取消",
 };
 
 function ResultText({ result }: { result: Result }) {
@@ -199,7 +215,28 @@ export function WorkflowDetails({
         <span>{t("{count} reported tokens", { count: workflow.usage.input_tokens + workflow.usage.output_tokens })}</span>
         {typeof workflow.usage.cost_eur === "number" && <span>{t("Recorded model cost")} €{workflow.usage.cost_eur.toFixed(4)}</span>}
       </div>
-      {workflow.recovery && <p role="status" className="text-sm text-muted-foreground">{t(workflow.recovery)}</p>}
+      {workflow.recovery && <p role="status" className="text-sm text-muted-foreground">
+        {workflow.recovery === "template_batch_pending" ? pageCatalogStateLabel(workflow.recovery) : t(workflow.recovery)}
+      </p>}
+      {workflow.template_batches && <section className="space-y-2 rounded-md border p-3 text-sm">
+        <p className="font-medium">共享模板验证</p>
+        <p className="text-muted-foreground">
+          已确认 {workflow.template_batches.route_count} 条路由 · 待解析 {workflow.template_batches.unresolved_count} 条
+        </p>
+        {workflow.template_batches.phases.map((phase) => <div key={phase.phase}>
+          <p>{templateBatchLabels[phase.phase]} · 已完成 {phase.completed_batches}/{workflow.template_batches?.total_batches} 批
+            {" · "}{templateBatchStates[phase.state] ?? templateDispatchStatus[phase.state] ?? phase.state}</p>
+          {Boolean(phase.reason || phase.next_attempt_at) && <p className="text-xs text-muted-foreground">
+            {phase.reason && pageCatalogStateLabel(phase.reason)}
+            {phase.next_attempt_at && <> · 下次执行 {new Date(phase.next_attempt_at).toLocaleString("zh-CN", { hour12: false })}</>}
+          </p>}
+        </div>)}
+        <details className="text-xs text-muted-foreground">
+          <summary className="cursor-pointer">目录核对信息</summary>
+          <p className="break-all">目录水位 {workflow.template_batches.directory_version}</p>
+          <p>覆盖状态 {workflow.template_batches.coverage === "complete" ? "授权范围已确认" : "仍有关系待核对"}</p>
+        </details>
+      </section>}
       {Boolean(workflow.template_dispatch?.length) && <ul className="space-y-2 rounded-md border p-3 text-sm">
         {workflow.template_dispatch?.map((dispatch) => <li key={dispatch.action} className="break-words">
           <p>{dispatch.action === "restore" ? "恢复" : "发布"} · {templateDispatchStatus[dispatch.state] ?? dispatch.state} · 发送尝试 {dispatch.attempts} 次</p>

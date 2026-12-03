@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/internal/wordpress"
-	"github.com/Autumn-27/artex/internal/wordpress/themeartifact"
 	"github.com/Autumn-27/artex/internal/wordpress/templateproof"
+	"github.com/Autumn-27/artex/internal/wordpress/themeartifact"
 )
 
 const (

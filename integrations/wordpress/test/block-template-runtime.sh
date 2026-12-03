@@ -73,5 +73,12 @@ define('ARTEXSEO_BRIDGE_BLOCK_TEMPLATE_DIRECTORY', array(
     go_result=$?
   fi
   python3 integrations/wordpress/test/go-results.py "$fixture/template-directory-tests.json" "$results" "$go_result" template-directory-runtime
-  shared_block_runtime_expected=11
+  if ARTEX_WP_FIXTURE_NATIVE_BLOCK_RUNTIME_REQUIRED=1 go test -json -race -p 1 -count=1 -timeout=22m ./server \
+      -run '^TestWordPressTemplateBatchRuntime$' > "$fixture/template-batch-tests.json"; then
+    go_result=0
+  else
+    go_result=$?
+  fi
+  python3 integrations/wordpress/test/go-results.py "$fixture/template-batch-tests.json" "$results" "$go_result" template-batch-runtime
+  shared_block_runtime_expected=14
 fi

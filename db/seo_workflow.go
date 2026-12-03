@@ -212,6 +212,7 @@ type SEOWorkflowView struct {
 	Report           json.RawMessage           `json:"report,omitempty"`
 	Recovery         string                    `json:"recovery,omitempty"`
 	TemplateDispatch []SEOTemplateDispatchView `json:"template_dispatch,omitempty"`
+	TemplateBatches  *SEOTemplateBatchView     `json:"template_batches,omitempty"`
 }
 
 type SEOClaimedWorkflowStage struct {

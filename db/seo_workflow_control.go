@@ -21,7 +21,7 @@ WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.
 	view := &SEOWorkflowView{Stages: []SEOWorkflowStage{}}
 	var hasUnknown, hasReleaseUnknown, hasFailure, needsReplan bool
 	var hostStatus string
-	var templatePublish bool
+	var templatePublish, templateImplementation bool
 	for rows.Next() {
 		var retry SEOWorkflowStage
 		stage, input, err := scanSEOWorkflowStage(rows, &view.Revision, &retry.NextAttemptAt, &retry.LastRetryReason, &retry.retryCategory)
@@ -30,6 +30,7 @@ WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.
 		}
 		stage.NextAttemptAt, stage.LastRetryReason, stage.retryCategory = retry.NextAttemptAt, retry.LastRetryReason, retry.retryCategory
 		templatePublish = templatePublish || stage.Type == SEOTemplatePublishStage
+		templateImplementation = templateImplementation || stage.Type == SEOTemplateImplementationStage
 		if input != nil {
 			stage.Tools = input.Tools
 			for i := range stage.Tools {
@@ -86,6 +87,9 @@ WHERE stage.site_id=$1 AND stage.seo_task_id=$2 ORDER BY stage.created_at,stage.
 	}
 	if templatePublish {
 		view.TemplateDispatch, err = d.templateDispatchView(ctx, task.SiteID, task.ID)
+	}
+	if err == nil && templateImplementation {
+		view.TemplateBatches, err = d.seoTemplateBatchView(ctx, task, view)
 	}
 	return view, err
 }

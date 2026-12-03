@@ -54,6 +54,8 @@ interface DirectoryOperation {
   last_task_id?: string;
   last_result?: string;
   impact?: {
+    coverage: string;
+    directory_version: string;
     routes: { path: string; context?: string; relationship?: string }[];
     unresolved?: { path: string; reason: string }[];
   };
@@ -119,7 +121,7 @@ const names: Record<string, string> = {
   backoff: "等待再次检查", waiting_throughput: "等待下一调度名额",
   directory_first_review: "首次运营复查", directory_source_changed: "来源版本变化",
   directory_periodic_review: "定期复查",
-  template_impact_exceeds_validation_capacity: "影响范围超过本轮可验证的 12 条路径",
+  template_impact_exceeds_validation_capacity: "影响范围超过一次部署可验证的 100 条路径",
   template_affected_route_outside_scope: "已发现授权范围外的受影响路径",
   template_inventory_incomplete: "页面资产目录尚未完成本轮覆盖",
   template_route_evidence_stale: "等待更新签名来源证据",
@@ -275,6 +277,10 @@ function DirectoryObject({ object, site }: { object: DirectoryOperation; site: s
       <summary className="cursor-pointer">诊断信息</summary>
       <p className="break-all">对象键 {object.object_key}</p>
       <p className="break-all">来源版本 {object.source_version}</p>
+      {object.impact && <>
+        <p>目录覆盖 {object.impact.coverage === "complete" ? "授权范围已确认" : "仍有关系待核对"}</p>
+        <p className="break-all">目录水位 {object.impact.directory_version}</p>
+      </>}
       {object.last_task_id && <p className="break-all">最近任务 {object.last_task_id}</p>}
     </details>
   </section>;

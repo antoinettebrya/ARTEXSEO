@@ -397,7 +397,7 @@ func writeNativeRuntimeRunnerScript(t *testing.T, staging, script string) string
 	for _, key := range []string{"PATH", "NODE_PATH", "ARTEX_WP_CHROMIUM", "ARTEX_WP_FIXTURE_ADDR", "ARTEX_WP_FIXTURE_RELEASE_CLI", "HOME", "DOCKER_HOST", "DOCKER_CONFIG"} {
 		lines = append(lines, "export "+key+"="+quote(os.Getenv(key)))
 	}
-	lines = append(lines, "exec "+quote(node)+" "+quote(fixture)+" 2>"+quote(filepath.Join(staging, "native-preview.log")))
+	lines = append(lines, "exec "+quote(node)+" "+quote(fixture)+" 2>>"+quote(filepath.Join(staging, "native-preview.log")))
 	path := filepath.Join(staging, "native-preview")
 	if err = os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0700); err != nil {
 		t.Fatal(err)

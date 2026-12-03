@@ -235,6 +235,10 @@ func sharedThemeTextModel(t *testing.T, f *seoImageWorkflowTest, source, candida
 }
 
 func sharedThemeVisualModel(t *testing.T, pg *db.DB, frames int, calls *atomic.Int32) http.HandlerFunc {
+	return sharedThemeVisualFixture(t, pg, frames, calls, nil)
+}
+
+func sharedThemeVisualFixture(t *testing.T, pg *db.DB, frames int, calls *atomic.Int32, reviewed func([]string)) http.HandlerFunc {
 	t.Helper()
 	return func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
@@ -287,11 +291,15 @@ WHERE (site_id,task_id,revision)=($1,$2,$3)`, wpFixtureSite, task, revision)
 			}
 			expected[fmt.Sprintf("%s · %d px", route, frame.width)] = frame
 		}
-		if err := rows.Err(); err != nil || frames != 0 && frames != len(expected) || len(blocks) != 1+2*len(expected) {
+		requestedFrames := (len(blocks) - 1) / 2
+		if err := rows.Err(); err != nil || len(blocks)%2 != 1 ||
+			reviewed == nil && (frames != 0 && frames != len(expected) || requestedFrames != len(expected)) ||
+			reviewed != nil && (requestedFrames < 2 || requestedFrames > 24) {
 			t.Errorf("visual request frame count: archived=%d requested=%d err=%v", len(expected), len(blocks)/2, err)
 			http.Error(w, "frame", http.StatusBadRequest)
 			return
 		}
+		labels := make([]string, 0, requestedFrames)
 		for i := 1; i < len(blocks); i += 2 {
 			encoded, ok := strings.CutPrefix(blocks[i+1].ImageURL.URL, "data:image/webp;base64,")
 			raw, err := base64.StdEncoding.DecodeString(encoded)
@@ -305,9 +313,13 @@ WHERE (site_id,task_id,revision)=($1,$2,$3)`, wpFixtureSite, task, revision)
 				http.Error(w, "frame", http.StatusBadRequest)
 				return
 			}
+			labels = append(labels, label)
 			delete(expected, label)
 		}
 		calls.Add(1)
+		if reviewed != nil {
+			reviewed(labels)
+		}
 		verdict, _ := json.Marshal(map[string]string{"status": "passed", "reason": "桌面与移动预览均清晰", "candidate_sha256": candidate})
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{

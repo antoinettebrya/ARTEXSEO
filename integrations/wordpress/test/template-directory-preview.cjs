@@ -8,12 +8,14 @@ const { readPublicStyles, readStyles } = require("./template-public-style.cjs");
 const origin = "https://wp.r4.test";
 const site = "wp-fixture";
 const routes = ["/", "/template-directory-entry/"];
+const batchRoutes = Array.from({ length: 25 }, (_, i) => `/shared-batch-${String(i + 1).padStart(2, "0")}/`);
 const baseTheme = "artex-runtime-block";
 const previewTheme = "artex-directory-preview";
 const subjects = {
   "front-page": {kind: "wp_template", text: "目录流程更新首页", routes: ["/"]},
   index: {kind: "wp_template", text: "目录流程更新内页", routes: ["/template-directory-entry/"]},
   header: {kind: "wp_template_part", text: "目录流程更新公用页眉", routes},
+  "batch-header": {kind: "wp_template_part", text: "跨批发布共用说明", routes: batchRoutes},
 };
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 
@@ -22,7 +24,14 @@ async function main() {
   const address = process.env.ARTEX_WP_FIXTURE_ADDR;
   assert.match(address || "", /^127\.0\.0\.1:\d+$/);
   if (request.contract_version === "WordPressThemePublicStyle@1") {
-    process.stdout.write(JSON.stringify(await readPublicStyles(request, address, origin, routes, site)));
+    const result = await readPublicStyles(request, address, origin, [...routes, ...batchRoutes], site);
+    if (batchRoutes.includes(request.route)) {
+      for (const { width, computed_styles: styles } of result.frames) {
+        const empty = styles.filter(({ missing, value, property }) => !missing && value === "" && !property.startsWith("attribute-"));
+        if (empty.length) console.error("Invalid empty style observations", request.route, width, empty);
+      }
+    }
+    process.stdout.write(JSON.stringify(result));
     return;
   }
   assert.equal(request.contract_version, "WordPressThemePreview@1");
@@ -34,7 +43,13 @@ async function main() {
   const subject = subjects[slug];
   assert.equal(block.kind, subject.kind);
   assert.equal(block.block_id, baseTheme + "//" + slug);
-  assert.deepEqual(request.routes, subject.routes);
+  if (slug === "batch-header") {
+    assert.ok([0, 12, 24].some((start) => {
+      return JSON.stringify(request.routes) === JSON.stringify(batchRoutes.slice(start, start + 12));
+    }), "exact frozen runtime batch");
+  } else {
+    assert.deepEqual(request.routes, subject.routes);
+  }
   const bodyHash = digest(request.native_patch);
   assert.deepEqual(request.changed_files, [{ path: "template.html", sha256: bodyHash }]);
   const encoded = Buffer.from(request.native_patch).toString("base64");
@@ -54,7 +69,8 @@ foreach (get_posts(array('post_type'=>array('wp_template','wp_template_part'), '
     'tax_query'=>array(array('taxonomy'=>'wp_theme','field'=>'slug','terms'=>$theme)))) as $old) {
     wp_delete_post($old->ID, true);
 }
-foreach (array('front-page'=>'templates','index'=>'templates','header'=>'parts') as $name=>$directory) {
+foreach (array('front-page'=>'templates','index'=>'templates','header'=>'parts'
+    ${slug === "batch-header" ? ",'page'=>'templates','batch-header'=>'parts'" : ""}) as $name=>$directory) {
     $type = $directory === 'parts' ? 'wp_template_part' : 'wp_template';
     $source = get_block_template('${baseTheme}//' . $name, $type);
     $file = $directory . '/' . $name . '.html';
@@ -94,7 +110,7 @@ echo wp_json_encode(array('wordpress'=>get_bloginfo('version'), 'source'=>hash('
     const captures = [];
     for (const width of [1440, 412]) {
       const context = await browser.newContext({
-        viewport: { width, height: 920 }, deviceScaleFactor: 1, ignoreHTTPSErrors: true,
+        viewport: { width, height: slug === "batch-header" ? 360 : 920 }, deviceScaleFactor: 1, ignoreHTTPSErrors: true,
         extraHTTPHeaders: { "X-Artex-Fixture-Block-Preview": "isolated-directory-preview" },
       });
       await context.route("**/*", (route) =>
@@ -106,6 +122,12 @@ echo wp_json_encode(array('wordpress'=>get_bloginfo('version'), 'source'=>hash('
         assert.equal(response?.status(), 200);
         assert.equal(page.url(), origin + route);
         assert.equal(await page.getByText(subject.text, { exact: true }).count(), 1);
+        if (route === batchRoutes.at(-1) && await page.getByText("跨批预览拒绝夹具", { exact: true }).count() === 1) {
+          process.stdout.write(JSON.stringify({ contract_version: request.contract_version, candidate_sha256: request.candidate_sha256,
+            target_manifest_sha256: request.target_manifest_sha256, impact_manifest_sha256: request.impact_manifest_sha256,
+            failures: [{ route, check: "render", detail: "最后一批渲染包含夹具禁止的正文" }] }));
+          return;
+        }
         assert.equal(await page.locator('meta[name="robots"][content*="noindex"]').count(), 0);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
         const screenshot = await page.screenshot({ fullPage: true, animations: "disabled" });

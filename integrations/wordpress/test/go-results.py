@@ -116,6 +116,12 @@ if len(sys.argv) > 4 and sys.argv[4] == "theme-artifact":
 if len(sys.argv) > 4 and sys.argv[4] == "template-directory-runtime":
     required = {"TestWordPressTemplateDirectoryRuntime"}
 
+if len(sys.argv) > 4 and sys.argv[4] == "template-batch-runtime":
+    runtime = "TestWordPressTemplateBatchRuntime"
+    required = {runtime, *(f"{runtime}/{scenario}" for scenario in (
+        "whole_scope", "last_preview_blocked", "later_public_mismatch",
+    ))}
+
 if len(sys.argv) > 4 and sys.argv[4] in ("shared-native-block-runtime", "elementor-runtime"):
     if sys.argv[4] == "shared-native-block-runtime":
         runtime = "TestWordPressNativeBlockSharedRuntime"
