@@ -181,6 +181,10 @@ func (s *Server) collectSEOReleaseMonitor(ctx context.Context, tx *db.SEOBridgeT
 		record.Status = "public_body_" + public.BodyStatus
 		return nil, nil
 	}
+	if op.Command.Contract == wordpress.SEOPublishContract && !public.VerifyReleaseSEO(op.Command) {
+		record.Status = "public_seo_mismatch"
+		return nil, nil
+	}
 	record.Status = "observed"
 	record.DataStatus = "data_not_ready"
 	scope := db.SEOTaskScope{Origin: tx.Site.Origin, Paths: []string{record.Path}}
@@ -250,7 +254,7 @@ func (s *Server) collectSEOReleaseMonitor(ctx context.Context, tx *db.SEOBridgeT
 		}
 	}
 	original := wpReleaseCapturedSource(object.Fields)
-	if op.Command.Contract == wordpress.ManagedPublishContract {
+	if op.Command.Managed() {
 		original = wpManagedCapturedSource(object.Fields)
 	}
 	policy, err := tx.ReleasePolicy()
@@ -318,10 +322,27 @@ func (s *Server) checkSEOReleaseRollback(ctx context.Context, stage db.SEOClaime
 	if err != nil {
 		return false, nil
 	}
+	var mismatchedHead *wordpress.SEOHead
+	if op.Command.Contract == wordpress.SEOPublishContract {
+		persistent, err := tx.StableSEOPublicMismatch(stage, op.Summary)
+		if err != nil {
+			return false, err
+		}
+		if persistent {
+			mismatchedHead = op.Summary.Public.SEOHead
+		}
+	}
 	for range 2 {
 		page, err := client.ProbeReleasedPage(ctx, op.Command.Path, false)
 		verifyReleasedCommandBody(&page, op.Command, op.Command.Fields.Content)
-		if err != nil || page.Status != 200 || page.URL != c.Origin+op.Command.Path || page.BodyStatus != "empty" {
+		if err != nil || page.Status != 200 || page.URL != c.Origin+op.Command.Path {
+			return false, nil
+		}
+		if mismatchedHead != nil {
+			if page.BodyStatus != "matched" || page.VerifyReleaseSEO(op.Command) || page.ObserveSEOHead() != *mismatchedHead {
+				return false, nil
+			}
+		} else if page.BodyStatus != "empty" {
 			return false, nil
 		}
 	}

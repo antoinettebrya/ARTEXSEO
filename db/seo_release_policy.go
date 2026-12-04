@@ -31,6 +31,8 @@ func isSEOHostStage(kind string) bool {
 var ErrSEOReleaseAuthority = errors.New("autonomous release authority changed or is disabled")
 
 type SEOReleaseSettings struct {
+	SEOAdapter        string                 `json:"seo_adapter,omitempty"`
+	SEOAdapterVersion string                 `json:"seo_adapter_version,omitempty"`
 	Enabled           bool                   `json:"auto_publish_enabled"`
 	Types             []string               `json:"allowed_post_types"`
 	Paths             []string               `json:"allowed_paths"`
@@ -124,6 +126,10 @@ func validSEOReleaseSettings(s SEOReleaseSettings, paths []string) bool {
 		return true
 	}
 	blocksCost := s.BlocksAICost()
+	if (s.SEOAdapter == "") != (s.SEOAdapterVersion == "") ||
+		s.SEOAdapter != "" && (s.SEOAdapter != wordpress.BridgeNativeSEO || !wordpress.ValidHash(s.SEOAdapterVersion)) {
+		return false
+	}
 	if (s.AICostMode != "" && s.AICostMode != SEOAIQualityCompletion && s.AICostMode != SEOAIEnforceBudget) ||
 		!s.Images.valid(blocksCost) || !s.FinalQA || !s.IndependentModels || !s.Readback || !slices.Equal(s.Types, []string{"post"}) ||
 		!slices.Equal(s.Statuses, []string{"publish"}) || len(s.Paths)+len(s.CreateRules) == 0 || !validSEOSitePaths(s.Paths) ||

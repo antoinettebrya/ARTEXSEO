@@ -254,14 +254,20 @@ function artexseo_release_managed_object(WP_REST_Request $request): WP_REST_Resp
     $id = (int) $request['id'];
     $kind = $request->get_param('kind');
     $path = $request->get_param('path');
-    if (!is_string($path) || !artexseo_release_managed_path_format($kind, $path) ||
+    $seo = $request->get_param('seo_metadata');
+    $contract = $seo === '1' ? ARTEXSEO_SEO_PUBLISH_CONTRACT : ARTEXSEO_MANAGED_PUBLISH_CONTRACT;
+    if (!in_array($seo, array(null, '1'), true) || !is_string($path) || !artexseo_release_managed_path_format($kind, $path) ||
         (!isset($identity['inventory_contract']) && !artexseo_release_managed_authorized($identity, $kind, $path)) ||
         !artexseo_inventory_valid_proof($nonce, $request->get_param('expires_ms'), $request->get_param('proof'), $identity, $secret,
-            array(ARTEXSEO_MANAGED_PUBLISH_CONTRACT, 'read'), array($kind, $id, $path))) {
+            array($contract, 'read'), array($kind, $id, $path))) {
         return artexseo_bridge_error('permit', 403);
     }
     if (!artexseo_bridge_storage()) {
         return artexseo_bridge_error('storage', 503);
+    }
+    $seo_identity = $seo === '1' ? artexseo_release_seo_identity() : array();
+    if ($seo_identity && $seo_identity['seo_metadata_state'] !== 'supported') {
+        return artexseo_bridge_error('seo_adapter_changed', 409);
     }
     $db = $wpdb->dbh;
     try {
@@ -280,17 +286,18 @@ function artexseo_release_managed_object(WP_REST_Request $request): WP_REST_Resp
         $revision = artexseo_release_revision($db, $id, false);
         $featured = artexseo_release_featured($db, $id, false)[1];
         $revision_featured = $revision ? artexseo_release_featured($db, (int) $revision['ID'], false)[1] : null;
+        $seo_fields = $seo_identity ? artexseo_release_seo_fields(artexseo_release_seo_rows($db, $id, false), $seo_identity) : array();
         if (!$db->commit()) {
             throw new RuntimeException('storage');
         }
         $data = array('remote_object_id' => $id, 'remote_object_type' => $kind, 'user_id' => (int) $row['post_author'],
             'modified_gmt' => str_replace(' ', 'T', artexseo_bridge_modified_gmt($row)), 'url' => $url,
             'remote_version' => artexseo_release_version($row, $revision, $featured), 'remote_revision_id' => (int) ($revision['ID'] ?? 0),
-            'fields' => artexseo_release_fields($row, $featured), 'revision_fields_hash' => $revision ? artexseo_bridge_fields_hash(
+            'fields' => artexseo_release_fields($row, $featured) + $seo_fields, 'revision_fields_hash' => $revision ? artexseo_bridge_fields_hash(
                 artexseo_release_fields($revision + array('post_status' => 'publish'), $revision_featured)) : '');
-        return artexseo_inventory_signed($data, 'object', ARTEXSEO_MANAGED_PUBLISH_CONTRACT, $nonce, $identity, $secret);
+        return artexseo_inventory_signed($data, 'object', $contract, $nonce, $identity, $secret);
     } catch (Throwable $error) {
         $db->rollback();
-        return artexseo_bridge_error('storage', 503);
+        return $error instanceof DomainException ? artexseo_bridge_error($error->getMessage(), 409) : artexseo_bridge_error('storage', 503);
     }
 }

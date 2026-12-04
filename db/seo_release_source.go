@@ -26,9 +26,14 @@ func (x *SEOReleaseTx) SourceRecaptured() (bool, error) {
 func (x *SEOReleaseTx) ArchiveSourceRecapture(a *SEOAutonomousApproval, c SEOBridgeConnection, object wordpress.ReleaseObject,
 	public wordpress.PublicPage, original *SEOOriginalContent, existing *SEOReleaseExecution) error {
 	run := x.run
-	if run.Mode != "update" || run.Original == nil || run.Original.WordPressBodyHash != "" || run.RefreshedFrom != "" ||
+	adapter, version := run.SEOFieldsCapability()
+	metadataRefresh := adapter != "" && run.Original != nil && run.Original.WordPressSEOHash == "" &&
+		object.Fields.SEOAdapter == adapter && object.Fields.SEOAdapterVersion == version &&
+		original != nil && original.WordPressSEOHash != "" && original.WordPressSEOHash == object.Fields.SEOSourceHash() &&
+		(run.Original.WordPressBodyHash == "" || run.Original.WordPressBodyHash == original.WordPressBodyHash)
+	if run.Mode != "update" || run.Original == nil || run.Original.WordPressBodyHash != "" && !metadataRefresh || run.RefreshedFrom != "" ||
 		a.SiteID != run.SiteID || a.TaskID != run.TaskID || c.Site != run.SiteID || original == nil ||
-		original.WordPressEditMode != SEOBodyPreserveSlots || original.WordPressBodyHash != wordpress.Hash([]byte(object.Fields.Content)) ||
+		(original.WordPressEditMode != SEOBodyPreserveSlots && !(metadataRefresh && original.WordPressEditMode == SEOBodyPlain)) || original.WordPressBodyHash != wordpress.Hash([]byte(object.Fields.Content)) ||
 		object.Fields.Status != "publish" || object.URL != run.TargetURL || public.URL != run.TargetURL ||
 		public.Status != 200 || public.BodyStatus != "matched" {
 		return ErrSEOAutonomousConflict

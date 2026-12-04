@@ -162,7 +162,12 @@ func checkSEOPage(ctx context.Context, client wordpress.Connector, identity word
 		out.Status, out.Reason = "unsupported", asset.Capability
 		return out
 	}
-	object, err := client.ReadManagedReleaseObject(ctx, identity, asset.Kind, asset.ID, asset.Path)
+	var object wordpress.ReleaseObject
+	if identity.SupportsSEO(wordpress.BridgeNativeSEO, identity.SEOVersion) {
+		object, err = client.ReadSEOManagedReleaseObject(ctx, identity, asset.Kind, asset.ID, asset.Path)
+	} else {
+		object, err = client.ReadManagedReleaseObject(ctx, identity, asset.Kind, asset.ID, asset.Path)
+	}
 	if errors.Is(err, wordpress.ErrAbsent) {
 		out.Status, out.Reason = "waiting_evidence", "wordpress_object_identity_changed"
 		return out

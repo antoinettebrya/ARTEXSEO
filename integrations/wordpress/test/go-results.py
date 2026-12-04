@@ -50,6 +50,10 @@ required.update(
 if os.environ.get("ARTEX_WP_FIXTURE_REQUIRE_BROWSER") == "1":
     required.update({"TestWordPressR401/Chromium_1440", "TestWordPressR401/Chromium_412"})
 
+if len(sys.argv) > 4 and sys.argv[4] == "rc1-seo":
+    runtime = "TestWordPressRC1SEO"
+    required = {runtime, runtime + "/CreateWithImageAndIndependentQA", runtime + "/ExistingManagedPage"}
+
 if len(sys.argv) > 4 and sys.argv[4] == "v3":
     workflow = "TestWordPressR504/SharedWorkflowAndMonitoring"
     required = {"TestWordPressR504", workflow, workflow + "/LedgerIntegrity",

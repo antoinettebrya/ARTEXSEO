@@ -187,6 +187,7 @@ type SEOOriginalContent struct {
 	Description       string                    `json:"description"`
 	Blocks            []SEOOriginalBlock        `json:"blocks"`
 	WordPressBodyHash string                    `json:"wordpress_body_sha256,omitempty"`
+	WordPressSEOHash  string                    `json:"wordpress_seo_sha256,omitempty"`
 	WordPressEditMode string                    `json:"wordpress_edit_mode,omitempty"`
 	ProtectedBlocks   []seoimage.ProtectedBlock `json:"protected_blocks,omitempty"`
 	ManagedBody       *wordpress.ManagedBody    `json:"managed_body,omitempty"`
@@ -208,7 +209,7 @@ func sameSEOOriginalContent(a, b *SEOOriginalContent) bool {
 		return a == b
 	}
 	return a.Title == b.Title && a.Description == b.Description && slices.Equal(a.Blocks, b.Blocks) &&
-		a.WordPressBodyHash == b.WordPressBodyHash && a.WordPressEditMode == b.WordPressEditMode &&
+		a.WordPressBodyHash == b.WordPressBodyHash && a.WordPressSEOHash == b.WordPressSEOHash && a.WordPressEditMode == b.WordPressEditMode &&
 		slices.Equal(a.ProtectedBlocks, b.ProtectedBlocks) && reflect.DeepEqual(a.ManagedBody, b.ManagedBody)
 }
 
@@ -388,6 +389,7 @@ func originalSEOContent(raw []byte, target string) (*SEOOriginalContent, error) 
 			Truncated         bool                      `json:"truncated"`
 			Blocks            []SEOOriginalBlock        `json:"blocks"`
 			WordPressBodyHash string                    `json:"wordpress_body_sha256"`
+			WordPressSEOHash  string                    `json:"wordpress_seo_sha256"`
 			WordPressEditMode string                    `json:"wordpress_edit_mode"`
 			ProtectedBlocks   []seoimage.ProtectedBlock `json:"protected_blocks"`
 			ManagedBody       *wordpress.ManagedBody    `json:"managed_body"`
@@ -401,12 +403,14 @@ func originalSEOContent(raw []byte, target string) (*SEOOriginalContent, error) 
 		capture.Content.Status != "complete" || capture.Content.Truncated || len(capture.Content.Blocks) == 0 {
 		return nil, ErrSEOContentSource
 	}
-	if capture.Content.WordPressBodyHash != "" && !wordpress.ValidHash(capture.Content.WordPressBodyHash) {
+	if capture.Content.WordPressBodyHash != "" && !wordpress.ValidHash(capture.Content.WordPressBodyHash) ||
+		capture.Content.WordPressSEOHash != "" && !wordpress.ValidHash(capture.Content.WordPressSEOHash) {
 		return nil, ErrSEOContentSource
 	}
 	content := &SEOOriginalContent{Title: capture.Content.Metadata.Title, Description: capture.Content.Metadata.Description,
 		Blocks: capture.Content.Blocks, WordPressBodyHash: capture.Content.WordPressBodyHash, WordPressEditMode: capture.Content.WordPressEditMode,
-		ProtectedBlocks: capture.Content.ProtectedBlocks, ManagedBody: capture.Content.ManagedBody}
+		ProtectedBlocks: capture.Content.ProtectedBlocks, ManagedBody: capture.Content.ManagedBody,
+		WordPressSEOHash: capture.Content.WordPressSEOHash}
 	switch content.WordPressEditMode {
 	case "", SEOBodyPlain, SEOBodyPreserveSlots:
 		if content.ManagedBody != nil {

@@ -9,6 +9,7 @@ import (
 const SEOImageEditorialContract = 5
 
 func IsSEOEditorialContract(version int) bool {
+	version = SEOEditorialBase(version)
 	return version == SEOContentStageContract || version == SEOImageEditorialContract || version == SEOManagedEditorialContract
 }
 

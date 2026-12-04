@@ -10,6 +10,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/seoimage"
+	"github.com/Autumn-27/artex/internal/wordpress"
 )
 
 func editorialArray(max int, items map[string]any) map[string]any {
@@ -91,7 +92,30 @@ func buildEditorialReviewSchema(final bool) map[string]any {
 	})
 }
 
+func editorialMetadataSchema(schema map[string]any) map[string]any {
+	fields := maps.Clone(schema["properties"].(map[string]any))
+	fields["seo_title"] = specialistText(140)
+	fields["meta_description"] = specialistText(260)
+	out := maps.Clone(schema)
+	out["properties"] = fields
+	keys := append(slices.Clone(schema["required"].([]any)), "seo_title", "meta_description")
+	out["required"] = keys
+	return out
+}
+
+func editorialMetadataPrompt(schema map[string]any, text, kind string, enabled bool) (map[string]any, string) {
+	if !enabled {
+		return schema, text
+	}
+	if kind == "write" || kind == "repair" {
+		return editorialMetadataSchema(schema), text + " 根据冻结的 SEO 输出能力提供独立 seo_title 和 meta_description。title 是原生文章标题，description 是编辑摘要。SEO 字段使用简体中文纯文本，准确反映最终正文和搜索意图，不使用 HTML。"
+	}
+	return schema, text + " 独立审核 prior.draft 中的 seo_title、meta_description 和冻结适配器。核对标题和描述与实际正文、目标页、搜索意图及引用证据的一致性，将问题计入 technical_consistency 检查。"
+}
+
 func editorialSystemPrompt(kind string, version int) []string {
+	metadata := db.SEOEditorialHasMetadata(version)
+	version = db.SEOEditorialBase(version)
 	var text string
 	var schema map[string]any
 	switch kind {
@@ -123,9 +147,11 @@ func editorialSystemPrompt(kind string, version int) []string {
 		} else {
 			text += " 从 original.managed_body 和 prior.draft.managed_body_update 重建拟修改的页面。逐一核对原始问题、图片来源与 Alt、标题层级、链接目标和保留项。新增链接必须匹配引用证据，同一发布只涉及目标页。保留未修复原因，不得把空提案视为修复成功。"
 		}
+		schema, text = editorialMetadataPrompt(schema, text, kind, metadata)
 		body, _ := json.Marshal(schema)
 		return []string{workflowBoundary, text, "Return the single JSON object below, up to 14 KB. Cite IDs supplied in the input.", string(body)}
 	}
+	schema, text = editorialMetadataPrompt(schema, text, kind, metadata)
 	body, _ := json.Marshal(schema)
 	return []string{workflowBoundary, text, "Keep the same ordered paragraph, H2 and H3 slots in original.blocks when preserve_wordpress_slots is true, or when a legacy original has wordpress_body_sha256 and omits wordpress_edit_mode. Rewrite text within those slots. The publishing system retains existing lists, images and separators.",
 		"Return only the JSON object below. Use plain text, up to 14 KB. Never invent facts, experience, observations, traffic, or source IDs. Distinguish observed evidence from expected benefits.", string(body)}
@@ -138,17 +164,24 @@ func parseEditorialOutput(raw string, stage db.SEOClaimedWorkflowStage, input db
 	if stage.Type == "write" || stage.Type == "repair" {
 		var draft db.SEOArticleDraft
 		schema := editorialDraftSchema
-		switch stage.Definition.ContractVersion {
+		version := stage.Definition.ContractVersion
+		switch db.SEOEditorialBase(version) {
 		case db.SEOImageEditorialContract:
 			schema = imageEditorialDraftSchema
 		case db.SEOManagedEditorialContract:
 			schema = managedEditorialDraftSchema
+		}
+		if db.SEOEditorialHasMetadata(version) {
+			schema = editorialMetadataSchema(schema)
 		}
 		if err := decodeWorkflowContract(raw, schema, &draft); err != nil {
 			return nil, false, err
 		}
 		if !validEditorialDraft(draft, input) {
 			return nil, false, db.ErrSEOWorkflowPlan
+		}
+		if db.SEOEditorialHasMetadata(version) {
+			draft.SEOAdapter, draft.SEOAdapterVersion = input.Editorial.SEOAdapter, input.Editorial.SEOAdapterVersion
 		}
 		body, err := json.Marshal(draft)
 		return body, false, err
@@ -182,13 +215,18 @@ func editorialList(items []string, minItems, maxItems, limit int) bool {
 }
 
 func validEditorialDraft(d db.SEOArticleDraft, input db.SEOWorkflowInput) bool {
+	if db.SEOEditorialHasMetadata(input.Definition.ContractVersion) &&
+		(input.Editorial.SEOAdapter != wordpress.BridgeNativeSEO || !wordpress.ValidHash(input.Editorial.SEOAdapterVersion) ||
+			d.SEOTitle == "" || d.MetaDescription == "" || !wordpress.ValidSEOText(d.SEOTitle, 140) || !wordpress.ValidSEOText(d.MetaDescription, 260)) {
+		return false
+	}
 	if !editorialText(d.Brief, 800) || !editorialText(d.Title, 140) || !editorialText(d.Description, 260) || !editorialText(d.H1, 160) ||
 		len(d.FAQ) > 6 || len(d.Citations) < 1 || len(d.Citations) > 20 ||
 		len(d.Links) > 8 ||
 		!editorialList(d.Keywords, 1, 12, 120) || !slices.Contains([]string{"informational", "navigational", "commercial", "transactional", "mixed"}, d.Intent) {
 		return false
 	}
-	if input.Definition.ContractVersion == db.SEOManagedEditorialContract {
+	if db.SEOEditorialBase(input.Definition.ContractVersion) == db.SEOManagedEditorialContract {
 		if !validManagedEditorialDraft(d, input) {
 			return false
 		}
@@ -251,7 +289,7 @@ func validEditorialDraft(d db.SEOArticleDraft, input db.SEOWorkflowInput) bool {
 }
 
 func validEditorialImages(d db.SEOArticleDraft, input db.SEOWorkflowInput) bool {
-	if input.Definition.ContractVersion != db.SEOImageEditorialContract {
+	if db.SEOEditorialBase(input.Definition.ContractVersion) != db.SEOImageEditorialContract {
 		return d.Body == nil && d.ImagePlanContract == "" && d.Images == nil &&
 			editorialText(d.Image.Purpose, 280) && editorialText(d.Image.Alt, 125)
 	}

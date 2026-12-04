@@ -10,9 +10,15 @@ function artexseo_release_media_contract(string $contract): bool {
     return in_array($contract, array(ARTEXSEO_MEDIA_DRAFT_CONTRACT, ARTEXSEO_MEDIA_PUBLISH_CONTRACT), true);
 }
 
+function artexseo_release_has_media(array $wire): bool {
+    $contract = $wire['contract_version'] ?? null;
+    return is_string($contract) && (artexseo_release_media_contract($contract) ||
+        $contract === ARTEXSEO_SEO_PUBLISH_CONTRACT && array_key_exists('media', $wire));
+}
+
 function artexseo_release_contracts(): array {
     return array(ARTEXSEO_PUBLISH_CONTRACT, ARTEXSEO_DRAFT_CONTRACT, ARTEXSEO_MEDIA_PUBLISH_CONTRACT, ARTEXSEO_MEDIA_DRAFT_CONTRACT,
-        ARTEXSEO_MANAGED_PUBLISH_CONTRACT);
+        ARTEXSEO_MANAGED_PUBLISH_CONTRACT, ARTEXSEO_SEO_PUBLISH_CONTRACT);
 }
 
 function artexseo_release_featured(mysqli $db, int $post, bool $lock): array {

@@ -28,23 +28,23 @@ func TestWordPressR604ManagedWorkflow(t *testing.T) {
 		t.Skip("requires the isolated managed WordPress fixture")
 	}
 	t.Run("NestedPageTwoUpdatesAndUnchanged", func(t *testing.T) {
-		runWordPressManagedWorkflowFixture(t, "/services/managed-workflow/", "managed-workflow", true, 3, false)
+		runWordPressManagedWorkflowFixture(t, "/services/managed-workflow/", "managed-workflow", true, 3, false, false)
 	})
 	t.Run("OrdinaryPage", func(t *testing.T) {
-		runWordPressManagedWorkflowFixture(t, "/managed-ordinary-page/", "managed-ordinary-page", false, 1, false)
+		runWordPressManagedWorkflowFixture(t, "/managed-ordinary-page/", "managed-ordinary-page", false, 1, false, false)
 	})
 	t.Run("StaticHomepage", func(t *testing.T) {
-		runWordPressManagedWorkflowFixture(t, "/", "managed-static-home", false, 1, false)
+		runWordPressManagedWorkflowFixture(t, "/", "managed-static-home", false, 1, false, false)
 	})
 	t.Run("UnresolvedNoOpDoesNotReadmit", func(t *testing.T) {
-		runWordPressManagedWorkflowFixture(t, "/managed-unresolved-page/", "managed-unresolved-page", false, 0, false)
+		runWordPressManagedWorkflowFixture(t, "/managed-unresolved-page/", "managed-unresolved-page", false, 0, false, false)
 	})
 	t.Run("GSCObservationGatesSearchOnly", func(t *testing.T) {
-		runWordPressManagedWorkflowFixture(t, "/managed-search-observation/", "managed-search-observation", false, 0, true)
+		runWordPressManagedWorkflowFixture(t, "/managed-search-observation/", "managed-search-observation", false, 0, true, false)
 	})
 }
 
-func runWordPressManagedWorkflowFixture(t *testing.T, target, slug string, nested bool, rounds int, searchObservation bool) {
+func runWordPressManagedWorkflowFixture(t *testing.T, target, slug string, nested bool, rounds int, searchObservation, seoMode bool) {
 	t.Helper()
 	ctx := t.Context()
 	wp := newWPFixture(t)
@@ -145,6 +145,9 @@ echo wp_insert_post(array('post_type'=>'page','post_name'=>$slug,'post_title'=>'
 		Paths: []string{fixturePath}, Actions: []string{wordpress.UpdateReleased}, DailyUpdates: 3, DailyOperations: 3,
 		TaskTokens: 220000, DailyTokens: 450000, AICostMode: db.SEOAIQualityCompletion,
 		FinalQA: true, IndependentModels: true, Readback: true}
+	if seoMode {
+		settings.SEOAdapter = wordpress.BridgeNativeSEO
+	}
 	f.call(http.MethodPut, f.autonomous()+"/release-policy", db.SEOReleasePolicyChange{Revision: 1, Settings: settings}, "", http.StatusOK)
 	prefix := "/"
 	if nested {
@@ -301,6 +304,10 @@ WHERE (site_id,object_type,object_id,opportunity_revision)=($1,'page',$2,$3)`, s
 			op.Receipt == nil || op.Receipt.ID != op.ID || op.Receipt.ObjectID != objectID || op.Receipt.RevisionID < 1 ||
 			op.Observed == nil || op.Observed.URL != site.Origin+target || op.Public == nil || op.Public.BodyStatus != "matched" {
 			t.Fatalf("round %d did not verify the typed update: %+v", round, op)
+		}
+		if seoMode && (op.Receipt.Contract != wordpress.SEOPublishContract || op.Receipt.SEOAdapter != wordpress.BridgeNativeSEO ||
+			op.Public.SEOHead == nil || op.Public.SEOHead.Title != "已有页面搜索标题" || op.Public.SEOHead.Description != "服务说明的独立搜索摘要") {
+			t.Fatalf("managed SEO metadata not verified: %+v", op.Public)
 		}
 		if scope.posts.Load() != int32(round) || scope.drop.Load() {
 			t.Fatalf("round %d issued repeated writes or did not exercise the first lost response: posts=%d", round, scope.posts.Load())
@@ -526,7 +533,7 @@ func managedWorkflowFixtureModel(t *testing.T, target string, noOp, searchObserv
 			default:
 				e := input.Editorial
 				if e == nil || !e.Original.UsesManagedWordPressBody() || !slices.Equal(e.ManagedFields, []string{"body"}) ||
-					input.Definition.ContractVersion != db.SEOManagedEditorialContract {
+					db.SEOEditorialBase(input.Definition.ContractVersion) != db.SEOManagedEditorialContract {
 					return llm.Message{}, "", llm.Usage{}, errors.New("missing managed page snapshot")
 				}
 				var source string
@@ -575,7 +582,7 @@ func managedWorkflowFixtureModel(t *testing.T, target string, noOp, searchObserv
 					if !noOp && len(update.Edits) == 0 {
 						return llm.Message{}, "", llm.Usage{}, errors.New("frozen media slot cannot be edited")
 					}
-					result = map[string]any{
+					draft := map[string]any{
 						"brief": "保留既有结构并复核页面", "title": e.Original.Title, "h1": e.Original.Title, "description": "服务说明",
 						"citations":       []map[string]string{{"claim": "已检查当前页面", "evidence_id": source}},
 						"keyword_cluster": []string{"服务说明"}, "search_intent": "informational", "schema_suggestions": []string{},
@@ -583,6 +590,10 @@ func managedWorkflowFixtureModel(t *testing.T, target string, noOp, searchObserv
 						"repair_targets": []string{"核对图片说明"}, "expected_benefits": []string{}, "risks": []string{},
 						"managed_body_update": update,
 					}
+					if db.SEOEditorialHasMetadata(input.Definition.ContractVersion) {
+						draft["seo_title"], draft["meta_description"] = "已有页面搜索标题", "服务说明的独立搜索摘要"
+					}
+					result = draft
 				case db.SEOReviewerRole, db.SEOFinalQARole:
 					if e.Prior == nil || e.Prior.Draft.ManagedUpdate == nil || e.Prior.Draft.ManagedUpdate.SourceHash != e.Original.WordPressBodyHash ||
 						!strings.Contains(input.Skills["seo-quality-assurance"], db.SEOManagedBodyRepairContract) {

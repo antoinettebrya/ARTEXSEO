@@ -165,6 +165,10 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 	if err != nil {
 		return nil, false, err
 	}
+	adapter, adapterRevision := run.SEOFieldsCapability()
+	if adapter != "" && !identity.SupportsSEO(adapter, adapterRevision) {
+		return nil, false, errWPSEOAdapter
+	}
 	if identity.Revision != pilot.Capability || !tx.ReleaseCapability(action, identity) {
 		return nil, false, db.ErrSEOReleaseAuthority
 	}
@@ -184,6 +188,13 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 	var body *wordpress.ReleaseBody
 	var media *wordpress.ReleaseMedia
 	var parentID string
+	var originalHead *wordpress.SEOHead
+	readPost := func(objectID int64) (wordpress.ReleaseObject, error) {
+		if adapter != "" {
+			return client.ReadSEOReleaseObject(ctx, identity, objectID, run.TargetPath, mediaRelease)
+		}
+		return wpReadPublishedContract(ctx, client, identity, objectID, run.TargetPath, mediaRelease)
+	}
 	switch action {
 	case wordpress.StageDraft:
 		if run.TopicAdmission != "" {
@@ -207,7 +218,7 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 			return nil, false, db.ErrSEOReleaseAuthority
 		}
 		parentID = parent.Command.Grant.ID
-		before, err = wpReadPublishedContract(ctx, client, identity, parent.Summary.Receipt.ObjectID, run.TargetPath, mediaRelease)
+		before, err = readPost(parent.Summary.Receipt.ObjectID)
 		if err == nil && (before.Fields.Status != "draft" || before.Version != parent.Summary.Receipt.Version ||
 			before.Fields.Hash() != parent.Command.Grant.After || a.ID != parent.Command.Grant.Approval) {
 			return nil, false, wordpress.ErrConflict
@@ -216,14 +227,20 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 		fields.Status = "publish"
 	case wordpress.UpdateReleased:
 		if update := run.PageUpdate; update != nil {
-			before, err = client.ReadManagedReleaseObject(ctx, identity, update.Kind, update.ObjectID, run.TargetPath)
+			if adapter != "" {
+				before, err = client.ReadSEOManagedReleaseObject(ctx, identity, update.Kind, update.ObjectID, run.TargetPath)
+			} else {
+				before, err = client.ReadManagedReleaseObject(ctx, identity, update.Kind, update.ObjectID, run.TargetPath)
+			}
 			if err != nil {
 				if errors.Is(err, wordpress.ErrAbsent) || errors.Is(err, wordpress.ErrConflict) {
 					return nil, false, refreshManagedReleaseSource(tx, "managed_object_changed")
 				}
 				return nil, false, err
 			}
-			if before.ID != update.ObjectID || before.Version != update.Version || before.Author != update.AuthorID || before.URL != run.TargetURL {
+			if before.ID != update.ObjectID || before.Version != update.Version || before.Author != update.AuthorID || before.URL != run.TargetURL ||
+				adapter != "" && (run.Original == nil || run.Original.WordPressSEOHash == "" ||
+					before.Fields.SEOSourceHash() != run.Original.WordPressSEOHash) {
 				return nil, false, refreshManagedReleaseSource(tx, "managed_object_changed")
 			}
 			fields, err = wpManagedReleaseFields(ctx, run, before, article.Draft, client)
@@ -260,7 +277,17 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 		if mapping.Kind != "post" || mapping.PageID != "" && mapping.PageID != run.PageID {
 			return nil, false, wordpress.ErrConflict
 		}
-		before, err = wpReadPublishedContract(ctx, client, identity, mapping.ID, run.TargetPath, mediaRelease)
+		before, err = readPost(mapping.ID)
+		if err == nil && adapter != "" {
+			switch {
+			case run.Original == nil:
+				return nil, false, wordpress.ErrConflict
+			case run.Original.WordPressSEOHash == "":
+				return nil, false, recaptureWPReleaseSource(ctx, tx, a, c, before, client, existing)
+			case run.Original.WordPressSEOHash != before.Fields.SEOSourceHash():
+				return nil, false, wordpress.ErrConflict
+			}
+		}
 		if err == nil && mediaRelease {
 			if run.Original == nil || run.Original.Title != before.Fields.Title || before.Fields.Status != "publish" {
 				return nil, false, wordpress.ErrConflict
@@ -293,7 +320,7 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 				fields, err = wpStructuredReleaseFields(ctx, run, before, article.Draft, client)
 				body = &wordpress.ReleaseBody{Contract: wordpress.BodyContract, Source: wordpress.Hash([]byte(before.Fields.Content))}
 			}
-			if err == nil && fields.Content == before.Fields.Content {
+			if err == nil && fields.Content == before.Fields.Content && before.Fields.Equal(article.Draft.ApplySEOMetadata(before.Fields)) {
 				return nil, false, errWPReleaseUnchanged
 			}
 		}
@@ -310,6 +337,7 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 			return nil, false, wordpress.ErrConflict
 		}
 		fields = *parent.BeforeFields
+		originalHead = parent.Command.SEOOriginalHead
 		if managedRelease {
 			if parent.Command.Grant.PageAdmission != run.PageUpdate.ID || before.Author != run.PageUpdate.AuthorID {
 				return nil, false, wordpress.ErrConflict
@@ -326,6 +354,20 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 	}
 	if err != nil {
 		return nil, false, err
+	}
+	if adapter != "" && action != wordpress.RestoreRelease {
+		fields = article.Draft.ApplySEOMetadata(fields)
+		if action == wordpress.UpdateReleased {
+			page, err := client.ProbeReleasedPage(ctx, run.TargetPath, false)
+			if err != nil || page.Status >= 500 || page.Status == 429 {
+				return nil, false, wordpress.ErrRemote
+			}
+			head := page.ObserveSEOHead()
+			if page.Status != 200 || page.URL != run.TargetURL || !head.Valid() {
+				return nil, false, errWPSEOHead
+			}
+			originalHead = &head
+		}
 	}
 	if mediaRelease {
 		body = &wordpress.ReleaseBody{Contract: wordpress.MediaBodyContract, Source: wordpress.Hash([]byte(before.Fields.Content))}
@@ -366,7 +408,7 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 			}
 		}
 	}
-	op, err := tx.ReserveRelease(c, identity, a, action, before, fields, parentID, body, media)
+	op, err := tx.ReserveRelease(c, identity, a, action, before, fields, parentID, body, media, article, originalHead)
 	if errors.Is(err, db.ErrSEOPageUpdateStale) {
 		return nil, false, refreshManagedReleaseSource(tx, "managed_evidence_changed")
 	}
@@ -377,6 +419,8 @@ func (s *Server) prepareSEORelease(ctx context.Context, stage db.SEOClaimedWorkf
 }
 
 var (
+	errWPSEOAdapter              = errors.New("seo_metadata_adapter_unavailable")
+	errWPSEOHead                 = errors.New("seo_metadata_original_head_unverified")
 	errWPReleasePilot            = errors.New("wrt30_blocked")
 	errWPReleaseUnchanged        = errors.New("wordpress_content_unchanged")
 	errWPManagedIssuesUnresolved = errors.New("page_issues_unresolved")
@@ -567,10 +611,14 @@ func (s *Server) readSEORelease(ctx context.Context, tx *db.SEOBridgeTx, c db.SE
 		}
 		return storeSEOReleaseObservation(tx, op, "readback_pending", "readback_unavailable", &receipt, nil)
 	}
+	revisionHash := receipt.After
+	if op.Command.Contract == wordpress.SEOPublishContract {
+		revisionHash = object.Fields.BaseHash()
+	}
 	evidence := &db.SEOReleaseObservation{URL: object.URL, Version: object.Version, Hash: object.Fields.Hash(),
 		Status: object.Fields.Status, Modified: object.Modified, At: time.Now().UTC(), FeaturedMedia: object.Fields.FeaturedMedia}
 	if object.Version != receipt.Version || object.RevisionID != receipt.RevisionID || evidence.Hash != receipt.After ||
-		object.RevisionID > 0 && object.RevisionFields != receipt.After {
+		object.RevisionID > 0 && object.RevisionFields != revisionHash {
 		return storeSEOReleaseObservation(tx, op, "conflict", "independent_readback_changed", &receipt, evidence)
 	}
 	if op.Command.Media != nil && op.Command.Grant.Action != wordpress.RestoreRelease {
@@ -590,6 +638,10 @@ func (s *Server) readSEORelease(ctx context.Context, tx *db.SEOBridgeTx, c db.SE
 	if op.Command.Grant.Action != wordpress.StageDraft {
 		page, probeErr := client.ProbeReleasedPage(ctx, op.Command.Path, false)
 		verifyReleasedCommandBody(&page, op.Command, op.Command.Fields.Content)
+		seoMatches := true
+		if op.Command.Contract == wordpress.SEOPublishContract {
+			seoMatches = page.VerifyReleaseSEO(op.Command)
+		}
 		op.Summary.Public = &page
 		if probeErr != nil || page.Status != 200 || page.URL != c.Origin+op.Command.Path || page.BodyStatus != "matched" {
 			reason := "public_body_" + page.BodyStatus
@@ -597,6 +649,9 @@ func (s *Server) readSEORelease(ctx context.Context, tx *db.SEOBridgeTx, c db.SE
 				reason = "public_page_unavailable"
 			}
 			return storeSEOReleaseObservation(tx, op, "readback_pending", reason, &receipt, evidence)
+		}
+		if !seoMatches {
+			return storeSEOReleaseObservation(tx, op, "readback_pending", "public_seo_mismatch", &receipt, evidence)
 		}
 		evidence.PageOptimization, err = tx.ManagedPageOutcome(op, object.Fields.Content)
 		if err != nil {
@@ -721,6 +776,8 @@ func (s *Server) runSEOHostStage(ctx context.Context, stage db.SEOClaimedWorkflo
 		status = op.Summary
 	} else {
 		switch {
+		case errors.Is(err, errWPSEOAdapter), errors.Is(err, errWPSEOHead):
+			status.Reason = err.Error()
 		case errors.Is(err, errWPReleasePilot):
 			status.Reason = "wrt30_blocked"
 		case errors.Is(err, errWPSourceRecaptured):

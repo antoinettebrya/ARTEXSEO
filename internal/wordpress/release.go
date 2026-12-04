@@ -36,6 +36,13 @@ func ValidReleasePath(path string) bool {
 }
 
 type ReleaseIdentity struct {
+	SEOContract             string              `json:"seo_metadata_contract,omitempty"`
+	SEOState                string              `json:"seo_metadata_state,omitempty"`
+	SEOAdapter              string              `json:"seo_metadata_adapter,omitempty"`
+	SEOVersion              string              `json:"seo_metadata_capability_version,omitempty"`
+	SEOFields               []string            `json:"seo_metadata_fields,omitempty"`
+	SEOReason               string              `json:"seo_metadata_reason,omitempty"`
+	SEOOutputOwner          string              `json:"seo_metadata_output_owner,omitempty"`
 	Site                    string              `json:"site_id"`
 	Origin                  string              `json:"origin"`
 	Remote                  string              `json:"remote_site_identity"`
@@ -65,7 +72,7 @@ func (c Connector) GetReleaseIdentity(ctx context.Context, enrolled Identity) (R
 		Proof string `json:"proof"`
 	}
 	_, err := c.request(ctx, http.MethodGet, "/artexseo/v3/identity",
-		url.Values{"challenge": {challenge}, "template_batch_evidence": {"1"}, "template_batch_capacity": {"2"}}, nil, &proof)
+		url.Values{"challenge": {challenge}, "template_batch_evidence": {"1"}, "template_batch_capacity": {"2"}, "seo_metadata": {"1"}}, nil, &proof)
 	if err != nil {
 		return ReleaseIdentity{}, err
 	}
@@ -90,6 +97,11 @@ func (c Connector) GetReleaseIdentity(ctx context.Context, enrolled Identity) (R
 		return ReleaseIdentity{}, ErrIdentity
 	}
 	fields = append(fields, templateProof...)
+	seoProof, ok := id.seoMetadataProof()
+	if !ok {
+		return ReleaseIdentity{}, ErrIdentity
+	}
+	fields = append(fields, seoProof...)
 	expected := signature(c.key, fields...)
 	if id.Site != c.site || id.Origin != c.origin || id.Remote != enrolled.RemoteID || id.User != enrolled.UserID ||
 		!ValidHash(id.Revision) || !hmac.Equal([]byte(expected), []byte(proof.Proof)) {
@@ -131,10 +143,14 @@ type Grant struct {
 }
 
 type ReleaseFields struct {
-	Title         string `json:"title"`
-	Content       string `json:"content"`
-	Status        string `json:"status"`
-	FeaturedMedia *int64 `json:"featured_media,omitempty"`
+	SEOAdapter        string  `json:"seo_adapter,omitempty"`
+	SEOAdapterVersion string  `json:"seo_adapter_version,omitempty"`
+	SEOTitle          *string `json:"seo_title,omitempty"`
+	MetaDescription   *string `json:"meta_description,omitempty"`
+	Title             string  `json:"title"`
+	Content           string  `json:"content"`
+	Status            string  `json:"status"`
+	FeaturedMedia     *int64  `json:"featured_media,omitempty"`
 }
 
 func (f ReleaseFields) Hash() string {
@@ -142,23 +158,39 @@ func (f ReleaseFields) Hash() string {
 	if f.FeaturedMedia != nil {
 		fields["featured_media"] = strconv.FormatInt(*f.FeaturedMedia, 10)
 	}
+	if f.HasSEO() {
+		fields["seo_adapter"], fields["seo_adapter_version"] = f.SEOAdapter, f.SEOAdapterVersion
+		if f.SEOTitle != nil {
+			fields["seo_title"] = *f.SEOTitle
+		}
+		if f.MetaDescription != nil {
+			fields["meta_description"] = *f.MetaDescription
+		}
+	}
 	return FieldsHash(fields)
 }
 
 func (f ReleaseFields) Equal(other ReleaseFields) bool {
-	return f.Title == other.Title && f.Content == other.Content && f.Status == other.Status &&
+	return f.SEOAdapter == other.SEOAdapter && f.SEOAdapterVersion == other.SEOAdapterVersion &&
+		sameSEOValue(f.SEOTitle, other.SEOTitle) && sameSEOValue(f.MetaDescription, other.MetaDescription) &&
+		f.Title == other.Title && f.Content == other.Content && f.Status == other.Status &&
 		(f.FeaturedMedia == nil && other.FeaturedMedia == nil ||
 			f.FeaturedMedia != nil && other.FeaturedMedia != nil && *f.FeaturedMedia == *other.FeaturedMedia)
 }
 
 type ReleaseCommand struct {
-	Contract string        `json:"contract_version"`
-	Grant    Grant         `json:"grant"`
-	Path     string        `json:"path"`
-	Fields   ReleaseFields `json:"fields"`
-	Parent   string        `json:"parent_operation_id,omitempty"`
-	Body     *ReleaseBody  `json:"body,omitempty"`
-	Media    *ReleaseMedia `json:"media,omitempty"`
+	SEOOriginalHead *SEOHead      `json:"seo_original_head,omitempty"`
+	Contract        string        `json:"contract_version"`
+	Grant           Grant         `json:"grant"`
+	Path            string        `json:"path"`
+	Fields          ReleaseFields `json:"fields"`
+	Parent          string        `json:"parent_operation_id,omitempty"`
+	Body            *ReleaseBody  `json:"body,omitempty"`
+	Media           *ReleaseMedia `json:"media,omitempty"`
+}
+
+func (c ReleaseCommand) Managed() bool {
+	return c.Contract == ManagedPublishContract || c.Contract == SEOPublishContract && c.Grant.PageAdmission != ""
 }
 
 type ReleaseBody struct {
@@ -172,24 +204,27 @@ type ReleaseMedia struct {
 }
 
 type ReleaseReceipt struct {
-	Contract       string `json:"contract_version"`
-	ID             string `json:"release_id"`
-	PayloadHash    string `json:"payload_hash"`
-	Site           string `json:"site_id"`
-	Remote         string `json:"remote_site_identity"`
-	Action         string `json:"allowed_action"`
-	ObjectID       int64  `json:"remote_object_id"`
-	RevisionID     int64  `json:"remote_revision_id"`
-	Before         string `json:"before_hash"`
-	After          string `json:"after_hash"`
-	Version        string `json:"remote_version"`
-	Parent         string `json:"parent_operation_id,omitempty"`
-	PostProcessing string `json:"post_processing,omitempty"`
-	Manifest       string `json:"manifest_sha256,omitempty"`
-	Admission      string `json:"topic_admission_id,omitempty"`
-	PageAdmission  string `json:"page_update_admission_id,omitempty"`
-	ObjectType     string `json:"remote_object_type,omitempty"`
-	Path           string `json:"path,omitempty"`
+	SEOOriginalHead   *SEOHead `json:"seo_original_head,omitempty"`
+	SEOAdapter        string   `json:"seo_metadata_adapter,omitempty"`
+	SEOAdapterVersion string   `json:"seo_metadata_capability_version,omitempty"`
+	Contract          string   `json:"contract_version"`
+	ID                string   `json:"release_id"`
+	PayloadHash       string   `json:"payload_hash"`
+	Site              string   `json:"site_id"`
+	Remote            string   `json:"remote_site_identity"`
+	Action            string   `json:"allowed_action"`
+	ObjectID          int64    `json:"remote_object_id"`
+	RevisionID        int64    `json:"remote_revision_id"`
+	Before            string   `json:"before_hash"`
+	After             string   `json:"after_hash"`
+	Version           string   `json:"remote_version"`
+	Parent            string   `json:"parent_operation_id,omitempty"`
+	PostProcessing    string   `json:"post_processing,omitempty"`
+	Manifest          string   `json:"manifest_sha256,omitempty"`
+	Admission         string   `json:"topic_admission_id,omitempty"`
+	PageAdmission     string   `json:"page_update_admission_id,omitempty"`
+	ObjectType        string   `json:"remote_object_type,omitempty"`
+	Path              string   `json:"path,omitempty"`
 }
 
 func (r ReleaseReceipt) Matches(command ReleaseCommand, payload []byte) bool {
@@ -202,6 +237,8 @@ func (r ReleaseReceipt) Matches(command ReleaseCommand, payload []byte) bool {
 		r.Before == g.Before && r.After == g.After && ValidHash(r.Version) && r.ObjectID > 0 &&
 		(g.Action == StageDraft && r.RevisionID == 0 || g.Action != StageDraft && r.ObjectID == g.ObjectID && r.RevisionID > 0) &&
 		(command.Media == nil && r.Manifest == "" || command.Media != nil && r.Manifest == command.Media.Manifest) &&
+		r.SEOAdapter == command.Fields.SEOAdapter && r.SEOAdapterVersion == command.Fields.SEOAdapterVersion &&
+		sameSEOHead(r.SEOOriginalHead, command.SEOOriginalHead) &&
 		(r.PostProcessing == "" || r.PostProcessing == "complete" || r.PostProcessing == "pending" || r.PostProcessing == "hooks_uncertain")
 }
 
@@ -232,9 +269,13 @@ func (c Connector) SendRelease(ctx context.Context, command ReleaseCommand, raw 
 		MAC     string `json:"signature"`
 	}{g.ID, fence, start, end, digest, string(raw), signature(c.key, PublishContract, g.ID, g.Site, g.Remote, fence,
 		strconv.FormatInt(start, 10), strconv.FormatInt(end, 10), digest)})
-	managed := command.Contract == ManagedPublishContract
+	managed := command.Managed()
 	pathAllowed := !managed && ValidReleasePath(command.Path) || managed && ValidManagedReleasePath(g.ObjectType, command.Path)
 	if err != nil || g.Site != c.site || g.Revoked != nil || !pathAllowed || command.Fields.Hash() != g.After ||
+		(command.Contract == SEOPublishContract) != command.Fields.HasSEO() ||
+		command.Contract == SEOPublishContract && (!command.Fields.ValidSEO() ||
+			(g.Action == UpdateReleased || g.Action == RestoreRelease) != (command.SEOOriginalHead != nil)) ||
+		command.SEOOriginalHead != nil && (command.Contract != SEOPublishContract || !command.SEOOriginalHead.Valid()) ||
 		g.Admission != "" && (!ValidID(g.Admission) || g.Action != StageDraft && g.Action != PublishDraft) ||
 		managed != (g.PageAdmission != "") || managed && (!ValidID(g.PageAdmission) || !validManagedKind(g.ObjectType) ||
 		g.Admission != "" || g.Action != UpdateReleased && g.Action != RestoreRelease || command.Fields.FeaturedMedia == nil ||
@@ -256,14 +297,18 @@ func (c Connector) LookupRelease(ctx context.Context, id string) (ReleaseReceipt
 }
 
 func (c Connector) ReadReleaseObject(ctx context.Context, identity ReleaseIdentity, id int64, path string) (ReleaseObject, error) {
-	return c.readReleaseObject(ctx, identity, id, path, false)
+	return c.readReleaseObject(ctx, identity, id, path, false, false)
 }
 
 func (c Connector) ReadMediaReleaseObject(ctx context.Context, identity ReleaseIdentity, id int64, path string) (ReleaseObject, error) {
-	return c.readReleaseObject(ctx, identity, id, path, true)
+	return c.readReleaseObject(ctx, identity, id, path, true, false)
 }
 
-func (c Connector) readReleaseObject(ctx context.Context, identity ReleaseIdentity, id int64, path string, media bool) (ReleaseObject, error) {
+func (c Connector) ReadSEOReleaseObject(ctx context.Context, identity ReleaseIdentity, id int64, path string, media bool) (ReleaseObject, error) {
+	return c.readReleaseObject(ctx, identity, id, path, media, true)
+}
+
+func (c Connector) readReleaseObject(ctx context.Context, identity ReleaseIdentity, id int64, path string, media, seo bool) (ReleaseObject, error) {
 	var out ReleaseObject
 	if id <= 0 || !ValidReleasePath(path) {
 		return out, ErrInvalid
@@ -277,12 +322,18 @@ func (c Connector) readReleaseObject(ctx context.Context, identity ReleaseIdenti
 		mode = "read-media"
 		query.Set("media", "1")
 	}
-	query.Set("proof", signature(c.key, PublishContract, mode, nonce, until, identity.Site, identity.Remote, object, path))
+	contract := PublishContract
+	if seo {
+		contract = SEOPublishContract
+		query.Set("seo_metadata", "1")
+	}
+	query.Set("proof", signature(c.key, contract, mode, nonce, until, identity.Site, identity.Remote, object, path))
 	_, err := c.request(ctx, http.MethodGet, "/artexseo/v3/objects/"+object, query, nil, &out)
 	if err != nil {
 		return out, err
 	}
 	if out.ID != id || out.Author != identity.User || out.Kind != "post" || !ValidHash(out.Version) ||
+		seo != out.Fields.HasSEO() || seo && (!out.Fields.ValidSEO() || !identity.SupportsSEO(out.Fields.SEOAdapter, out.Fields.SEOAdapterVersion)) ||
 		media != (out.Fields.FeaturedMedia != nil) || media && *out.Fields.FeaturedMedia < 0 {
 		return out, ErrIdentity
 	}

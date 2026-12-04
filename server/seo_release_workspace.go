@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/wordpress"
 )
 
 func (s *Server) getReleaseWorkspace(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +43,24 @@ func (s *Server) saveReleasePolicy(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		respondAutonomous(w, tx, http.StatusOK, nil, err)
 		return
+	}
+	request.Settings.SEOAdapterVersion = ""
+	if request.Settings.Enabled && request.Settings.SEOAdapter != "" {
+		if request.Settings.SEOAdapter != wordpress.BridgeNativeSEO {
+			respondAutonomous(w, tx, http.StatusOK, nil, db.ErrSEOTaskInput)
+			return
+		}
+		c, err := tx.Connection("")
+		if err != nil || c.Status != "verified" || c.Origin != tx.Site.Origin {
+			respondAutonomous(w, tx, http.StatusOK, nil, db.ErrSEOReleaseAuthority)
+			return
+		}
+		_, id, err := s.releaseClient(r.Context(), c)
+		if err != nil || !id.SupportsSEO(request.Settings.SEOAdapter, id.SEOVersion) {
+			respondAutonomous(w, tx, http.StatusOK, nil, db.ErrSEOReleaseAuthority)
+			return
+		}
+		request.Settings.SEOAdapterVersion = id.SEOVersion
 	}
 	policy, err := tx.SaveReleasePolicy(owner, request)
 	respondAutonomous(w, tx, http.StatusOK, policy, err)

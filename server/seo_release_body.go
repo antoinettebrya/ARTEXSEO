@@ -44,7 +44,7 @@ func wpStructuredReleaseFields(ctx context.Context, run db.SEOContentRun, before
 func recaptureWPReleaseSource(ctx context.Context, tx *db.SEOReleaseTx, approval *db.SEOAutonomousApproval,
 	connection db.SEOBridgeConnection, object wordpress.ReleaseObject, client wordpress.Connector, existing *db.SEOReleaseExecution) error {
 	original := wpReleaseCapturedSource(object.Fields)
-	if original == nil || original.WordPressEditMode != db.SEOBodyPreserveSlots {
+	if original == nil || original.WordPressEditMode != db.SEOBodyPreserveSlots && original.WordPressSEOHash == "" {
 		return wordpress.ErrConflict
 	}
 	public, err := checkPublicWPReleaseSource(ctx, client, tx.Run(), object.Fields)
@@ -192,6 +192,7 @@ func wpReleaseCapturedSource(fields wordpress.ReleaseFields) *db.SEOOriginalCont
 		return nil
 	}
 	content.WordPressBodyHash = wordpress.Hash([]byte(fields.Content))
+	content.WordPressSEOHash = fields.SEOSourceHash()
 	content.WordPressEditMode = db.SEOBodyPlain
 	if layout.preserved {
 		content.WordPressEditMode = db.SEOBodyPreserveSlots

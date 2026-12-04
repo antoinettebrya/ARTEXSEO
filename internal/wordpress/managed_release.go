@@ -89,6 +89,14 @@ func (i ReleaseIdentity) managedProof() ([]string, bool) {
 // ReadManagedReleaseObject verifies the typed raw object via a signed Bridge
 // response and its identity, path, status, author and thumbnail through core REST.
 func (c Connector) ReadManagedReleaseObject(ctx context.Context, id ReleaseIdentity, kind string, objectID int64, path string) (ReleaseObject, error) {
+	return c.readManagedReleaseObject(ctx, id, kind, objectID, path, false)
+}
+
+func (c Connector) ReadSEOManagedReleaseObject(ctx context.Context, id ReleaseIdentity, kind string, objectID int64, path string) (ReleaseObject, error) {
+	return c.readManagedReleaseObject(ctx, id, kind, objectID, path, true)
+}
+
+func (c Connector) readManagedReleaseObject(ctx context.Context, id ReleaseIdentity, kind string, objectID int64, path string, seo bool) (ReleaseObject, error) {
 	var out ReleaseObject
 	if id.Site != c.site || id.Origin != c.origin || !ValidID(id.Remote) || !ValidHash(id.Revision) ||
 		objectID <= 0 || !ValidManagedReleasePath(kind, path) ||
@@ -98,8 +106,13 @@ func (c Connector) ReadManagedReleaseObject(ctx context.Context, id ReleaseIdent
 	object := strconv.FormatInt(objectID, 10)
 	nonce := uuid.NewString()
 	until := strconv.FormatInt(time.Now().Add(8*time.Second).UnixMilli(), 10)
-	query := url.Values{"challenge": {nonce}, "expires_ms": {until}, "kind": {kind}, "path": {path},
-		"proof": {signature(c.key, ManagedPublishContract, "read", nonce, until, id.Site, id.Remote, id.Revision, kind, object, path)}}
+	contract := ManagedPublishContract
+	query := url.Values{"challenge": {nonce}, "expires_ms": {until}, "kind": {kind}, "path": {path}}
+	if seo {
+		contract = SEOPublishContract
+		query.Set("seo_metadata", "1")
+	}
+	query.Set("proof", signature(c.key, contract, "read", nonce, until, id.Site, id.Remote, id.Revision, kind, object, path))
 	var response struct {
 		Payload string `json:"payload"`
 		Proof   string `json:"proof"`
@@ -107,9 +120,10 @@ func (c Connector) ReadManagedReleaseObject(ctx context.Context, id ReleaseIdent
 	if _, err := c.request(ctx, http.MethodGet, "/artexseo/v3/managed-objects/"+object, query, nil, &response); err != nil {
 		return out, err
 	}
-	expected := signature(c.key, ManagedPublishContract, "object", nonce, id.Site, id.Remote, id.Revision, Hash([]byte(response.Payload)))
+	expected := signature(c.key, contract, "object", nonce, id.Site, id.Remote, id.Revision, Hash([]byte(response.Payload)))
 	if !hmac.Equal([]byte(expected), []byte(response.Proof)) || json.Unmarshal([]byte(response.Payload), &out) != nil ||
 		out.ID != objectID || out.Kind != kind || out.Author < 0 || out.Fields.Status != "publish" || !ValidHash(out.Version) ||
+		seo != out.Fields.HasSEO() || seo && (!out.Fields.ValidSEO() || !id.SupportsSEO(out.Fields.SEOAdapter, out.Fields.SEOAdapterVersion)) ||
 		out.Fields.FeaturedMedia == nil || *out.Fields.FeaturedMedia < 0 || !c.MatchesPath(out.URL, path) {
 		return ReleaseObject{}, ErrIdentity
 	}

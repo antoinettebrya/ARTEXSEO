@@ -14,6 +14,10 @@ import (
 )
 
 type PublicPage struct {
+	SEOHead           *SEOHead `json:"seo_head,omitempty"`
+	SchemaCount       int      `json:"schema_count,omitempty"`
+	head              SEOHead
+	schemaCount       int
 	URL               string    `json:"final_url"`
 	Status            int       `json:"http_status"`
 	Title             string    `json:"title"`
@@ -127,6 +131,21 @@ func (c Connector) releaseHTML(doc *html.Node, base *url.URL, p *PublicPage) {
 			}
 			if releasePostBodyTemplate(node) != "" {
 				content = append(content, node)
+			}
+			if node.Parent != nil && node.Parent.Data == "head" {
+				switch node.Data {
+				case "title":
+					p.head.TitleCount++
+					p.head.Title = normalizedSEOHeadValue(releaseNodeText(node))
+				case "meta":
+					if strings.EqualFold(releaseAttr(node, "name"), "description") {
+						p.head.DescriptionCount++
+						p.head.Description = normalizedSEOHeadValue(releaseAttr(node, "content"))
+					}
+				}
+			}
+			if node.Data == "script" && strings.EqualFold(releaseAttr(node, "type"), "application/ld+json") {
+				p.schemaCount++
 			}
 			switch node.Data {
 			case "html":

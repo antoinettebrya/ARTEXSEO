@@ -124,6 +124,68 @@ WHERE (site_id,operation_id,event)=($1,$2,'reserved') ON CONFLICT DO NOTHING`,
 	return true, nil
 }
 
+// StableSEOPublicMismatch uses the former attempts of this exact release
+// stage. Dispatch or connectivity retries cannot establish a stable mismatch.
+func (x *SEOReleaseTx) StableSEOPublicMismatch(stage SEOClaimedWorkflowStage, current SEOReleaseSummary) (bool, error) {
+	if stage.Revision < 3 || current.Task != x.run.TaskID || !eligibleSEOPublicMismatch(current) {
+		return false, nil
+	}
+	rows, err := x.q.QueryContext(x.ctx, `SELECT output_snapshot FROM seo.task_stages
+WHERE (site_id,seo_task_id,shared_task_id,stage_key,graph_revision,stage_type)=($1,$2,$3,$4,$5,$6)
+AND revision IN ($7,$8) AND NOT current_attempt AND completed_at IS NOT NULL
+ORDER BY revision DESC`, x.Site.ID, x.run.TaskID, stage.SharedTaskID, stage.Key, stage.Generation, SEOReleaseStage,
+		stage.Revision-1, stage.Revision-2)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	var previous []SEOWorkflowOutput
+	for rows.Next() {
+		var raw []byte
+		var out SEOWorkflowOutput
+		if err := rows.Scan(&raw); err != nil {
+			return false, err
+		}
+		if len(raw) == 0 {
+			return false, nil
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return false, err
+		}
+		previous = append(previous, out)
+	}
+	return stableSEOPublicMismatch(current, previous), rows.Err()
+}
+
+func eligibleSEOPublicMismatch(record SEOReleaseSummary) bool {
+	return record.Status == "readback_pending" && record.Reason == "public_seo_mismatch" &&
+		record.Receipt != nil && record.Receipt.Action == wordpress.UpdateReleased && record.Receipt.Contract == wordpress.SEOPublishContract &&
+		record.Receipt.ID == record.ID && record.Observed != nil && record.Observed.Hash == record.Receipt.After &&
+		record.Observed.Version == record.Receipt.Version && record.Public != nil && record.Public.SEOHead != nil &&
+		record.Public.Status == 200 && record.Public.BodyStatus == "matched" && !record.Public.ObservedAt.IsZero()
+}
+
+func stableSEOPublicMismatch(current SEOReleaseSummary, previous []SEOWorkflowOutput) bool {
+	if len(previous) != 2 || !eligibleSEOPublicMismatch(current) {
+		return false
+	}
+	last := current.Public.ObservedAt
+	for _, output := range previous {
+		var prior SEOReleaseSummary
+		if output.Error != "wordpress_readback_pending" || !output.Retry ||
+			json.Unmarshal(output.Result, &prior) != nil || !eligibleSEOPublicMismatch(prior) ||
+			prior.ID != current.ID || prior.Task != current.Task || prior.Path != current.Path ||
+			prior.Receipt.PayloadHash != current.Receipt.PayloadHash || prior.Receipt.Version != current.Receipt.Version ||
+			prior.Observed.Hash != current.Observed.Hash || prior.Observed.Version != current.Observed.Version ||
+			prior.Public.URL != current.Public.URL || *prior.Public.SEOHead != *current.Public.SEOHead ||
+			!prior.Public.ObservedAt.Before(last) {
+			return false
+		}
+		last = prior.Public.ObservedAt
+	}
+	return current.Public.ObservedAt.Sub(last) >= 20*time.Second
+}
+
 func (x *SEOReleaseTx) restoreHold(parent string) (bool, error) {
 	var held bool
 	err := x.q.QueryRowContext(x.ctx, `SELECT EXISTS (

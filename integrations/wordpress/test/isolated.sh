@@ -4,6 +4,10 @@ cd "$(git rev-parse --show-toplevel)"
 fixture_mode="${ARTEX_WP_FIXTURE_MODE:-}"
 case "$fixture_mode" in
   "") ;;
+  rc1)
+    export ARTEX_WP_FIXTURE_REQUIRED=1 ARTEX_TEST_REQUIRE_POSTGRES=1
+    : "${ARTEX_PG_DSN:?A disposable PostgreSQL DSN is required}"
+    ;;
   classic-batches|large-template)
     export ARTEX_WP_FIXTURE_REQUIRE_BROWSER=1 ARTEX_TEST_REQUIRE_POSTGRES=1
     : "${ARTEX_PG_DSN:?A disposable PostgreSQL DSN is required}"
@@ -121,8 +125,18 @@ wp core install --url="https://$host" --title="ARTEXSEO isolated WordPress" \
 id="$(wp user create fixture-pilot fixture-pilot@example.test --role=contributor --porcelain)"
 test "$id" = 2
 wp user add-cap "$id" upload_files
-docker cp integrations/wordpress/artexseo-bridge "$prefix-wp:/var/www/html/wp-content/plugins/"
+bridge_zip="${ARTEX_WP_FIXTURE_BRIDGE_ZIP:-}"
+if [ -n "$bridge_zip" ]; then
+  test -f "$bridge_zip"
+  bridge_fixture_zip='/var/www/html/wp-content/artexseo-bridge-fixture.zip'
+  docker cp "$bridge_zip" "$prefix-wp:$bridge_fixture_zip"
+  check RC1_Install_Bridge_Artifact wp plugin install "$bridge_fixture_zip"
+  docker exec "$prefix-wp" rm "$bridge_fixture_zip"
+else
+  docker cp integrations/wordpress/artexseo-bridge "$prefix-wp:/var/www/html/wp-content/plugins/"
+fi
 check PHP_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/artexseo-bridge.php
+check PHP_seo_metadata_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-seo-metadata.php
 check PHP_release_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release.php
 check PHP_create_routes_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-create-routes.php
 check PHP_managed_routes_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-managed.php
@@ -205,7 +219,39 @@ prepare_block_template_preview() {
   wp cap add artexseo-release artexseo_discover_templates artexseo_deploy_block_templates
 }
 
+install_release_test_plugin() {
+  local package="$1" digest="$2"
+  local zip="$fixture/$package.zip" remote="/var/www/html/wp-content/$package.zip"
+  curl --fail --silent --show-error --location --retry 3 --retry-all-errors --max-time 40 \
+    "https://downloads.wordpress.org/plugin/$package.zip" --output "$zip" || return
+  test "$(openssl dgst -sha256 -r "$zip" | cut -d ' ' -f1)" = "$digest" || return 1
+  docker cp "$zip" "$prefix-wp:$remote" || return
+  wp plugin install "$remote" --activate || return
+  docker exec "$prefix-wp" rm "$remote"
+}
+prepare_release_plugins() {
+  docker run -d --name "$prefix-redis" --network "$prefix" "$redis_image" >/dev/null
+  for _ in {1..10}; do
+    if docker exec "$prefix-redis" redis-cli ping > /dev/null 2>&1; then break; fi
+    sleep 1
+  done
+  docker exec "$prefix-redis" redis-cli ping
+  check Yoast_plugin install_release_test_plugin wordpress-seo.28.9 1f1af9d3dff70288b37e6edc04e27cff4979b258f62960c0b91c092614bf2301
+  check Redis_Object_Cache_plugin install_release_test_plugin redis-cache.3.0.2 89dc9553b5014d2f752b8cc6d945a5117974eb92225f6cfe15618b7f275ec31f
+  check Enable_persistent_object_cache wp redis enable
+  check Verify_persistent_object_cache wp eval 'if (!wp_using_ext_object_cache()) { WP_CLI::error("Missing cache drop-in"); }
+  if (!wp_cache_set("persistent", "fixture", "artex-r601")) { WP_CLI::error("Redis write failed"); }'
+  check Read_persistent_object_cache wp eval 'if (wp_cache_get("persistent", "artex-r601") !== "fixture") { WP_CLI::error("Redis cache did not survive a request"); }'
+}
+
 case "$fixture_mode" in
+  rc1)
+    prepare_release_plugins
+    prepare_release_fixture
+    # shellcheck source=integrations/wordpress/test/seo-metadata.sh
+    source integrations/wordpress/test/seo-metadata.sh
+    exit
+    ;;
   classic-batches)
     prepare_release_fixture
     source integrations/wordpress/test/theme-artifact-fixture.sh
@@ -227,7 +273,7 @@ verify_legacy_rest
 export ARTEX_WP_FIXTURE_COMMAND="$fixture/command.json"
 export ARTEX_WP_FIXTURE_REQUIRED=1
 export ARTEX_TEST_REQUIRE_POSTGRES=1
-if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(ThemeArtifactLifecycle|NativeBlockSharedRuntime|TemplateResponsivePublicProof|Template(Directory|Batch|LargeBatch)Runtime|R504|R603(Media|ImageWorkflow)|R604(CreateRoutes|TopicWorkflow|Managed(Bridge|Workflow)|TemplateSources|ElementorDeployment))$' > "$fixture/go-tests.json"; then
+if go test -json -race -p 1 -count=1 ./db ./internal/wordpress ./server -run '^TestWordPress' -skip '^TestWordPress(ThemeArtifactLifecycle|NativeBlockSharedRuntime|TemplateResponsivePublicProof|Template(Directory|Batch|LargeBatch)Runtime|RC1SEO|R504|R603(Media|ImageWorkflow)|R604(CreateRoutes|TopicWorkflow|Managed(Bridge|Workflow)|TemplateSources|ElementorDeployment))$' > "$fixture/go-tests.json"; then
   go_result=0
 else
   go_result=$?
@@ -238,28 +284,7 @@ check V2_Schema python3 integrations/wordpress/test/schema.py --schema v2
 check V2_generated_request python3 integrations/wordpress/test/schema.py --schema v2 "$ARTEX_WP_FIXTURE_COMMAND"
 
 # V3 uses a separate dedicated fixture account after the historical contract run.
-install_release_test_plugin() {
-  local package="$1" digest="$2"
-  local zip="$fixture/$package.zip" remote="/var/www/html/wp-content/$package.zip"
-  curl --fail --silent --show-error --location --retry 3 --retry-all-errors --max-time 40 \
-    "https://downloads.wordpress.org/plugin/$package.zip" --output "$zip" || return
-  test "$(openssl dgst -sha256 -r "$zip" | cut -d ' ' -f1)" = "$digest" || return 1
-  docker cp "$zip" "$prefix-wp:$remote" || return
-  wp plugin install "$remote" --activate || return
-  docker exec "$prefix-wp" rm "$remote"
-}
-docker run -d --name "$prefix-redis" --network "$prefix" "$redis_image" >/dev/null
-for _ in {1..10}; do
-  if docker exec "$prefix-redis" redis-cli ping > /dev/null 2>&1; then break; fi
-  sleep 1
-done
-docker exec "$prefix-redis" redis-cli ping
-check Yoast_plugin install_release_test_plugin wordpress-seo.28.9 1f1af9d3dff70288b37e6edc04e27cff4979b258f62960c0b91c092614bf2301
-check Redis_Object_Cache_plugin install_release_test_plugin redis-cache.3.0.2 89dc9553b5014d2f752b8cc6d945a5117974eb92225f6cfe15618b7f275ec31f
-check Enable_persistent_object_cache wp redis enable
-check Verify_persistent_object_cache wp eval 'if (!wp_using_ext_object_cache()) { WP_CLI::error("Missing cache drop-in"); }
-if (!wp_cache_set("persistent", "fixture", "artex-r601")) { WP_CLI::error("Redis write failed"); }'
-check Read_persistent_object_cache wp eval 'if (wp_cache_get("persistent", "artex-r601") !== "fixture") { WP_CLI::error("Redis cache did not survive a request"); }'
+prepare_release_plugins
 docker exec "$prefix-wp" mkdir -p /var/www/html/wp-content/mu-plugins
 docker cp integrations/wordpress/test/release-observer.php "$prefix-wp:/var/www/html/wp-content/mu-plugins/"
 check PHP_release_observer_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/mu-plugins/release-observer.php
@@ -278,6 +303,8 @@ if (!in_array("de_DE", get_available_languages(), true)) { WP_CLI::error("Missin
 }
 check German_core_translations install_german_core_translations
 prepare_release_fixture
+# shellcheck source=integrations/wordpress/test/seo-metadata.sh
+source integrations/wordpress/test/seo-metadata.sh
 set_bridge_config "define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');
 define('ARTEXSEO_PILOT_USER_ID', $release_user);
 define('ARTEXSEO_BRIDGE_RELEASE_ENABLED', true);

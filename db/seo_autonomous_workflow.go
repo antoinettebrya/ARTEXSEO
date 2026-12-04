@@ -21,6 +21,8 @@ type SEOEditorialSource struct {
 }
 
 type SEOEditorialInput struct {
+	SEOAdapter             string               `json:"seo_adapter,omitempty"`
+	SEOAdapterVersion      string               `json:"seo_adapter_version,omitempty"`
 	Mode                   string               `json:"mode"`
 	TargetURL              string               `json:"target_url"`
 	TargetPath             string               `json:"target_path"`
@@ -66,6 +68,10 @@ type SEOArticleImage struct {
 	Alt     string `json:"alt"`
 }
 type SEOArticleDraft struct {
+	SEOAdapter        string                `json:"seo_adapter,omitempty"`
+	SEOAdapterVersion string                `json:"seo_adapter_version,omitempty"`
+	SEOTitle          string                `json:"seo_title,omitempty"`
+	MetaDescription   string                `json:"meta_description,omitempty"`
 	Brief             string                `json:"brief"`
 	Title             string                `json:"title"`
 	Description       string                `json:"description"`
@@ -201,6 +207,9 @@ func insertSEOContentStage(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow,
 		}
 		spec.ContractVersion = SEOManagedEditorialContract
 	}
+	if adapter, _ := w.content.SEOFieldsCapability(); adapter != "" {
+		spec.ContractVersion = seoMetadataEditorialVersion(spec.ContractVersion)
+	}
 	return insertSEOWorkflowStage(ctx, tx, w.site, w.task, w.shared, w.exploration, 0, kind, w.generation, 1, spec, model)
 }
 
@@ -234,7 +243,11 @@ func (d *DB) BuildSEOEditorialInput(ctx context.Context, stage SEOClaimedWorkflo
 	input := &SEOEditorialInput{Mode: run.Mode, TargetURL: run.TargetURL, TargetPath: run.TargetPath, Language: run.Language,
 		Market: run.Market, ProposalRevision: rev, SourcePageVersion: run.PageVersion, Original: run.Original,
 		PreserveWordPressSlots: run.Original.KeepsWordPressSlots()}
-	if stage.Definition.ContractVersion == SEOManagedEditorialContract {
+	input.SEOAdapter, input.SEOAdapterVersion = run.SEOFieldsCapability()
+	if SEOEditorialHasMetadata(stage.Definition.ContractVersion) != (input.SEOAdapter != "") {
+		return nil, ErrSEOAutonomousConflict
+	}
+	if SEOEditorialBase(stage.Definition.ContractVersion) == SEOManagedEditorialContract {
 		if run.PageUpdate == nil || !run.Original.UsesManagedWordPressBody() {
 			return nil, ErrSEOContentSource
 		}
@@ -245,7 +258,7 @@ func (d *DB) BuildSEOEditorialInput(ctx context.Context, stage SEOClaimedWorkflo
 			input.ManagedMissingTargets = run.PageUpdate.MissingTargets
 		}
 	}
-	if stage.Definition.ContractVersion == SEOImageEditorialContract {
+	if SEOEditorialBase(stage.Definition.ContractVersion) == SEOImageEditorialContract {
 		if run.ImageCount == nil || run.ReleasePolicy == nil || run.ReleasePolicy.Images == nil {
 			return nil, ErrSEOAutonomousConflict
 		}
@@ -501,17 +514,22 @@ func sealSEOEditorialOutput(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow
 		!sameSEOOriginalContent(input.Original, w.content.Original) {
 		return nil, ErrSEOAutonomousConflict
 	}
-	if stage.Definition.ContractVersion == SEOImageEditorialContract &&
+	adapter, revision := w.content.SEOFieldsCapability()
+	if input.SEOAdapter != adapter || input.SEOAdapterVersion != revision ||
+		SEOEditorialHasMetadata(stage.Definition.ContractVersion) != (adapter != "") {
+		return nil, ErrSEOAutonomousConflict
+	}
+	if SEOEditorialBase(stage.Definition.ContractVersion) == SEOImageEditorialContract &&
 		(input.ImageCount == nil || w.content.ImageCount == nil || *input.ImageCount != *w.content.ImageCount ||
 			input.ImagePolicy == nil || w.content.ReleasePolicy == nil || w.content.ReleasePolicy.Images == nil ||
 			*input.ImagePolicy != *w.content.ReleasePolicy.Images) {
 		return nil, ErrSEOAutonomousConflict
 	}
-	if stage.Definition.ContractVersion == SEOManagedEditorialContract &&
+	if SEOEditorialBase(stage.Definition.ContractVersion) == SEOManagedEditorialContract &&
 		(w.content.PageUpdate == nil || !slices.Equal(input.ManagedFields, w.content.PageUpdate.Fields)) {
 		return nil, ErrSEOAutonomousConflict
 	}
-	if stage.Definition.ContractVersion == SEOManagedEditorialContract && w.content.Original.ManagedBody.Repair &&
+	if SEOEditorialBase(stage.Definition.ContractVersion) == SEOManagedEditorialContract && w.content.Original.ManagedBody.Repair &&
 		(!slices.Equal(input.ManagedLinkTargets, modelSEOPageLinks(w.content.PageUpdate.LinkTargets)) || !slices.Equal(input.ManagedProblems, w.content.PageUpdate.Reasons) ||
 			!slices.Equal(input.ManagedMissingTargets, w.content.PageUpdate.MissingTargets)) {
 		return nil, ErrSEOAutonomousConflict
@@ -534,7 +552,10 @@ func sealSEOEditorialOutput(ctx context.Context, tx *sql.Tx, w lockedSEOWorkflow
 		if err := json.Unmarshal(raw, &draft); err != nil {
 			return nil, err
 		}
-		if stage.Definition.ContractVersion == SEOManagedEditorialContract &&
+		if !draft.validSEOMetadata(adapter, revision) {
+			return nil, ErrSEOAutonomousConflict
+		}
+		if SEOEditorialBase(stage.Definition.ContractVersion) == SEOManagedEditorialContract &&
 			!validManagedEditorialUpdate(draft, input.Original, input.ManagedFields) {
 			return nil, ErrSEOAutonomousConflict
 		}

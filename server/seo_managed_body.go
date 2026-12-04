@@ -152,7 +152,7 @@ func wpManagedCapturedSourceVersion(fields wordpress.ReleaseFields, repair bool)
 	if err != nil {
 		return nil
 	}
-	content := &db.SEOOriginalContent{Title: fields.Title, WordPressEditMode: db.SEOBodyManagedBlocks,
+	content := &db.SEOOriginalContent{Title: fields.Title, WordPressSEOHash: fields.SEOSourceHash(), WordPressEditMode: db.SEOBodyManagedBlocks,
 		WordPressBodyHash: body.SourceHash, ManagedBody: &body}
 	for _, slot := range body.Slots {
 		switch slot.Kind {
@@ -203,7 +203,7 @@ func wpManagedReleaseFields(ctx context.Context, run db.SEOContentRun, before wo
 	if !validManagedWordPressTitle(draft.Title) {
 		return fields, wordpress.ErrUnsupported
 	}
-	if draft.Title == fields.Title && content == fields.Content {
+	if draft.Title == fields.Title && content == fields.Content && fields.Equal(draft.ApplySEOMetadata(fields)) {
 		return fields, errWPReleaseUnchanged
 	}
 	page, err := client.ProbeReleasedPage(ctx, run.TargetPath, false)
@@ -265,7 +265,13 @@ func verifyManagedLinkTargets(ctx context.Context, tx *db.SEOReleaseTx, client w
 
 func wpReadReleaseCommandObject(ctx context.Context, client wordpress.Connector, identity wordpress.ReleaseIdentity,
 	objectID int64, command wordpress.ReleaseCommand) (wordpress.ReleaseObject, error) {
-	if command.Contract == wordpress.ManagedPublishContract {
+	if command.Contract == wordpress.SEOPublishContract {
+		if command.Managed() {
+			return client.ReadSEOManagedReleaseObject(ctx, identity, command.Grant.ObjectType, objectID, command.Path)
+		}
+		return client.ReadSEOReleaseObject(ctx, identity, objectID, command.Path, command.Media != nil)
+	}
+	if command.Managed() {
 		return client.ReadManagedReleaseObject(ctx, identity, command.Grant.ObjectType, objectID, command.Path)
 	}
 	return wpReadPublishedContract(ctx, client, identity, objectID, command.Path, command.Media != nil)
@@ -282,7 +288,7 @@ func refreshManagedReleaseSource(tx *db.SEOReleaseTx, reason string) error {
 }
 
 func verifyReleasedCommandBody(page *wordpress.PublicPage, command wordpress.ReleaseCommand, content string) {
-	if command.Contract == wordpress.ManagedPublishContract {
+	if command.Managed() {
 		if command.Body != nil && command.Body.Contract == wordpress.ManagedBodyRepairContract {
 			page.VerifyManagedRepairBody(content)
 		} else {

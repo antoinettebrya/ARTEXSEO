@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -303,7 +304,8 @@ func (f *seoImageWorkflowTest) textProvider(ref db.SEOProfileRef, profile *db.LL
 			if editorial == nil || len(editorial.Sources) == 0 {
 				return llm.Message{}, "", llm.Usage{}, fmt.Errorf("missing frozen editorial input for %q", role)
 			}
-			usesImages := input.Definition.ContractVersion == db.SEOImageEditorialContract
+			usesImages := db.SEOEditorialBase(input.Definition.ContractVersion) == db.SEOImageEditorialContract
+			usesSEO := db.SEOEditorialHasMetadata(input.Definition.ContractVersion)
 			if usesImages && (editorial.ImageCount == nil || *editorial.ImageCount < 1 ||
 				editorial.ImagePolicy == nil || editorial.ImagePolicy.MaxAssets != 3) {
 				return llm.Message{}, "", llm.Usage{}, fmt.Errorf("missing frozen image policy for %q", role)
@@ -314,6 +316,9 @@ func (f *seoImageWorkflowTest) textProvider(ref db.SEOProfileRef, profile *db.LL
 					return llm.Message{}, "", llm.Usage{}, fmt.Errorf("content-writing skill did not reach the writer")
 				}
 				draft := editorialTestDraft(*editorial, false)
+				if usesSEO {
+					draft.SEOTitle, draft.MetaDescription = "独立搜索标题", "按已核验资料编写的搜索说明"
+				}
 				output = draft
 				if usesImages {
 					output = json.RawMessage(imageEditorialWire(f.t, imageEditorialFixture(draft, *editorial.ImageCount)))
@@ -321,6 +326,11 @@ func (f *seoImageWorkflowTest) textProvider(ref db.SEOProfileRef, profile *db.LL
 			case db.SEOReviewerRole, db.SEOFinalQARole:
 				if editorial.Prior == nil || !strings.Contains(input.Skills["seo-quality-assurance"], seoimage.BodyVersion) {
 					return llm.Message{}, "", llm.Usage{}, fmt.Errorf("the independent reviewer input was incomplete")
+				}
+				if usesSEO && (editorial.Prior.Draft.SEOAdapter != editorial.SEOAdapter ||
+					editorial.Prior.Draft.SEOAdapterVersion != editorial.SEOAdapterVersion ||
+					editorial.Prior.Draft.SEOTitle != "独立搜索标题" || editorial.Prior.Draft.MetaDescription != "按已核验资料编写的搜索说明") {
+					return llm.Message{}, "", llm.Usage{}, errors.New("SEO metadata and adapter did not reach independent QA")
 				}
 				output = editorialTestReview(editorial.Prior.Draft, false)
 			}

@@ -341,6 +341,9 @@ func wordpressPageContent(content *SEOOriginalContent) map[string]any {
 		"wordpress_body_sha256": content.WordPressBodyHash, "wordpress_edit_mode": content.WordPressEditMode,
 		"protected_blocks": content.ProtectedBlocks,
 		"metadata":         map[string]string{"title": content.Title, "description": content.Description}}
+	if content.WordPressSEOHash != "" {
+		projection["wordpress_seo_sha256"] = content.WordPressSEOHash
+	}
 	if content.ManagedBody != nil {
 		projection["managed_body"] = content.ManagedBody
 	}

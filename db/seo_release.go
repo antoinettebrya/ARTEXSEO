@@ -99,6 +99,9 @@ func (x *SEOReleaseTx) ReleaseCapability(action string, identity wordpress.Relea
 		return false
 	}
 	run := x.run
+	if adapter, revision := run.SEOFieldsCapability(); adapter != "" && !identity.SupportsSEO(adapter, revision) {
+		return false
+	}
 	if run.PageUpdate != nil {
 		return identity.AllowsManagedUpdate(run.PageUpdate.Kind, run.TargetPath, false, false)
 	}
@@ -293,7 +296,8 @@ func (x *SEOReleaseTx) validUpdateSource(proof *wordpress.ReleaseBody) bool {
 }
 
 func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.ReleaseIdentity, a *SEOAutonomousApproval,
-	action string, before wordpress.ReleaseObject, after wordpress.ReleaseFields, parent string, proof *wordpress.ReleaseBody, media *wordpress.ReleaseMedia) (*SEOReleaseExecution, error) {
+	action string, before wordpress.ReleaseObject, after wordpress.ReleaseFields, parent string, proof *wordpress.ReleaseBody,
+	media *wordpress.ReleaseMedia, article *SEOArticleVersion, originalHead *wordpress.SEOHead) (*SEOReleaseExecution, error) {
 	run, policy := x.run, x.run.ReleasePolicy
 	if err := x.releaseTargetAuthority(action); err != nil {
 		return nil, err
@@ -301,6 +305,9 @@ func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.
 	if a.SiteID != run.SiteID || a.TaskID != run.TaskID || c.Site != run.SiteID ||
 		c.Remote != identity.Remote || c.Status != "verified" || !x.ReleaseCapability(action, identity) {
 		return nil, ErrSEOReleaseAuthority
+	}
+	if err := x.checkSEOMetadataRelease(a, article, action, parent, after, originalHead); err != nil {
+		return nil, err
 	}
 	managed := run.PageUpdate
 	if managed != nil {
@@ -313,7 +320,7 @@ func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.
 			action == wordpress.UpdateReleased && before.Version != managed.Version ||
 			before.Fields.Status != "publish" || after.Status != "publish" || before.Fields.FeaturedMedia == nil ||
 			after.FeaturedMedia == nil || *after.FeaturedMedia != *before.Fields.FeaturedMedia ||
-			!changedTitle && !changedBody || changedTitle && !slices.Contains(managed.Fields, "title") ||
+			!changedTitle && !changedBody && before.Fields.Equal(after) || changedTitle && !slices.Contains(managed.Fields, "title") ||
 			changedBody && !slices.Contains(managed.Fields, "body") ||
 			!identity.AllowsManagedUpdate(managed.Kind, run.TargetPath, changedTitle, changedBody) {
 			return nil, ErrSEOReleaseAuthority
@@ -353,6 +360,9 @@ func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.
 		}
 		beforeHash = wordpress.FieldsHash(nil)
 	}
+	if after.HasSEO() {
+		contract = wordpress.SEOPublishContract
+	}
 	id := uuid.NewSHA1(uuid.NameSpaceOID, []byte("artexseo-release/"+run.SiteID+"/"+run.TaskID+"/"+a.ID+"/"+action)).String()
 	grant := wordpress.Grant{ID: id, Contract: grantContract, Approval: a.ID, ApprovalVersion: a.Version,
 		Site: run.SiteID, Task: run.TaskID, Admission: run.TopicAdmission, Proposal: a.ProposalID, ProposalRevision: a.ProposalRevision,
@@ -366,7 +376,7 @@ func (x *SEOReleaseTx) ReserveRelease(c SEOBridgeConnection, identity wordpress.
 	if !grant.Expires.After(now.Add(8 * time.Second)) {
 		return nil, ErrSEOReleaseAuthority
 	}
-	command := wordpress.ReleaseCommand{Contract: contract, Grant: grant, Path: run.TargetPath, Fields: after, Parent: parent, Body: proof, Media: media}
+	command := wordpress.ReleaseCommand{Contract: contract, Grant: grant, Path: run.TargetPath, Fields: after, Parent: parent, Body: proof, Media: media, SEOOriginalHead: originalHead}
 	body, err := json.Marshal(command)
 	if err != nil {
 		return nil, err
@@ -488,14 +498,20 @@ func (x *SEOReleaseTx) AuthorizeReleaseDispatch(op *SEOReleaseExecution) (SEOBri
 	}
 	if managed == nil && g.PageAdmission != "" || managed != nil &&
 		(g.PageAdmission != managed.ID || g.ObjectType != managed.Kind || g.ObjectID != managed.ObjectID ||
-			op.Command.Contract != wordpress.ManagedPublishContract) {
+			!op.Command.Managed()) {
 		return c, ErrSEOReleaseAuthority
 	}
 	if g.Action == wordpress.UpdateReleased && !x.validUpdateSource(op.Command.Body) {
 		return c, ErrSEOReleaseAuthority
 	}
-	a, _, err := x.ReleaseAuthority(g.Action)
+	a, article, err := x.ReleaseAuthority(g.Action)
 	if err != nil {
+		return c, err
+	}
+	if (op.Command.Contract == wordpress.SEOPublishContract) != op.Command.Fields.HasSEO() {
+		return c, ErrSEOReleaseAuthority
+	}
+	if err := x.checkSEOMetadataRelease(a, article, g.Action, op.Command.Parent, op.Command.Fields, op.Command.SEOOriginalHead); err != nil {
 		return c, err
 	}
 	if g.Approval != a.ID || g.ApprovalVersion != a.Version || g.Proposal != a.ProposalID ||

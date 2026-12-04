@@ -1,0 +1,547 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WordPressPublish@4 with Bridge native SEO fields",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "grant",
+    "path",
+    "fields"
+  ],
+  "properties": {
+    "contract_version": {
+      "const": "WordPressPublish@4"
+    },
+    "grant": {
+      "$ref": "#/$defs/grant"
+    },
+    "path": {
+      "type": "string",
+      "maxLength": 161,
+      "pattern": "^/(?:[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?:/[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?)*/?)?(?![\\s\\S])"
+    },
+    "fields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "title",
+        "content",
+        "status",
+        "seo_adapter",
+        "seo_adapter_version"
+      ],
+      "properties": {
+        "title": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120000
+        },
+        "status": {
+          "enum": [
+            "draft",
+            "publish"
+          ]
+        },
+        "featured_media": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "seo_adapter": {
+          "const": "bridge_native"
+        },
+        "seo_adapter_version": {
+          "$ref": "#/$defs/hash"
+        },
+        "seo_title": {
+          "type": "string",
+          "maxLength": 140,
+          "pattern": "^[^<>\\u0000-\\u001f\\u007f]*$"
+        },
+        "meta_description": {
+          "type": "string",
+          "maxLength": 260,
+          "pattern": "^[^<>\\u0000-\\u001f\\u007f]*$"
+        }
+      }
+    },
+    "body": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract_version",
+        "source_content_sha256"
+      ],
+      "properties": {
+        "contract_version": {
+          "enum": [
+            "WordPressBody@1",
+            "WordPressBody@2",
+            "WordPressBody@3",
+            "WordPressBody@4"
+          ]
+        },
+        "source_content_sha256": {
+          "$ref": "#/$defs/hash"
+        }
+      }
+    },
+    "media": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "manifest_sha256",
+        "media_operation_ids"
+      ],
+      "properties": {
+        "manifest_sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "media_operation_ids": {
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/uuid"
+          }
+        }
+      }
+    },
+    "parent_operation_id": {
+      "$ref": "#/$defs/uuid"
+    },
+    "seo_original_head": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "title_count",
+        "title",
+        "description_count",
+        "description"
+      ],
+      "properties": {
+        "title_count": {
+          "const": 1
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "description_count": {
+          "enum": [
+            0,
+            1
+          ]
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 512
+        }
+      },
+      "if": {
+        "properties": {
+          "description_count": {
+            "const": 0
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "description": {
+            "const": ""
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "grant": {
+      "type": "object",
+      "additionalProperties": false,
+      "if": {
+        "required": [
+          "topic_admission_id"
+        ]
+      },
+      "then": {
+        "properties": {
+          "allowed_action": {
+            "enum": [
+              "create_reviewed_draft",
+              "publish_owned_draft"
+            ]
+          }
+        }
+      },
+      "required": [
+        "release_id",
+        "contract_version",
+        "approval_id",
+        "approval_version",
+        "site_id",
+        "task_id",
+        "proposal_id",
+        "proposal_revision",
+        "policy_id",
+        "policy_revision",
+        "content_hash",
+        "source_hash",
+        "qa_hash",
+        "remote_site_identity",
+        "connection_id",
+        "connection_revision",
+        "capability_version",
+        "remote_object_type",
+        "remote_object_id",
+        "remote_object_revision",
+        "expected_before_hash",
+        "expected_after_hash",
+        "allowed_action",
+        "idempotency_key",
+        "issued_at",
+        "expires_at",
+        "revoked_at"
+      ],
+      "properties": {
+        "release_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "contract_version": {
+          "enum": [
+            "AutonomousRelease@1",
+            "AutonomousDraftPermit@1"
+          ]
+        },
+        "approval_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "approval_version": {
+          "const": 1
+        },
+        "site_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "task_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "topic_admission_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "proposal_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "proposal_revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "policy_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "policy_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "content_hash": {
+          "$ref": "#/$defs/hash"
+        },
+        "source_hash": {
+          "$ref": "#/$defs/hash"
+        },
+        "qa_hash": {
+          "$ref": "#/$defs/hash"
+        },
+        "remote_site_identity": {
+          "$ref": "#/$defs/uuid"
+        },
+        "connection_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "connection_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "capability_version": {
+          "$ref": "#/$defs/hash"
+        },
+        "remote_object_type": {
+          "enum": [
+            "post",
+            "page"
+          ]
+        },
+        "remote_object_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "remote_object_revision": {
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "$ref": "#/$defs/hash"
+            }
+          ]
+        },
+        "expected_before_hash": {
+          "$ref": "#/$defs/hash"
+        },
+        "expected_after_hash": {
+          "$ref": "#/$defs/hash"
+        },
+        "allowed_action": {
+          "enum": [
+            "create_reviewed_draft",
+            "publish_owned_draft",
+            "update_published_post",
+            "restore_release_update"
+          ]
+        },
+        "idempotency_key": {
+          "$ref": "#/$defs/hash"
+        },
+        "issued_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "revoked_at": {
+          "type": "null"
+        },
+        "page_update_admission_id": {
+          "$ref": "#/$defs/uuid"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "grant": {
+            "properties": {
+              "allowed_action": {
+                "enum": [
+                  "update_published_post",
+                  "restore_release_update"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "seo_original_head"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "seo_original_head"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "grant": {
+            "properties": {
+              "allowed_action": {
+                "enum": [
+                  "restore_release_update"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "fields": {
+            "required": [
+              "seo_title",
+              "meta_description"
+            ],
+            "properties": {
+              "seo_title": {
+                "minLength": 1
+              },
+              "meta_description": {
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "grant": {
+            "properties": {
+              "allowed_action": {
+                "enum": [
+                  "publish_owned_draft",
+                  "restore_release_update"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "parent_operation_id"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "parent_operation_id"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "grant": {
+            "required": [
+              "page_update_admission_id"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "body"
+        ],
+        "not": {
+          "required": [
+            "media"
+          ]
+        },
+        "properties": {
+          "fields": {
+            "required": [
+              "featured_media"
+            ]
+          },
+          "body": {
+            "properties": {
+              "contract_version": {
+                "enum": [
+                  "WordPressBody@3",
+                  "WordPressBody@4"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "media"
+        ]
+      },
+      "then": {
+        "required": [
+          "body"
+        ],
+        "properties": {
+          "fields": {
+            "required": [
+              "featured_media"
+            ]
+          },
+          "body": {
+            "properties": {
+              "contract_version": {
+                "const": "WordPressBody@2"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "grant": {
+            "properties": {
+              "allowed_action": {
+                "enum": [
+                  "create_reviewed_draft"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "grant": {
+            "properties": {
+              "contract_version": {
+                "const": "AutonomousDraftPermit@1"
+              },
+              "remote_object_id": {
+                "const": 0
+              }
+            }
+          },
+          "fields": {
+            "properties": {
+              "status": {
+                "const": "draft"
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "grant": {
+            "properties": {
+              "contract_version": {
+                "const": "AutonomousRelease@1"
+              },
+              "remote_object_id": {
+                "minimum": 1
+              }
+            }
+          },
+          "fields": {
+            "properties": {
+              "status": {
+                "const": "publish"
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

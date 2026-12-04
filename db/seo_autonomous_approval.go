@@ -119,6 +119,10 @@ func loadSEOApprovalEvidence(ctx context.Context, q seoReadRow, run *SEOContentR
 		ev.article.StageID != ev.content.ID || ev.article.InputHash != ev.content.InputHash {
 		return ev, ErrSEOAutonomousConflict
 	}
+	adapter, adapterRevision := run.SEOFieldsCapability()
+	if !ev.article.Draft.validSEOMetadata(adapter, adapterRevision) {
+		return ev, ErrSEOAutonomousConflict
+	}
 	raw, err := json.Marshal(ev.article.Draft)
 	if err != nil {
 		return ev, err
