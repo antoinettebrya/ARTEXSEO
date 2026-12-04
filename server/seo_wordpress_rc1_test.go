@@ -2,9 +2,14 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,10 +23,13 @@ func TestWordPressRC1SEO(t *testing.T) {
 		t.Skip("requires the isolated RC WordPress artifact fixture")
 	}
 	t.Run("CreateWithImageAndIndependentQA", func(t *testing.T) {
+		t.Setenv("ARTEX_SECRET_KEY", "")
 		wp := newWPFixture(t)
 		const path = "/rc1-seo-new/"
 		site := db.SEOSite{ID: wpFixtureSite, Origin: wpFixtureOrigin, Name: "隔离首发站", Language: "zh-cn", Pages: []string{"/", path}}
-		f := newSEOImageWorkflowTestForSite(t, seoImageWorkflowCase{count: 1}, site, path)
+		sourceDSN, keyDir := seoRuntimeTestDSN(t), t.TempDir()
+		source := openRC1SEOTestDatabase(t, sourceDSN, keyDir)
+		f := newSEOImageWorkflowTestOnDB(t, seoImageWorkflowCase{count: 1}, site, path, source)
 		credential := wordpress.Credential{Login: "fixture-release", Signing: wp.credential.Signing,
 			Password: strings.TrimSpace(string(wpFixtureFile(t, "ARTEX_WP_FIXTURE_RELEASE_PASSWORD")))}
 		media := &wpImageWorkflowTransport{base: wp.transport.base}
@@ -56,15 +64,28 @@ func TestWordPressRC1SEO(t *testing.T) {
 		if err := f.s.engine.Wait(doneCtx); err != nil {
 			t.Fatal(err)
 		}
+		resumeDB := source
+		if os.Getenv("ARTEX_WP_FIXTURE_RC1_BACKUP") == "1" {
+			resumeDB = restoreRC1SEOTestDatabase(t, sourceDSN, keyDir)
+			before, err := resumeDB.GetSEOSharedTask(t.Context(), site.ID, id)
+			if err != nil || before.AutonomousApproval == nil || len(before.Releases) != 1 ||
+				before.Releases[0].ID != draftOperation || before.Releases[0].Status != "delivery_unknown" {
+				t.Fatalf("restored center did not preserve the signed grant and pending draft operation: %v", err)
+			}
+			t.Log("PostgreSQL archive and the original private encryption key restored before WordPress reconciliation")
+		}
 		// Load the queued release attempt and immutable commands into a fresh
 		// shared manager and engine. Only the original receipt becomes reachable.
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		manager := &Manager{pg: f.pg, legacyHistoryOnly: true, tasks: map[string]*Task{}, dir: f.s.m.dir}
+		manager := &Manager{pg: resumeDB, legacyHistoryOnly: true, tasks: map[string]*Task{}, dir: f.s.m.dir}
 		reloaded := &Server{m: manager, engine: NewEngine(manager), ctx: ctx,
 			jwtKey: f.s.jwtKey, skillDir: f.s.skillDir, seoWordPressTransport: scope}
-		reloaded.llmHealth, reloaded.llmHealthSync = newLLMHealthRegistry(ctx, f.pg)
-		defer reloaded.FlushLLMHealth()
+		reloaded.llmHealth, reloaded.llmHealthSync = newLLMHealthRegistry(ctx, resumeDB)
+		defer func() {
+			cancel()
+			reloaded.FlushLLMHealth()
+		}()
 		if err := reloaded.prepareSEORegistry(); err != nil {
 			t.Fatal(err)
 		}
@@ -119,4 +140,64 @@ func runRC1SEOFixtureScheduler(t *testing.T, server *Server) func() {
 		cancel()
 		<-done
 	}
+}
+
+func openRC1SEOTestDatabase(t *testing.T, dsn, keyDir string) *db.DB {
+	t.Helper()
+	database, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal("open disposable RC1 PostgreSQL database")
+	}
+	t.Cleanup(func() { database.Close() })
+	if err := database.InitSecrets(keyDir); err != nil {
+		t.Fatal("load RC1 PostgreSQL encryption key")
+	}
+	return database
+}
+
+func restoreRC1SEOTestDatabase(t *testing.T, sourceDSN, keyDir string) *db.DB {
+	t.Helper()
+	source, err := url.Parse(sourceDSN)
+	if err != nil || source.Hostname() != "127.0.0.1" || !strings.HasPrefix(source.Path, "/artex_seo_test_") {
+		t.Fatal("RC1 backup rehearsal requires a loopback disposable PostgreSQL database")
+	}
+	archive := filepath.Join(t.TempDir(), "center.pg")
+	key, err := os.ReadFile(filepath.Join(keyDir, "secret.key"))
+	if err != nil {
+		t.Fatal("read disposable encryption key")
+	}
+	restoredKeys := t.TempDir()
+	if err := os.WriteFile(filepath.Join(restoredKeys, "secret.key"), key, 0600); err != nil {
+		t.Fatal("restore disposable encryption key")
+	}
+	file, err := os.OpenFile(archive, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal("create protected RC1 PostgreSQL archive")
+	}
+	dump := exec.CommandContext(t.Context(), "pg_dump", "--format=custom", "--no-owner", "--no-privileges", "--dbname", sourceDSN)
+	dump.Stdout = file
+	dumpErr := dump.Run()
+	if closeErr := file.Close(); dumpErr != nil || closeErr != nil {
+		t.Fatal("pg_dump failed in disposable RC1 backup rehearsal")
+	}
+	targetDSN := seoRuntimeTestDSN(t)
+	admin, err := url.Parse(targetDSN)
+	if err != nil || admin.Hostname() != "127.0.0.1" {
+		t.Fatal("RC1 backup rehearsal requires a loopback disposable PostgreSQL server")
+	}
+	name := strings.TrimPrefix(admin.Path, "/")
+	admin.Path = "/postgres"
+	control, err := sql.Open("pgx", admin.String())
+	if err != nil {
+		t.Fatal("open disposable RC1 database administrator")
+	}
+	defer control.Close()
+	if _, err := control.ExecContext(t.Context(), fmt.Sprintf(`CREATE DATABASE "%s"`, name)); err != nil {
+		t.Fatal("create disposable RC1 restore database")
+	}
+	if err := exec.CommandContext(t.Context(), "pg_restore", "--exit-on-error", "--no-owner", "--no-privileges",
+		"--dbname", targetDSN, archive).Run(); err != nil {
+		t.Fatal("pg_restore failed in disposable RC1 backup rehearsal")
+	}
+	return openRC1SEOTestDatabase(t, targetDSN, restoredKeys)
 }

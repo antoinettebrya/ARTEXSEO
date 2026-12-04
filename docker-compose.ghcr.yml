@@ -51,6 +51,10 @@ services:
       # Untrusted-output boundary: on by default (empty = on); set 0 to disable.
       ARTEX_UNTRUSTED_BOUNDARY: ${ARTEX_UNTRUSTED_BOUNDARY:-}
       ARTEX_UPDATE_CHECK: ${ARTEX_UPDATE_CHECK:-}
+      ARTEX_SEO_PUBLIC_ORIGIN: ${ARTEX_SEO_PUBLIC_ORIGIN:-}
+      ARTEX_SEO_WORDPRESS_RELEASE_PILOT: ${ARTEX_SEO_WORDPRESS_RELEASE_PILOT:-0}
+      ARTEX_SEO_WORDPRESS_RELEASE_PILOT_FILE: /etc/artexseo/site/pilot.json
+      ARTEX_SEO_BACKUP_REHEARSAL_FILE: /etc/artexseo/site/backup-rehearsal.json
       # Noise profile for target requests: off (default) | quiet | balanced | aggressive.
       ARTEX_NOISE_PROFILE: ${ARTEX_NOISE_PROFILE:-}
       ARTEX_TARGET_USER_AGENT: ${ARTEX_TARGET_USER_AGENT:-}
@@ -65,6 +69,7 @@ services:
     volumes:
       - ./data:/app/data
       - ./keys:/app/keys
+      - ./site-config:/etc/artexseo/site:ro
     restart: unless-stopped
 
 volumes:

@@ -70,8 +70,13 @@ func newSEOImageWorkflowTest(t *testing.T, scenario seoImageWorkflowCase) *seoIm
 
 func newSEOImageWorkflowTestForSite(t *testing.T, scenario seoImageWorkflowCase, site db.SEOSite, target string) *seoImageWorkflowTest {
 	t.Helper()
+	return newSEOImageWorkflowTestOnDB(t, scenario, site, target, seoRuntimeTestDB(t))
+}
+
+func newSEOImageWorkflowTestOnDB(t *testing.T, scenario seoImageWorkflowCase, site db.SEOSite, target string, pg *db.DB) *seoImageWorkflowTest {
+	t.Helper()
 	f := &seoImageWorkflowTest{
-		t: t, pg: seoRuntimeTestDB(t), owner: uuid.NewString(), site: site, target: target,
+		t: t, pg: pg, owner: uuid.NewString(), site: site, target: target,
 		started:  make(chan struct{}),
 		profiles: map[string]int64{},
 		backups:  map[string]int64{},

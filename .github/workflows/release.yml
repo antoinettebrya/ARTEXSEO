@@ -162,7 +162,7 @@ jobs:
           if-no-files-found: error
 
   images:
-    needs: source
+    needs: [source, addons]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -214,6 +214,30 @@ jobs:
           sbom: true
           cache-from: type=gha,scope=artexseo-preview
           cache-to: type=gha,mode=max,scope=artexseo-preview
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-addons
+          path: ${{ runner.temp }}/preview-addons
+      - name: Verify the built browser image with a real WordPress snapshot
+        env:
+          TAG: ${{ needs.source.outputs.version }}
+          PREVIEW_DIGEST: ${{ steps.preview.outputs.digest }}
+        run: |
+          set -euo pipefail
+          image=artexseo-preview:release-check
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if ! command -v skopeo >/dev/null; then
+              sudo apt-get update
+              sudo apt-get install -y skopeo
+            fi
+            skopeo --override-os linux --override-arch amd64 copy \
+              oci-archive:/tmp/artexseo-preview.oci.tar "docker-daemon:$image"
+          else
+            published="ghcr.io/antoinettebrya/artexseo-preview@$PREVIEW_DIGEST"
+            docker pull "$published"
+            docker tag "$published" "$image"
+          fi
+          bash scripts/release/verify-preview-artifact.sh "$RUNNER_TEMP/preview-addons/artexseo-install-${TAG#v}.zip" "$image"
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'workflow_dispatch'
         with:
@@ -222,8 +246,130 @@ jobs:
           path: /tmp/artexseo-*.oci.tar
           if-no-files-found: error
 
+  verify-center-artifacts:
+    needs: [source, binaries]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PREVIOUS: 03c0e15600d30d0114e0c823341df74c70db496c
+      TAG: ${{ needs.source.outputs.version }}
+      REVISION: ${{ needs.source.outputs.revision }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.source.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 03c0e15600d30d0114e0c823341df74c70db496c
+          path: previous
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: previous/web/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-linux-amd64
+          path: ${{ runner.temp }}/candidate
+      - name: Package the previous accepted source
+        working-directory: previous
+        env:
+          ARTEX_PACKAGE: "1"
+          ARTEX_COMPRESS: "0"
+          ARTEX_PACKAGE_DIR: ${{ runner.temp }}/previous
+          ARTEX_OUTPUT_DIR: ${{ runner.temp }}/previous
+        run: |
+          test "$(git rev-parse HEAD)" = "$PREVIOUS"
+          ARTEX_BUILD_VERSION="$PREVIOUS" ./build.sh --target linux/amd64
+      - name: Verify clean installation, upgrade and restored encrypted data
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          migration="$(LC_ALL=C ls db/seo_migrations/[0-9]*_*.sql | tail -1)"
+          migration="${migration##*/}"
+          candidate="$RUNNER_TEMP/candidate/artexseo-${TAG#v}-linux-amd64.zip"
+          previous="$RUNNER_TEMP/previous/artex-$PREVIOUS-linux-amd64.zip"
+          sha256sum "$candidate" "$previous"
+          python3 scripts/release/verify-center-artifacts.py \
+            --previous-zip "$previous" --previous-version "$PREVIOUS" --previous-seo 0063 \
+            --candidate-zip "$candidate" --candidate-version "$TAG" --candidate-seo "${migration%%_*}"
+
+  verify-wordpress-artifacts:
+    needs: [source, addons]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    services:
+      postgres:
+        image: postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+        env:
+          POSTGRES_USER: artex
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: artexwordpress
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U artex -d artexwordpress"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ARTEX_PG_DSN: postgres://artex:testpass@127.0.0.1:5432/artexwordpress?sslmode=disable
+      ARTEX_TEST_REQUIRE_POSTGRES: "1"
+      TAG: ${{ needs.source.outputs.version }}
+      REVISION: ${{ needs.source.outputs.revision }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.source.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-addons
+          path: ${{ runner.temp }}/addons
+      - name: Install isolated test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/schema-env"
+          "$RUNNER_TEMP/schema-env/bin/pip" install jsonschema==4.25.1
+          printf '%s\n' "$RUNNER_TEMP/schema-env/bin" >> "$GITHUB_PATH"
+          browser_root="$RUNNER_TEMP/wordpress-browser"
+          npm install --prefix "$browser_root" --no-save --ignore-scripts playwright@1.65.1
+          printf 'NODE_PATH=%s\n' "$browser_root/node_modules" >> "$GITHUB_ENV"
+          browser="$(command -v google-chrome || command -v chromium || true)"
+          if [ -n "$browser" ]; then
+            printf 'ARTEX_WP_CHROMIUM=%s\n' "$browser" >> "$GITHUB_ENV"
+          else
+            "$browser_root/node_modules/.bin/playwright" install --with-deps chromium
+          fi
+      - name: Verify packaged Bridge content, SEO write and restore
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          export ARTEX_WP_FIXTURE_BRIDGE_ZIP="$RUNNER_TEMP/addons/artexseo-bridge-${TAG#v}.zip"
+          sha256sum "$ARTEX_WP_FIXTURE_BRIDGE_ZIP"
+          pg_dump --version
+          pg_restore --version
+          ARTEX_WP_FIXTURE_RC1_BACKUP=1 ARTEX_WP_FIXTURE_MODE=rc1 bash integrations/wordpress/test/isolated.sh
+      - name: Verify packaged worker and loader with actual Classic themes
+        run: |
+          extracted="$RUNNER_TEMP/deployables"
+          unzip -q "$RUNNER_TEMP/addons/artexseo-theme-worker-${TAG#v}-linux-amd64.zip" artexseo-theme-worker -d "$extracted"
+          unzip -q "$RUNNER_TEMP/addons/artexseo-install-${TAG#v}.zip" artexseo-theme-artifact-loader.php -d "$extracted"
+          export ARTEX_WP_FIXTURE_BRIDGE_ZIP="$RUNNER_TEMP/addons/artexseo-bridge-${TAG#v}.zip"
+          export ARTEX_WP_FIXTURE_THEME_WORKER="$extracted/artexseo-theme-worker"
+          export ARTEX_WP_FIXTURE_THEME_LOADER="$extracted/artexseo-theme-artifact-loader.php"
+          sha256sum "$ARTEX_WP_FIXTURE_THEME_WORKER" "$ARTEX_WP_FIXTURE_THEME_LOADER"
+          ARTEX_WP_FIXTURE_MODE=classic-batches bash integrations/wordpress/test/isolated.sh
+
   release:
-    needs: [source, binaries, addons, images]
+    needs: [source, binaries, addons, images, verify-center-artifacts, verify-wordpress-artifacts]
     runs-on: ubuntu-latest
     permissions:
       contents: write

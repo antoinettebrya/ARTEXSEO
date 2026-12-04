@@ -30,7 +30,18 @@ docker compose up -d --wait
 curl --fail --silent http://127.0.0.1:8787/api/health
 ```
 
-`/api/health` 应返回当前版本和服务状态。在本机打开 `http://127.0.0.1:8787`，完成初始化并授权站点。服务使用 PostgreSQL 16，启动时执行原迁移机制。保留 PostgreSQL 数据、`data` 及 `keys`。数据库中已加密的凭据依赖对应密钥恢复。仅允许经过认证的操作员管理连接。
+`/api/health` 应返回当前版本和服务状态。在本机打开 `http://127.0.0.1:8787`，完成初始化并授权站点。反向代理部署时填写 `ARTEX_SEO_PUBLIC_ORIGIN`。完成真实 WRT-30 后按试点记录准备权限受限的 `site-config/pilot.json`，再启用 `ARTEX_SEO_WORDPRESS_RELEASE_PILOT`。备份恢复演练的脱敏凭据登记在 `site-config/backup-rehearsal.json`。服务使用 PostgreSQL 16，启动时执行原迁移机制。保留 PostgreSQL 数据、`data` 及 `keys`。数据库中已加密的凭据依赖对应密钥恢复。仅允许经过认证的操作员管理连接。 [单站外部试点](architecture-freeze/R4_03_EXTERNAL_PILOT.md) · [单站上线与恢复](architecture-freeze/RC1_SINGLE_SITE_READINESS.md)
+
+对于 `published: false` 的候选，使用工作流下载的实际 OCI 归档。先将其镜像清单摘要与 `release-manifest.json` 对照，再将本机架构导入 Docker。下例用于 Linux amd64，ARM64 使用 `arm64`。
+
+```bash
+skopeo inspect --raw oci-archive:artexseo-center.oci.tar | sha256sum
+skopeo --override-os linux --override-arch amd64 copy oci-archive:artexseo-center.oci.tar docker-daemon:artexseo-center:rc1-local
+export ARTEXSEO_IMAGE=artexseo-center:rc1-local
+docker compose up -d --wait
+```
+
+预览镜像可用同样方式从 `artexseo-preview.oci.tar` 导入，随后设置 `ARTEXSEO_PREVIEW_IMAGE` 指向本地标签。导入前保存各自的 OCI 摘要核验记录。
 
 也可解压平台 ZIP，按其中 `config.example.json` 配置 PostgreSQL，然后在解压目录执行 `./start.sh`。平台 ZIP 已包含静态工作台和专用 Skills。模型和供应方使用中心原配置。WordPress 的首次连接验证、站点策略和试点验收单独执行。
 

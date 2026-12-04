@@ -56,6 +56,7 @@ def main():
             ("scripts/backup.sh", "scripts/backup.sh"),
             ("docs/architecture-freeze/RC1_SEO_FIELDS.md", "architecture-freeze/RC1_SEO_FIELDS.md"),
             ("docs/architecture-freeze/RC1_SINGLE_SITE_READINESS.md", "architecture-freeze/RC1_SINGLE_SITE_READINESS.md"),
+            ("docs/architecture-freeze/R4_03_EXTERNAL_PILOT.md", "architecture-freeze/R4_03_EXTERNAL_PILOT.md"),
             ("integrations/wordpress/artexseo-theme-artifact-loader.php", "artexseo-theme-artifact-loader.php"),
             ("integrations/wordpress/theme-artifact-check.php", "preview/theme-artifact-check.php"),
             ("docs/architecture-freeze/R6_04C_3_REMOTE_THEME_OPERATIONS.md",

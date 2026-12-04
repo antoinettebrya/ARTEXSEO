@@ -11,10 +11,15 @@ define('ARTEXSEO_BRIDGE_RELEASE_PATHS', array('/artex-theme-article/'));"
 # Both the writer and the PHP reader use the same native Docker filesystem.
 # Cross-kernel desktop file sharing does not provide coherent symlink renames.
 classic_worker_arch="$(docker image inspect "$wp_image" --format '{{.Architecture}}')"
-CGO_ENABLED=0 GOOS=linux GOARCH="$classic_worker_arch" go build -o "$fixture/artexseo-theme-worker" ./cmd/artexseo-theme-worker
+worker_artifact="${ARTEX_WP_FIXTURE_THEME_WORKER:-}"
+if [[ -z "$worker_artifact" ]]; then
+  worker_artifact="$fixture/artexseo-theme-worker"
+  CGO_ENABLED=0 GOOS=linux GOARCH="$classic_worker_arch" go build -o "$worker_artifact" ./cmd/artexseo-theme-worker
+fi
+test -x "$worker_artifact"
 docker run -d --name "$prefix-theme-worker" --network "$prefix" -p 127.0.0.1::9443 -p 127.0.0.1::9444 \
   -v "$prefix-theme-store:/artex-theme-store:rw" --entrypoint /bin/sh "$wp_image" -c 'exec tail -f /dev/null' >/dev/null
-docker cp "$fixture/artexseo-theme-worker" "$prefix-theme-worker:/usr/local/bin/artexseo-theme-worker"
+docker cp "$worker_artifact" "$prefix-theme-worker:/usr/local/bin/artexseo-theme-worker"
 docker exec "$prefix-theme-worker" mkdir -m 0700 -p /run/artex-fixture
 {
   printf '#!/usr/bin/env bash\nset -euo pipefail\n'
@@ -71,7 +76,7 @@ chmod 700 "$fixture/theme-driver"
 docker exec "$prefix-wp" mkdir -p /var/www/html/wp-content/mu-plugins/artifact-loader
 docker cp integrations/wordpress/test/theme-artifact-probe.php \
   "$prefix-wp:/var/www/html/wp-content/mu-plugins/artex-theme-artifact-fixture.php"
-docker cp integrations/wordpress/artexseo-theme-artifact-loader.php \
+docker cp "${ARTEX_WP_FIXTURE_THEME_LOADER:-integrations/wordpress/artexseo-theme-artifact-loader.php}" \
   "$prefix-wp:/var/www/html/wp-content/mu-plugins/artifact-loader/theme-loader.php"
 docker exec -i "$prefix-wp" sh -c 'cat > /var/www/html/wp-content/mu-plugins/artex-theme-loader-fixture.php' <<'PHP'
 <?php
