@@ -126,6 +126,9 @@ func (c Connector) releaseHTML(doc *html.Node, base *url.URL, p *PublicPage) {
 	var walk func(*html.Node)
 	walk = func(node *html.Node) {
 		if node.Type == html.ElementNode {
+			if node.Data == "script" && strings.EqualFold(strings.TrimSpace(releaseAttr(node, "type")), "application/ld+json") {
+				p.schemaCount++
+			}
 			if releaseHidden(node) {
 				return
 			}
@@ -143,9 +146,6 @@ func (c Connector) releaseHTML(doc *html.Node, base *url.URL, p *PublicPage) {
 						p.head.Description = normalizedSEOHeadValue(releaseAttr(node, "content"))
 					}
 				}
-			}
-			if node.Data == "script" && strings.EqualFold(releaseAttr(node, "type"), "application/ld+json") {
-				p.schemaCount++
 			}
 			switch node.Data {
 			case "html":

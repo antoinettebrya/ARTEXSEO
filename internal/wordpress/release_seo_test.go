@@ -48,3 +48,37 @@ func TestSEOReleaseHashAndHeadKeepOriginalStates(t *testing.T) {
 		t.Fatal("restore requires original rendered title and description absence")
 	}
 }
+
+func TestSEOReleaseCountsJSONLDWithoutChangingBody(t *testing.T) {
+	probe := func(head, body string) PublicPage {
+		t.Helper()
+		doc, err := html.Parse(strings.NewReader(
+			"<html><head><title>SEO title</title>" + head + "</head><body><main class=\"entry-content\">" + body + "</main></body></html>"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var page PublicPage
+		(Connector{}).releaseHTML(doc, nil, &page)
+		page.ObserveSEOHead()
+		return page
+	}
+
+	plain := probe("", "<p>Visible text.</p>")
+	withScripts := probe(
+		`<script type="application/ld+json">{"@type":"Article"}</script>`,
+		`<p>Visible text.</p>
+		<script type="Application/LD+JSON">{"@type":"Organization"}</script>
+		<script type="application/ld+json">{"@type":"BreadcrumbList"}</script>
+		<script type="application/json">{"details":"Not schema metadata"}</script>
+		<script>var word = "Not page text";</script>
+		<template><script type="application/ld+json">{"@type":"FAQPage"}</script></template>`)
+
+	if plain.SchemaCount != 0 || withScripts.SchemaCount != 3 {
+		t.Fatalf("unexpected JSON-LD counts: plain=%d with scripts=%d", plain.SchemaCount, withScripts.SchemaCount)
+	}
+	if plain.BodyHash != Hash([]byte("Visible text.")) || withScripts.BodyHash != plain.BodyHash ||
+		withScripts.ContentHash != plain.ContentHash || withScripts.mediaBodyHash != plain.mediaBodyHash ||
+		withScripts.managedBodyHash != plain.managedBodyHash || withScripts.BodyEmpty {
+		t.Fatal("scripts changed the visible text or one of the WordPress body digests")
+	}
+}
