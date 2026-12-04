@@ -1,10 +1,10 @@
 "use client";
 
-import { createContext, type ReactNode, useContext, useEffect, useState } from "react";
+import { createContext, type ReactNode, Suspense, useCallback, useContext, useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
 
 import { t } from "@/i18n";
 import { http } from "@/lib/api";
-import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 
 export const seoPath = "/seo/v1";
 
@@ -45,32 +45,51 @@ interface SEOContextValue {
   data: WorkspaceSession | undefined;
   error: string | undefined;
   site: SEOSite | undefined;
+  linkedTask: string;
   selectSite: (id: string) => void;
   reloadSites: () => void;
 }
 
 const SEOContext = createContext<SEOContextValue | null>(null);
-const sitePreference = "artex_seo_site";
+
+function SEOURLScope({ update }: { update: (id: string | null, task: string) => void }) {
+  const query = useSearchParams();
+  useEffect(() => {
+    update(query.get("site"), query.get("id") ?? query.get("task") ?? "");
+  }, [query, update]);
+  return null;
+}
 
 export function SEOProvider({ children }: { children: ReactNode }) {
   const [selected, setSelected] = useState("");
+  const [linkedTask, setLinkedTask] = useState("");
   const [revision, setRevision] = useState(0);
   const result = useSEORequest<WorkspaceSession>(seoPath + "/sites", revision);
-  useEffect(() => {
-    const linkedSite = new URLSearchParams(window.location.search).get("site");
-    setSelected(linkedSite || getLocalStorageValue(sitePreference) || "");
+  const updateURLScope = useCallback((id: string | null, task: string) => {
+    if (id !== null) setSelected(id);
+    setLinkedTask(task);
   }, []);
 
   const data = result?.value;
-  const site = data?.sites.find((item) => item.id === selected) ?? data?.sites[0];
+  const site = data?.sites.find((item) => item.id === selected);
   function selectSite(id: string) {
+    if (id === selected) return;
     setSelected(id);
-    setLocalStorageValue(sitePreference, id);
+    const url = new URL(window.location.href);
+    if (id) url.searchParams.set("site", id);
+    else url.searchParams.delete("site");
+    if (url.pathname.replace(/\/+$/, "") === "/function/tasks/detail") {
+      url.searchParams.delete("id");
+      url.searchParams.delete("task");
+      setLinkedTask("");
+    }
+    window.history.replaceState(null, "", url);
   }
   return (
     <SEOContext.Provider
-      value={{ data, error: result?.error, site, selectSite, reloadSites: () => setRevision((n) => n + 1) }}
+      value={{ data, error: result?.error, site, linkedTask, selectSite, reloadSites: () => setRevision((n) => n + 1) }}
     >
+      <Suspense><SEOURLScope update={updateURLScope} /></Suspense>
       {children}
     </SEOContext.Provider>
   );
@@ -93,10 +112,10 @@ export function SEOSiteSwitcher() {
         className="h-8 w-full truncate rounded-md border bg-background px-2 text-sm"
         id="seo-site-selection"
         value={site?.id ?? ""}
-        disabled={!site}
+        disabled={!data?.sites.length}
         onChange={(event) => selectSite(event.target.value)}
       >
-        {!site && <option value="">{t("No SEO site")}</option>}
+        <option value="">全部站点</option>
         {data?.sites.map((item) => (
           <option key={item.id} value={item.id}>
             {item.name}
@@ -104,6 +123,20 @@ export function SEOSiteSwitcher() {
         ))}
       </select>
     </div>
+  );
+}
+
+export function SEOSiteChooser() {
+  const { data, site, selectSite } = useSEO();
+  return (
+    <label className="flex flex-wrap items-center gap-2 text-sm">
+      选择站点
+      <select value={site?.id ?? ""} onChange={(event) => selectSite(event.target.value)}
+        className="h-8 max-w-full rounded-md border bg-background px-2 text-sm">
+        <option value="">请从授权站点中选择</option>
+        {data?.sites.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </select>
+    </label>
   );
 }
 

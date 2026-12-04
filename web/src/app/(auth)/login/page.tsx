@@ -19,6 +19,7 @@ export default function LoginPage() {
   const router = useRouter();
   const [password, setPassword] = useState("");
   const [member, setMember] = useState(false);
+  const [memberLoginEnabled, setMemberLoginEnabled] = useState(false);
   const [username, setUsername] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -44,22 +45,35 @@ export default function LoginPage() {
   }, [termsOpen]);
 
   useEffect(() => {
-    // Already signed in — go straight to the main UI (static export has no middleware to do this redirect).
-    const token = auth.getToken();
-    if (token) {
-      // localStorage may still hold credentials while the cookie is gone. Sync first, then start a fresh request,
-      // so a server-side guard or route cache cannot bounce the redirect back to the login page still in its checking state.
-      auth.setToken(token);
-      window.location.replace("/function/tasks");
-      return;
-    }
+    let active = true;
     api
       .authStatus()
-      .then(({ initialized }) => {
-        if (!initialized) router.replace("/setup");
+      .then(({ initialized, site_member_login_enabled }) => {
+        if (!active) return;
+        if (!initialized) {
+          auth.clearToken();
+          router.replace("/setup");
+          return;
+        }
+        setMemberLoginEnabled(site_member_login_enabled === true);
+        const token = auth.getToken();
+        if (token === SEO_MEMBER_MARKER && site_member_login_enabled !== true) {
+          auth.clearToken();
+          return;
+        }
+        if (token) {
+          // Restore the route marker before entering the shared application shell.
+          auth.setToken(token);
+          window.location.replace("/dashboard");
+        }
       })
-      .catch(() => setError(t("Unable to connect to the backend service")))
-      .finally(() => setChecking(false));
+      .catch(() => {
+        if (active) setError(t("Unable to connect to the backend service"));
+      })
+      .finally(() => {
+        if (active) setChecking(false);
+      });
+    return () => { active = false; };
   }, [router]);
 
   async function handleSubmit(e: React.FormEvent) {
@@ -71,7 +85,7 @@ export default function LoginPage() {
     setLoading(true);
     setError("");
     try {
-      if (member) {
+      if (memberLoginEnabled && member) {
         const response = await fetch("/api/auth/seo-login", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -86,7 +100,7 @@ export default function LoginPage() {
         const { token } = await api.login("ARTEX", password);
         auth.setToken(token);
       }
-      window.location.replace("/function/tasks");
+      window.location.replace("/dashboard");
     } catch (error) {
       setError(member && error instanceof Error ? error.message : t("Incorrect username or password"));
     } finally {
@@ -132,10 +146,12 @@ export default function LoginPage() {
             </p>
           </div>
           <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-            <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={member} onChange={(event) => setMember(event.target.checked)} />
-              {t("Sign in as a site member")}
-            </label>
+            {memberLoginEnabled && (
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={member} onChange={(event) => setMember(event.target.checked)} />
+                {t("Sign in as a site member")}
+              </label>
+            )}
             <div className="space-y-1.5">
               <Label htmlFor="username">{t("Username")}</Label>
               <Input id="username" value={member ? username : "ARTEX"} readOnly={!member}

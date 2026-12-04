@@ -13,7 +13,7 @@ import { t } from "@/i18n";
 import { http } from "@/lib/api";
 
 import { type ConsoleRow, Notice, RecordTable, SEOCollection } from "./records";
-import { seoPath, type SEOSite, sitePath, useSEO, useSEORequest } from "./session";
+import { seoPath, SEOSiteChooser, type SEOSite, sitePath, useSEO, useSEORequest } from "./session";
 import { WorkflowDetails, type Workflow } from "./workflow";
 import { ReleaseHistory, type ReleaseEntry, type ReleaseMonitorEntry } from "./autonomous-release";
 
@@ -36,7 +36,7 @@ interface SEOTask {
   };
 }
 
-export function GoalForm({
+function GoalForm({
   site,
   enabled,
   member,
@@ -152,8 +152,55 @@ export function GoalForm({
   );
 }
 
+export function SEOGoalsPanel({ sites, enabled, member }: { sites: SEOSite[]; enabled: boolean; member: boolean }) {
+  const [target, setTarget] = useState("");
+  const site = sites.find((candidate) => candidate.id === target && candidate.status === "active");
+  if (sites.length === 0) {
+    return <Notice>
+      <p>{t("No approved site is available for this session.")}</p>
+      {!member && <Button asChild variant="outline" size="sm" className="mt-3">
+        <Link href="/function/assets">{t("SEO Sites and Pages")}</Link>
+      </Button>}
+    </Notice>;
+  }
+
+  return (
+    <div className="space-y-4">
+      <Card>
+        <CardHeader><CardTitle className="text-base">授权站点</CardTitle></CardHeader>
+        <CardContent className="space-y-4">
+          <ul className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+            {sites.map((candidate) => <li key={candidate.id} className="min-w-0 rounded-md border p-2.5 text-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="break-all font-medium">{candidate.name}</span>
+                <Badge variant={candidate.status === "active" ? "secondary" : "outline"}>
+                  {candidate.status === "active" ? "已启用" : "已暂停"}
+                </Badge>
+              </div>
+              <p className="mt-1 break-all text-xs text-muted-foreground">{candidate.origin}</p>
+            </li>)}
+          </ul>
+          <div className="space-y-2">
+            <Label htmlFor="seo-goal-target-site">目标站点</Label>
+            <select id="seo-goal-target-site" value={site?.id ?? ""} onChange={(event) => setTarget(event.target.value)}
+              className="block h-9 w-full max-w-md rounded-md border bg-background px-2 text-sm">
+              <option value="">请选择任务目标站点</option>
+              {sites.map((candidate) => <option key={candidate.id} value={candidate.id} disabled={candidate.status !== "active"}>
+                {candidate.name}{candidate.status !== "active" ? "（已暂停）" : ""}
+              </option>)}
+            </select>
+          </div>
+        </CardContent>
+      </Card>
+      {member ? <Notice>{t("Site member access is read-only.")}</Notice> :
+        !enabled ? <Notice>{t("Shared SEO task submission is disabled.")}</Notice> :
+        site && <GoalForm key={site.id} site={site} enabled={enabled} member={member} />}
+    </div>
+  );
+}
+
 export function SEOTasksPanel({ site, detail }: { site: SEOSite; detail: boolean }) {
-  const { data } = useSEO();
+  const { data, linkedTask } = useSEO();
   const [selected, setSelected] = useState("");
   const [revision, setRevision] = useState(0);
   const [poll, setPoll] = useState(0);
@@ -165,11 +212,8 @@ export function SEOTasksPanel({ site, detail }: { site: SEOSite; detail: boolean
   const taskPath = selected ? base + "/tasks/" + encodeURIComponent(selected) : null;
   const task = useSEORequest<SEOTask>(taskPath, revision + poll);
   useEffect(() => {
-    if (!detail) return;
-    const query = new URLSearchParams(window.location.search);
-    if (query.get("site") && query.get("site") !== site.id) return;
-    setSelected(query.get("id") ?? query.get("task") ?? "");
-  }, [detail, site.id]);
+    if (detail) setSelected(linkedTask);
+  }, [detail, linkedTask]);
 
   async function control(action: "pause" | "resume" | "cancel" | "retry_stage" | "replan", stageID?: string) {
     if (!taskPath) return;
@@ -366,7 +410,8 @@ export function SEOSitesPanel() {
           </CardContent>
         </Card>
       )}
-      {site ? <SEOCollection kind="assets" /> : <Notice>{t("No approved site is available for this session.")}</Notice>}
+      {site ? <SEOCollection kind="assets" /> : data?.sites.length ? <Notice><SEOSiteChooser /></Notice> :
+        <Notice>{t("No approved site is available for this session.")}</Notice>}
       {!data?.member && (
         <Card>
           <CardHeader>

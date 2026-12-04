@@ -205,7 +205,6 @@ function ModelTrend({ rows, range }: { rows: OverviewDay[]; range: RangeMetrics 
 }
 
 function SiteTable({ sites, selected, onSelect }: { sites: OverviewSite[]; selected: string; onSelect: (id: string) => void }) {
-  const { selectSite } = useSEO();
   return (
     <Card className="min-w-0 gap-0 p-4" aria-labelledby="seo-dashboard-sites">
       <DashboardSectionTitle icon={NetworkIcon} sub={`${sites.length} 个站点`}>
@@ -239,7 +238,7 @@ function SiteTable({ sites, selected, onSelect }: { sites: OverviewSite[]; selec
             <TableCell className="hidden tabular-nums md:table-cell">{count(site.stats.assets)}</TableCell>
             <TableCell className="hidden tabular-nums md:table-cell">{count(site.stats.wordpress_verified)}</TableCell>
             <TableCell className="hidden tabular-nums lg:table-cell">{count(rangeMetrics(site.stats).clicks)}</TableCell>
-            <TableCell><Link href={{ pathname: "/function/tasks", query: { site: site.id } }} onNavigate={() => selectSite(site.id)}
+            <TableCell><Link href={{ pathname: "/function/tasks", query: { site: site.id } }}
               aria-label={`查看${site.name}任务`} className="inline-flex items-center gap-1 text-xs underline-offset-4 hover:underline">
               任务 <ArrowUpRightIcon className="size-3" aria-hidden="true" />
             </Link></TableCell>
@@ -251,7 +250,6 @@ function SiteTable({ sites, selected, onSelect }: { sites: OverviewSite[]; selec
 }
 
 function RecentActivity({ recent, sites }: { recent: OverviewActivity[]; sites: OverviewSite[] }) {
-  const { selectSite } = useSEO();
   const names = new Map(sites.map((site) => [site.id, site.name]));
   return (
     <Card className="min-w-0 gap-0 p-4" aria-labelledby="seo-dashboard-activity">
@@ -267,7 +265,7 @@ function RecentActivity({ recent, sites }: { recent: OverviewActivity[]; sites: 
             return (
               <li key={`${row.site_id}:${row.kind}:${row.id}`} className="flex items-start justify-between gap-3 py-2 text-xs">
                 <div className="min-w-0 space-y-1">
-                  <Link href={href} onNavigate={() => selectSite(row.site_id)} className="block break-words font-medium underline-offset-4 hover:underline">
+                  <Link href={href} className="block break-words font-medium underline-offset-4 hover:underline">
                     {t(row.label)}
                   </Link>
                   <p className="break-words text-[10px] text-muted-foreground">
@@ -291,7 +289,6 @@ function RecentActivity({ recent, sites }: { recent: OverviewActivity[]; sites: 
 const activityTypes = { task: "任务", sync: "数据同步", release: "发布", wordpress_execution: "WordPress 执行", template: "主题模板" };
 
 function OperationsSummary({ stats, selected }: { stats: OverviewStats; selected: string }) {
-  const { selectSite } = useSEO();
   const areas = [
     { heading: "待处理机会", value: stats.open_opportunities, pathname: "/function/findings" },
     { heading: "内容提案", value: stats.proposals, pathname: "/function/workspace" },
@@ -305,7 +302,7 @@ function OperationsSummary({ stats, selected }: { stats: OverviewStats; selected
         {areas.map(({ heading, value, pathname }) => (
           <div className="min-w-0" key={heading}>
             <dt className="text-xs text-muted-foreground">
-              {selected ? <Link href={{ pathname, query: { site: selected } }} onNavigate={() => selectSite(selected)}
+              {selected ? <Link href={{ pathname, query: { site: selected } }}
                 className="inline-flex items-center gap-1 underline-offset-4 hover:underline">
                 {heading} <ArrowUpRightIcon className="size-3" aria-hidden="true" />
               </Link> : heading}
@@ -356,8 +353,8 @@ const operationsDetails = [
 ] as const;
 
 export function SEODashboard() {
-  const { data: session } = useSEO();
-  const [selected, setSelected] = useState("");
+  const { data: session, site, selectSite } = useSEO();
+  const selected = site?.id ?? "";
   const [days, setDays] = useState(30);
   const [revision, setRevision] = useState(0);
   const query = new URLSearchParams({ days: String(days), ...(selected ? { site: selected } : {}) });
@@ -372,10 +369,10 @@ export function SEODashboard() {
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-lg font-semibold tracking-tight">{t("SEO Overview")}</h1>
-          <p className="mt-0.5 text-xs text-muted-foreground">{selected ? sites.find((site) => site.id === selected)?.name ?? "所选站点" : "全部授权站点"}</p>
+          <p className="mt-0.5 text-xs text-muted-foreground">{site?.name ?? "全部授权站点"}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <select aria-label="总览站点" value={selected} onChange={(event) => setSelected(event.target.value)}
+          <select aria-label="总览站点" value={selected} onChange={(event) => selectSite(event.target.value)}
             className="h-8 max-w-48 rounded-md border bg-background px-2 text-xs">
             <option value="">全部站点</option>
             {sites.map((site) => <option key={site.id} value={site.id}>{site.name}</option>)}
@@ -408,7 +405,7 @@ export function SEODashboard() {
           <ModelTrend rows={view.trend} range={range} />
         </div>
         <div className="grid min-w-0 gap-3 xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
-          <SiteTable sites={view.sites} selected={selected} onSelect={setSelected} />
+          <SiteTable sites={view.sites} selected={selected} onSelect={selectSite} />
           <RecentActivity recent={view.recent} sites={view.sites} />
         </div>
         <OperationsSummary stats={view.totals} selected={selected} />

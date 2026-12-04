@@ -16,11 +16,8 @@ export function proxy(request: NextRequest) {
     return NextResponse.redirect(new URL("/login", request.url));
   }
 
-  // Logged in while visiting the login/setup pages → redirect to the main UI
-  if (token && isAuthPage) {
-    return NextResponse.redirect(new URL("/function/tasks", request.url));
-  }
-
+  // The route marker cannot distinguish an administrator from an expired or
+  // disabled member session. Let the auth pages resolve the current state.
   return NextResponse.next();
 }
 

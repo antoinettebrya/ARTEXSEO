@@ -17,8 +17,8 @@ import { SEODashboard } from "./dashboard";
 import { MCPPanel, RegistryPanel } from "./registry";
 import { SEOPageCatalog } from "./page-catalog";
 import { SEODataSync } from "./search-sources";
-import { useSEO, useSEORequest, sitePath } from "./session";
-import { GoalForm, SEOSitesPanel, SEOTasksPanel } from "./tasks";
+import { SEOSiteChooser, useSEO, useSEORequest, sitePath } from "./session";
+import { SEOGoalsPanel, SEOSitesPanel, SEOTasksPanel } from "./tasks";
 import { SEOGrowthPolicy, SEOTopicFindings } from "./topics";
 import { SEOTemplateSources } from "./template-sources";
 import { WordPressApprovals, WordPressAssetsSlot, WordPressExecutions } from "./wordpress";
@@ -62,7 +62,9 @@ export function SEOPage({ children }: { children: ReactNode }) {
     if (id === "assets") return <><SEOSitesPanel /><WordPressAssetsSlot />{site && <><SEOPageCatalog key={site.id} site={site.id} mode="assets" /><SEOTemplateSources key={site.id + "-templates"} site={site.id} /></>}</>;
     if (id === "notify") return <Notice>{t("SEO event subscriptions are awaiting integration.")}</Notice>;
     if (id === "chat-bridge") return <Notice>{t("SEO conversation channels are awaiting integration.")}</Notice>;
+    if (id === "chat") return <SEOGoalsPanel sites={data.sites} enabled={data.shared_tasks_enabled} member={data.member} />;
     if (!site) {
+      if (data.sites.length > 0) return <Notice><SEOSiteChooser /></Notice>;
       return (
         <Notice>
           <p>{t("No approved site is available for this session.")}</p>
@@ -74,8 +76,6 @@ export function SEOPage({ children }: { children: ReactNode }) {
         </Notice>
       );
     }
-    if (id === "chat")
-      return <GoalForm key={site.id} site={site} enabled={data.shared_tasks_enabled} member={data.member} />;
     if (id === "tasks") return <SEOTasksPanel key={site.id} site={site} detail={root !== path} />;
     if (id === "mcp") return <MCPPanel key={site.id} site={site} />;
     if (id === "intercept") return <><SitePolicy /><SEOGrowthPolicy key={site.id} site={site} /><SEOPageCatalog key={site.id + "-policy"} site={site.id} mode="policy" /><SEOTemplateSources key={site.id + "-template-policy"} site={site.id} settings /></>;
@@ -96,7 +96,7 @@ export function SEOPage({ children }: { children: ReactNode }) {
     <section className="mx-auto min-w-0 max-w-screen-2xl space-y-5" data-seo-slot={id}>
       <div className="flex flex-wrap items-start justify-between gap-2 border-b pb-4">
         <h1 className="font-semibold text-2xl tracking-tight">{nav.title}</h1>
-        {site && <span className="max-w-full break-all text-muted-foreground text-sm">{site.origin}</span>}
+        {site && id !== "chat" && <span className="max-w-full break-all text-muted-foreground text-sm">{site.origin}</span>}
       </div>
       {renderSlot()}
     </section>

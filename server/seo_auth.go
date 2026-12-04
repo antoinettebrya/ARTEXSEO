@@ -16,6 +16,10 @@ const seoMemberCookie = "__Host-artex_seo_account"
 
 type seoMemberKey struct{}
 
+func (s *Server) seoMemberLoginEnabled() bool {
+	return s.m != nil && s.m.legacyHistoryOnly && os.Getenv("ARTEX_SEO_SINGLE_OPERATOR") != "1"
+}
+
 func seoMemberFrom(r *http.Request) db.SEOMember {
 	member, _ := r.Context().Value(seoMemberKey{}).(db.SEOMember)
 	return member
@@ -55,7 +59,7 @@ func setSEOMemberCookie(w http.ResponseWriter, token string) {
 }
 
 func (s *Server) resolveSEOMember(r *http.Request) (db.SEOMember, error) {
-	if s.m == nil || !s.m.legacyHistoryOnly || s.engine == nil || s.engine.seoRegistry == nil || seoMemberOrigin(r) == "" {
+	if !s.seoMemberLoginEnabled() || s.engine == nil || s.engine.seoRegistry == nil || seoMemberOrigin(r) == "" {
 		return db.SEOMember{}, db.ErrSEOMemberLogin
 	}
 	cookie, err := r.Cookie(seoMemberCookie)
@@ -66,6 +70,10 @@ func (s *Server) resolveSEOMember(r *http.Request) (db.SEOMember, error) {
 }
 
 func (s *Server) seoMemberLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.seoMemberLoginEnabled() {
+		writeErr(w, http.StatusForbidden, "此部署仅允许使用 ARTEX 管理员账号登录。")
+		return
+	}
 	if !seoMemberSameOrigin(r) {
 		writeErr(w, http.StatusForbidden, "site member sessions require the configured HTTPS origin")
 		return

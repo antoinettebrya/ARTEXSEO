@@ -370,7 +370,7 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 	})
 }
 
-// GET /api/auth/status — reports whether the admin password has been initialised.
+// GET /api/auth/status reports admin initialization and site member login availability.
 // A read failure must answer 503, not initialized:false: on initialized:false the
 // frontend ships the user to /setup to set a password (login/page.tsx); wrapping a
 // database outage in a 200 pushes the user toward overwriting the existing password.
@@ -384,7 +384,11 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"initialized": hash != ""})
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]bool{
+		"initialized":               hash != "",
+		"site_member_login_enabled": s.seoMemberLoginEnabled(),
+	})
 }
 
 // setupTokenOut is where the setup token is printed: the stderr of the process.

@@ -43,7 +43,7 @@ async function mutation(page, suffix, action, expected = 200) {
 
 async function checkOverview(page, administrator) {
   const response = page.waitForResponse((res) => new URL(res.url()).pathname === "/api/seo/v1/overview");
-  await page.goto(base + "/dashboard/?site=" + site);
+  await page.goto(base + "/dashboard/");
   const loaded = await response;
   assert.equal(loaded.status(), 200);
   const overview = await loaded.json();
@@ -151,6 +151,16 @@ async function operator(browser) {
     page.setDefaultTimeout(14000);
 
     await checkOverview(page, true);
+    await page.goto(base + "/chat/?site=beta");
+    const siteSelection = page.locator("#seo-site-selection");
+    const goalTarget = page.getByLabel("目标站点", { exact: true });
+    await goalTarget.waitFor();
+    assert.equal(await siteSelection.inputValue(), "beta");
+    assert.equal(await goalTarget.inputValue(), "");
+    const targets = await goalTarget.locator("option").evaluateAll((options) => options.map((option) => option.value));
+    assert(targets.includes(site));
+    assert(targets.includes("beta"));
+    assert.equal(await page.locator("#seo-goal").count(), 0);
     await page.goto(base + "/system/agents/?site=" + site);
     await page.getByText("seo_goal_analyzer", { exact: true }).waitFor();
     await page.getByRole("link", { name: "Manage model bindings" }).click();
@@ -179,11 +189,12 @@ async function operator(browser) {
     await page.locator("#seo-site-selection").selectOption(site);
     await page.getByText("Release history", { exact: true }).waitFor();
 
-    await page.goto(base + "/function/tasks/?site=" + site);
-    await page.getByRole("button", { name: "New SEO goal" }).click();
+    await page.goto(base + "/chat/?site=beta");
+    await goalTarget.selectOption(site);
     await page.locator("#seo-goal").fill("R5 acceptance control");
     const task = await mutation(page, "/api/seo/v1/tasks",
       () => page.getByRole("button", { name: "Submit SEO goal", exact: true }).click(), 202);
+    assert.equal(task.site_id, site);
     await page.goto(`${base}/function/tasks/detail/?site=${site}&id=${task.id}`);
     const paused = await mutation(page, "/control", () => page.getByRole("button", { name: "Pause", exact: true }).click());
     assert.equal(paused.runtime_state, "paused");
