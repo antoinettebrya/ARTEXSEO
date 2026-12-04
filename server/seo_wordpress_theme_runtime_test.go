@@ -27,7 +27,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-func assertSharedWordPressTemplateRuntime(t *testing.T, staging, driver, socket string, policy themeartifact.Policy, original map[string][]byte, fault *themeFixtureDispatchFault, remote bool) (string, string) {
+func assertSharedWordPressTemplateRuntime(t *testing.T, staging, driver, socket string, policy themeartifact.Policy, original map[string][]byte, fault *themeFixtureDispatchFault, remoteNodes int) (string, string) {
 	t.Helper()
 	ctx := t.Context()
 	site := db.SEOSite{ID: wpFixtureSite, Name: "共享主题验收", Origin: wpFixtureOrigin,
@@ -41,8 +41,8 @@ func assertSharedWordPressTemplateRuntime(t *testing.T, staging, driver, socket 
 		Password: strings.TrimSpace(string(wpFixtureFile(t, "ARTEX_WP_FIXTURE_RELEASE_PASSWORD")))}
 	armSEOReleaseFixture(t, f.s, site, f.owner, seoReleaseWorkflowFixture{transport: scope, credential: credential})
 	runtime := "runtime"
-	if remote {
-		runtime = "runtime-remote"
+	if remoteNodes > 0 {
+		runtime = fmt.Sprintf("runtime-remote-%d", remoteNodes)
 	}
 	storeRoot := filepath.Join(staging, runtime)
 	sourceRoot := filepath.Join(staging, runtime+"-source")
@@ -65,9 +65,15 @@ func assertSharedWordPressTemplateRuntime(t *testing.T, staging, driver, socket 
 	runner := writeSharedThemePreviewRunner(t, staging, driver, storeRoot)
 	config := seoMountedTheme{Site: site.ID, Root: storeRoot, Preview: runner}
 	var replica *isolatedClusterPeer
-	if remote {
-		config.RemoteWorkers, replica = sharedThemeRemoteWorkers(t, staging, sourceRoot, driver, policy)
-		staleCSS.applied = func() bool { return replica.sends.Load() > 0 }
+	if remoteNodes > 0 {
+		port := 9443
+		if remoteNodes == 1 {
+			port = 9444
+		}
+		config.RemoteWorkers, replica = sharedThemeRemoteWorkers(t, staging, sourceRoot, driver, policy, port, remoteNodes > 1)
+		if replica != nil {
+			staleCSS.applied = func() bool { return replica.sends.Load() > 0 }
+		}
 	} else {
 		config.Socket, config.KeyFile = socket, filepath.Join(staging, "key")
 		staleCSS.applied = func() bool { return fault.applies.Load() > 0 }
@@ -162,12 +168,16 @@ FROM seo.template_source_versions WHERE site_id=$1`, site.ID).Scan(&routes); err
 	public := themeArtifactScreens(t, "active", "共享流程已发布", "rgb(175, 195, 214)")
 	assertThemeTemplate(t, public, []byte(nextCode))
 	var releases, verified, pending int
+	wantPending := 1
+	if remoteNodes == 1 {
+		wantPending = 0
+	}
 	if err := f.pg.QueryRowContext(ctx, `SELECT
 (SELECT count(*) FROM seo.template_file_releases WHERE (site_id,task_id)=($1,$2)),
 (SELECT count(*) FROM seo.template_file_release_events WHERE (site_id,task_id)=($1,$2) AND event='verified'),
 (SELECT count(*) FROM seo.template_file_release_events WHERE (site_id,task_id)=($1,$2) AND event='readback_pending')`, site.ID, taskID).
 		Scan(&releases, &verified, &pending); err != nil ||
-		releases != 1 || verified != 1 || pending != 1 || !staleCSS.served.Load() {
+		releases != 1 || verified != 1 || pending != wantPending || staleCSS.served.Load() != (wantPending > 0) {
 		t.Fatalf("expected one verified file operation after stale CSS cache: releases=%d verified=%d pending=%d stale=%v err=%v",
 			releases, verified, pending, staleCSS.served.Load(), err)
 	}
@@ -179,7 +189,7 @@ WHERE (d.site_id,d.task_id,d.action)=($1,$2,'apply')`, site.ID, taskID).Scan(&op
 	if err != nil || state != "verified" {
 		t.Fatalf("public readback failed to verify the original operation: state=%s err=%v", state, err)
 	}
-	if remote {
+	if remoteNodes > 1 {
 		nodes, err := f.pg.SEOTemplateWorkerViews(ctx, site.ID, taskID)
 		if err != nil || len(nodes) != 2 || attempts != 2 || replica.sends.Load() != 2 ||
 			nodes[0].Scope.Worker != "replica-worker" || nodes[0].State != "applied" || nodes[0].ApplyAttempts != 2 ||
@@ -190,6 +200,16 @@ WHERE (d.site_id,d.task_id,d.action)=($1,$2,'apply')`, site.ID, taskID).Scan(&op
 		}
 		t.Logf("isolated multi-node Classic runtime: operation=%s replica_requests=%d wordpress_node_writes=%d verified=%d",
 			operation, replica.sends.Load(), nodes[1].ApplyAttempts, verified)
+	} else if remoteNodes == 1 {
+		nodes, err := f.pg.SEOTemplateWorkerViews(ctx, site.ID, taskID)
+		client, _, clientErr := newSEOThemeWorker(config, policy, config.RemoteWorkers[0].Scope)
+		if err != nil || clientErr != nil || len(nodes) != 0 || attempts != 1 {
+			t.Fatalf("single-remote compatibility: attempts=%d nodes=%+v err=%v client=%v", attempts, nodes, err, clientErr)
+		}
+		info, err := client.Info(ctx)
+		if err != nil || info.CurrentVersion != proof.Target || info.Scope != config.RemoteWorkers[0].Scope {
+			t.Fatalf("real single-remote Worker did not reach the approved generation: %+v %v", info, err)
+		}
 	} else {
 		interrupted := fault.interruption.Load()
 		if interrupted == nil || *interrupted != operation || attempts != 1 || fault.applies.Load() != 1 || fault.statusRequests.Load() < 2 {
@@ -212,7 +232,7 @@ type themeStaleCSSFixture struct {
 func (f *themeStaleCSSFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 	response, err := f.base.RoundTrip(r)
 	if err == nil && response.StatusCode == http.StatusOK && r.URL.Path == "/wp-content/themes/artex-managed/style.css" &&
-		f.applied() && f.served.CompareAndSwap(false, true) {
+		f.applied != nil && f.applied() && f.served.CompareAndSwap(false, true) {
 		response.Body.Close()
 		response.Body = io.NopCloser(strings.NewReader(f.css))
 		response.ContentLength = int64(len(f.css))
@@ -371,7 +391,7 @@ func writeSharedThemePreviewRunner(t *testing.T, staging, driver, store string) 
 		t.Fatal(err)
 	}
 	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
-	env := []string{"NODE_PATH", "ARTEX_WP_CHROMIUM", "ARTEX_WP_FIXTURE_ADDR", "HOME", "DOCKER_HOST", "DOCKER_CONFIG"}
+	env := []string{"NODE_PATH", "ARTEX_WP_CHROMIUM", "ARTEX_WP_FIXTURE_ADDR", "ARTEX_WP_FIXTURE_CLASSIC_ROUTES", "HOME", "DOCKER_HOST", "DOCKER_CONFIG"}
 	lines := []string{"#!/bin/sh", "set -eu"}
 	for _, key := range env {
 		lines = append(lines, "export "+key+"="+quote(os.Getenv(key)))

@@ -175,7 +175,8 @@ jobs:
 
   wordpress:
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    # Keep the required Elementor step within the job on slower runners.
+    timeout-minutes: 65
     permissions:
       contents: read
     services:

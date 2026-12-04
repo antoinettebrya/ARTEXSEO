@@ -11,13 +11,14 @@ async function main() {
   assert.match(address || "", /^127\.0\.0\.1:\d+$/);
   assert.ok(["preview", "preview-frames", "active", "active-styles"].includes(mode));
   const captureFrames = mode === "preview-frames";
-  const routes = ["/", "/artex-theme-article/"];
+  const allowedRoutes = JSON.parse(process.env.ARTEX_WP_FIXTURE_CLASSIC_ROUTES || '["/","/artex-theme-article/"]');
   if (mode === "active-styles") {
     const request = JSON.parse(fs.readFileSync(0, "utf8"));
-    process.stdout.write(JSON.stringify(await readPublicStyles(request, address, origin, routes, "wp-fixture")));
+    process.stdout.write(JSON.stringify(await readPublicStyles(request, address, origin, allowedRoutes, "wp-fixture")));
     return;
   }
-  const probes = captureFrames ? JSON.parse(fs.readFileSync(0, "utf8") || "[]") : [];
+  const { routes = allowedRoutes, probes = [] } = captureFrames ? JSON.parse(fs.readFileSync(0, "utf8")) : {};
+  assert.ok(routes.length >= 1 && routes.length <= 25 && routes.every((route) => allowedRoutes.includes(route)));
   const browser = await chromium.launch({
     executablePath: process.env.ARTEX_WP_CHROMIUM || undefined,
     args: ["--no-sandbox", "--disable-background-networking", "--proxy-server=direct://",
@@ -43,8 +44,11 @@ async function main() {
           assert.equal(result.actual_template_sha256 || source, source);
           result.actual_template_sha256 = source;
           assert.equal(await page.locator("h1").textContent(), label, `${mode} rendering at ${route} (${width}px, ${source})`);
-          if (route !== "/") {
+          if (route === "/artex-theme-article/") {
             await page.getByRole("heading", { name: "原站专题文章", exact: true }).waitFor();
+          } else if (route.startsWith("/classic-impact-")) {
+            const number = route.match(/^\/classic-impact-(\d{2})\/$/)[1];
+            await page.getByRole("heading", { name: "Classic 路由 " + number, exact: true }).waitFor();
           }
           const link = page.getByRole("link", { name: "查看本站专题" });
           assert.equal(new URL(await link.getAttribute("href"), origin).href, origin + "/artex-theme-article/");

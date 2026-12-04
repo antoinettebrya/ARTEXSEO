@@ -33,6 +33,10 @@ func TestWordPressThemeArtifactLifecycle(t *testing.T) {
 	if root == "" || !filepath.IsAbs(root) || !filepath.IsAbs(driver) {
 		t.Fatal("missing disposable WordPress theme mount")
 	}
+	if os.Getenv("ARTEX_WP_FIXTURE_MODE") == "classic-batches" {
+		runClassicBatchRuntimeArtifactFixture(t, root, driver)
+		return
+	}
 	fixture := newWPFixture(t)
 	const originalLabel, deployedLabel = "原版主题模板", "已审核主题模板"
 	original := writeThemeArtifactFixture(t, filepath.Join(root, "original"), originalLabel, false, false)
@@ -134,7 +138,7 @@ func TestWordPressThemeArtifactLifecycle(t *testing.T) {
 	}
 	t.Run("SharedRuntimePreviewVisualAndPublish", func(t *testing.T) {
 		fault.armed.Store(true)
-		operation, payload := assertSharedWordPressTemplateRuntime(t, root, driver, socket, store.Policy, candidate, fault, false)
+		operation, payload := assertSharedWordPressTemplateRuntime(t, root, driver, socket, store.Policy, candidate, fault, 0)
 		// Restore the isolated WordPress baseline so the independent remote
 		// scenario starts with the exact same source, through the original ID.
 		if receipt, err := control.Restore(t.Context(), operation, payload); err != nil || receipt.State != "restored" {
@@ -142,7 +146,7 @@ func TestWordPressThemeArtifactLifecycle(t *testing.T) {
 		}
 	})
 	t.Run("SharedRuntimeRemoteWorkers", func(t *testing.T) {
-		assertSharedWordPressTemplateRuntime(t, root, driver, "", store.Policy, candidate, nil, true)
+		assertSharedWordPressTemplateRuntime(t, root, driver, "", store.Policy, candidate, nil, 2)
 	})
 }
 
@@ -158,13 +162,16 @@ type themeFixtureDispatchFault struct {
 	armed          atomic.Bool
 	interruption   atomic.Pointer[string]
 	applies        atomic.Int32
+	restores       atomic.Int32
 	statusRequests atomic.Int32
+	dropRestore    atomic.Bool
 }
 
 func themeArtifactFixtureRelay(t *testing.T, driver string, fault *themeFixtureDispatchFault) http.Handler {
 	t.Helper()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		command := exec.CommandContext(r.Context(), driver, "request")
+		restoring := false
 		if fault.armed.Load() {
 			payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
 			var packet themeartifact.ControlRequest
@@ -175,6 +182,9 @@ func themeArtifactFixtureRelay(t *testing.T, driver string, fault *themeFixtureD
 			switch packet.Action {
 			case "apply":
 				fault.applies.Add(1)
+			case "restore":
+				fault.restores.Add(1)
+				restoring = true
 			case "status":
 				fault.statusRequests.Add(1)
 				operation := packet.Operation
@@ -200,6 +210,10 @@ func themeArtifactFixtureRelay(t *testing.T, driver string, fault *themeFixtureD
 			return
 		}
 		defer response.Body.Close()
+		if restoring && response.StatusCode == http.StatusOK && fault.dropRestore.CompareAndSwap(true, false) {
+			http.Error(w, "isolated lost response after committed Classic restore", http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(response.StatusCode)
 		_, _ = io.Copy(w, response.Body)

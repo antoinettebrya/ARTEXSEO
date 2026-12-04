@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -23,7 +24,7 @@ import (
 // The first Worker and WordPress share the Linux fixture's native mounted
 // filesystem. The second Worker starts from the same reviewed source in a
 // separate store. Both are enrolled through the regular mTLS configuration.
-func sharedThemeRemoteWorkers(t *testing.T, staging, source, driver string, policy themeartifact.Policy) ([]seoRemoteThemeWorker, *isolatedClusterPeer) {
+func sharedThemeRemoteWorkers(t *testing.T, staging, source, driver string, policy themeartifact.Policy, port int, replica bool) ([]seoRemoteThemeWorker, *isolatedClusterPeer) {
 	t.Helper()
 	installation := currentWPReleasePilot().Remote
 	scope := themeartifact.RemoteScope{Installation: installation, Worker: "wordpress-node"}
@@ -56,7 +57,8 @@ func sharedThemeRemoteWorkers(t *testing.T, staging, source, driver string, poli
 	}
 	serverCert, serverKey := issue(x509.ExtKeyUsageServerAuth, 101)
 	clientCert, clientKey := issue(x509.ExtKeyUsageClientAuth, 102)
-	remoteDir := filepath.Join(staging, "remote-credentials")
+	remoteName := "remote-" + strconv.Itoa(port)
+	remoteDir := filepath.Join(staging, remoteName)
 	if err := os.Mkdir(remoteDir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -76,10 +78,10 @@ func sharedThemeRemoteWorkers(t *testing.T, staging, source, driver string, poli
 	write(remoteDir, "server-cert.pem", serverCert)
 	write(remoteDir, "server-key.pem", serverKey)
 	write(remoteDir, "client-ca.pem", clientCert)
-	const workerDirectory = "/run/artex-fixture/remote"
+	workerDirectory := "/run/artex-fixture/" + remoteName
 	config, err := json.Marshal(map[string]any{
 		"root": "/artex-theme-store/active", "key_file": workerDirectory + "/signing-key", "policy": policy,
-		"remote": map[string]any{"listen": "0.0.0.0:9443", "installation_id": scope.Installation, "worker_id": scope.Worker,
+		"remote": map[string]any{"listen": "0.0.0.0:" + strconv.Itoa(port), "installation_id": scope.Installation, "worker_id": scope.Worker,
 			"tls": themeartifact.TLSFiles{Certificate: workerDirectory + "/server-cert.pem", Key: workerDirectory + "/server-key.pem",
 				CA: workerDirectory + "/client-ca.pem"}},
 	})
@@ -87,7 +89,7 @@ func sharedThemeRemoteWorkers(t *testing.T, staging, source, driver string, poli
 		t.Fatal(err)
 	}
 	write(remoteDir, "worker.json", config)
-	endpoint, err := exec.CommandContext(t.Context(), driver, "remote").CombinedOutput()
+	endpoint, err := exec.CommandContext(t.Context(), driver, "remote", strconv.Itoa(port)).CombinedOutput()
 	address := strings.TrimSpace(string(endpoint))
 	host, _, addressErr := net.SplitHostPort(address)
 	if err != nil || addressErr != nil || host != "127.0.0.1" {
@@ -105,6 +107,9 @@ func sharedThemeRemoteWorkers(t *testing.T, staging, source, driver string, poli
 		info, err := client.Info(t.Context())
 		return err == nil && info.Scope == scope && info.Site == policy.Site
 	})
+	if !replica {
+		return []seoRemoteThemeWorker{first}, nil
+	}
 	second := startIsolatedClusterPeer(t, policy, themeartifact.RemoteScope{Installation: installation, Worker: "replica-worker"}, source,
 		bytes.Repeat([]byte{17}, 32))
 	second.failNextApply.Store(true)

@@ -117,6 +117,13 @@ if len(sys.argv) > 4 and sys.argv[4] == "theme-artifact":
         "TestWordPressThemeArtifactLifecycle/SharedRuntimeRemoteWorkers",
     }
 
+if len(sys.argv) > 4 and sys.argv[4] == "theme-artifact-batches":
+    runtime = "TestWordPressThemeArtifactLifecycle"
+    required = {runtime, *(f"{runtime}/{scenario}" for scenario in (
+        "SharedRuntimeLargeImpactUnixSocket", "SharedRuntimeLargeImpactRemoteNodes",
+        "SharedRuntimeSingleRemoteWorker",
+    ))}
+
 if len(sys.argv) > 4 and sys.argv[4] == "template-directory-runtime":
     required = {"TestWordPressTemplateDirectoryRuntime"}
 
@@ -128,9 +135,12 @@ if len(sys.argv) > 4 and sys.argv[4] == "template-batch-runtime":
 
 if len(sys.argv) > 4 and sys.argv[4] == "template-large-batch-runtime":
     runtime = "TestWordPressTemplateLargeBatchRuntime"
-    required = {runtime, *(f"{runtime}/{scenario}" for scenario in (
-        "257_whole_scope", "257_last_preview_blocked", "512_later_public_mismatch",
-    ))}
+    scenarios = ("257_whole_scope", "257_last_preview_blocked", "512_later_public_mismatch")
+    if len(sys.argv) > 5 and sys.argv[5]:
+        if sys.argv[5] not in scenarios:
+            sys.exit("Unknown required template acceptance scenario")
+        scenarios = (sys.argv[5],)
+    required = {runtime, *(f"{runtime}/{scenario}" for scenario in scenarios)}
 
 if len(sys.argv) > 4 and sys.argv[4] in ("shared-native-block-runtime", "elementor-runtime"):
     if sys.argv[4] == "shared-native-block-runtime":

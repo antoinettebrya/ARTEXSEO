@@ -1,0 +1,75 @@
+name: WordPress extended acceptance
+
+on:
+  push:
+    branches: [seo-rebuild]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wordpress-extended:
+    name: WordPress extended (${{ matrix.scenario }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scenario: classic-batches
+            mode: classic-batches
+            timeout: 40
+          - scenario: 257_whole_scope
+            mode: large-template
+            timeout: 90
+          - scenario: 257_last_preview_blocked
+            mode: large-template
+            timeout: 90
+          - scenario: 512_later_public_mismatch
+            mode: large-template
+            timeout: 120
+    services:
+      postgres:
+        image: postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+        env:
+          POSTGRES_USER: artex
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: artexwordpress
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U artex -d artexwordpress"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artexwordpress?sslmode=disable
+      ARTEX_TEST_REQUIRE_POSTGRES: "1"
+      ARTEX_WP_FIXTURE_REQUIRE_BROWSER: "1"
+      ARTEX_WP_FIXTURE_MODE: ${{ matrix.mode }}
+      ARTEX_WP_LARGE_TEMPLATE_SCENARIO: ${{ matrix.scenario }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Install Chromium runner
+        run: |
+          browser_root="$RUNNER_TEMP/wordpress-browser"
+          npm install --prefix "$browser_root" --no-save --ignore-scripts playwright@1.65.1
+          printf 'NODE_PATH=%s\n' "$browser_root/node_modules" >> "$GITHUB_ENV"
+          browser="$(command -v google-chrome || command -v chromium || true)"
+          if [ -n "$browser" ]; then
+            printf 'ARTEX_WP_CHROMIUM=%s\n' "$browser" >> "$GITHUB_ENV"
+          else
+            "$browser_root/node_modules/.bin/playwright" install --with-deps chromium
+          fi
+      - name: Verify isolated Runtime scenario
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'WordPress extended SHA=%s scenario=%s\n' "$GITHUB_SHA" "$ARTEX_WP_LARGE_TEMPLATE_SCENARIO"
+          bash integrations/wordpress/test/isolated.sh

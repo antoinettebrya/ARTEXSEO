@@ -1,6 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+fixture_mode="${ARTEX_WP_FIXTURE_MODE:-}"
+case "$fixture_mode" in
+  "") ;;
+  classic-batches|large-template)
+    export ARTEX_WP_FIXTURE_REQUIRE_BROWSER=1 ARTEX_TEST_REQUIRE_POSTGRES=1
+    : "${ARTEX_PG_DSN:?A disposable PostgreSQL DSN is required}"
+    node -e 'require.resolve("playwright")'
+    if [ "$fixture_mode" = large-template ]; then
+      case "${ARTEX_WP_LARGE_TEMPLATE_SCENARIO:-}" in
+        257_whole_scope|257_last_preview_blocked|512_later_public_mismatch) ;;
+        *) printf '%s\n' 'A required large-template scenario must be selected' >&2; exit 64 ;;
+      esac
+    fi
+    ;;
+  *) printf '%s\n' 'Unknown WordPress fixture mode' >&2; exit 64 ;;
+esac
 fixture="$(mktemp -d "${RUNNER_TEMP:-/tmp}/artex-r402.XXXXXX")"
 mkdir -m 0755 "$fixture/theme-store"
 prefix="artex-$(basename "$fixture" | tr '[:upper:]' '[:lower:]')"
@@ -165,6 +181,44 @@ if [ "$#" -ne 0 ]; then
   exit
 fi
 
+prepare_release_fixture() {
+  {
+    printf '#!/usr/bin/env bash\nset -euo pipefail\nprefix=%q\nwp_cli_image=%q\n' "$prefix" "$wp_cli_image"
+    declare -f wp
+    printf 'wp "$@"\n'
+  } > "$fixture/wp-cli"
+  chmod 700 "$fixture/wp-cli"
+  export ARTEX_WP_FIXTURE_RELEASE_CLI="$fixture/wp-cli"
+  wp role create artexseo-release 'ARTEXSEO Release Fixture'
+  wp cap add artexseo-release read edit_posts artexseo_release_posts artexseo_update_published_posts
+  release_user="$(wp user create fixture-release fixture-release@example.test --role=artexseo-release --porcelain)"
+  (set -o noclobber; umask 077; wp user application-password create fixture-release artex-r504 --porcelain > "$fixture/release-password")
+  (set -o noclobber; umask 077; wp user application-password create fixture-admin artex-r504-manual-edit --porcelain > "$fixture/release-admin")
+  export ARTEX_WP_FIXTURE_RELEASE_PASSWORD="$fixture/release-password"
+  export ARTEX_WP_FIXTURE_RELEASE_ADMIN="$fixture/release-admin"
+}
+
+prepare_block_template_preview() {
+  docker exec "$prefix-wp" mkdir -p /var/www/html/wp-content/mu-plugins
+  docker cp integrations/wordpress/test/block-template-preview.php "$prefix-wp:/var/www/html/wp-content/mu-plugins/artex-block-preview.php"
+  check PHP_block_template_preview_fixture docker exec --user 33:33 "$prefix-wp" php -l /var/www/html/wp-content/mu-plugins/artex-block-preview.php
+  wp cap add artexseo-release artexseo_discover_templates artexseo_deploy_block_templates
+}
+
+case "$fixture_mode" in
+  classic-batches)
+    prepare_release_fixture
+    source integrations/wordpress/test/theme-artifact-fixture.sh
+    exit
+    ;;
+  large-template)
+    prepare_release_fixture
+    prepare_block_template_preview
+    source integrations/wordpress/test/block-template-runtime.sh
+    exit
+    ;;
+esac
+
 # The legacy fixture verifies read and deny-only behavior through real REST.
 # shellcheck source=integrations/wordpress/test/legacy-rest.sh
 source integrations/wordpress/test/legacy-rest.sh
@@ -223,18 +277,7 @@ install_german_core_translations() {
 if (!in_array("de_DE", get_available_languages(), true)) { WP_CLI::error("Missing German translations"); }'
 }
 check German_core_translations install_german_core_translations
-{
-  printf '#!/usr/bin/env bash\nset -euo pipefail\nprefix=%q\nwp_cli_image=%q\n' "$prefix" "$wp_cli_image"
-  declare -f wp
-  printf 'wp "$@"\n'
-} > "$fixture/wp-cli"
-chmod 700 "$fixture/wp-cli"
-export ARTEX_WP_FIXTURE_RELEASE_CLI="$fixture/wp-cli"
-wp role create artexseo-release 'ARTEXSEO Release Fixture'
-wp cap add artexseo-release read edit_posts artexseo_release_posts artexseo_update_published_posts
-release_user="$(wp user create fixture-release fixture-release@example.test --role=artexseo-release --porcelain)"
-(set -o noclobber; umask 077; wp user application-password create fixture-release artex-r504 --porcelain > "$fixture/release-password")
-(set -o noclobber; umask 077; wp user application-password create fixture-admin artex-r504-manual-edit --porcelain > "$fixture/release-admin")
+prepare_release_fixture
 set_bridge_config "define('ARTEXSEO_BRIDGE_SITE_ID', 'wp-fixture');
 define('ARTEXSEO_PILOT_USER_ID', $release_user);
 define('ARTEXSEO_BRIDGE_RELEASE_ENABLED', true);
@@ -242,8 +285,6 @@ define('ARTEXSEO_BRIDGE_RELEASE_PATHS', array('/r504-release/', '/r504-workflow/
     '/guides/how-to/r602-release/', '/guides/how-to/r602-draft/',
     '/r621-recapture/', '/r621-source-drift/', '/r621-structured/', '/r621-legacy/'));
 define('ARTEXSEO_BRIDGE_RELEASE_RESTORE', true);"
-export ARTEX_WP_FIXTURE_RELEASE_PASSWORD="$fixture/release-password"
-export ARTEX_WP_FIXTURE_RELEASE_ADMIN="$fixture/release-admin"
 export ARTEX_WP_FIXTURE_RELEASE_COMMAND="$fixture/release-command.json"
 export ARTEX_WP_FIXTURE_BODY_COMMAND="$fixture/body-command.json"
 export ARTEX_WP_FIXTURE_RELEASE_REQUIRED=1

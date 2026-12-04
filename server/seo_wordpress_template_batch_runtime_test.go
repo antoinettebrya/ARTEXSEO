@@ -467,13 +467,16 @@ FROM seo.template_preview_batches WHERE task_id=$1`, taskID).Scan(&previewSizes)
 		t.Fatal(err)
 	}
 	if scenario == "last_preview_blocked" {
-		var count int
-		err := f.pg.QueryRowContext(ctx, `SELECT count(*) FROM seo.template_dispatches WHERE task_id=$1`, taskID).Scan(&count)
-		if err != nil || count != 0 || scope.posts.Load() != 0 || previewSizes != beforeLastSizes {
-			t.Fatalf("last failed preview applied or rewrote an earlier batch: dispatches=%d posts=%d previews=%s err=%v",
-				count, scope.posts.Load(), previewSizes, err)
+		var dispatches, frames int
+		err := f.pg.QueryRowContext(ctx, `SELECT
+(SELECT count(*) FROM seo.template_dispatches WHERE task_id=$1),
+(SELECT count(*) FROM seo.template_preview_batch_frames WHERE task_id=$1)`, taskID).Scan(&dispatches, &frames)
+		if err != nil || dispatches != 0 || scope.posts.Load() != 0 || previewSizes != beforeLastSizes || frames != beforeLast*2 {
+			t.Fatalf("last failed preview applied or rewrote an earlier batch: dispatches=%d posts=%d previews=%s frames=%d err=%v",
+				dispatches, scope.posts.Load(), previewSizes, frames, err)
 		}
-		t.Logf("Chromium rendered the final route and rejected the proposal after %d archived preview batches, with zero WordPress writes", lastBatch-1)
+		t.Logf("isolated coverage: routes=%d archived_preview_batches=%d/%d dual_viewport_frames=%d bridge_apply=0 bridge_restore=0",
+			routeCount, lastBatch-1, lastBatch, frames)
 		return
 	}
 	if previewSizes != fullSizes {
@@ -562,7 +565,8 @@ echo $part->wp_id ? get_post_field('post_content', $part->wp_id, 'raw') : $part-
 		if scope.posts.Load() != 1 || !strings.Contains(actual, "已批准的跨批正文") || !styled {
 			t.Fatalf("expected one real deploy of the shared part: sends=%d", scope.posts.Load())
 		}
-		t.Logf("one apply and %d routes verified across %d batches after reloading the shared runtime", routeCount, lastBatch)
+		t.Logf("isolated coverage: routes=%d preview_batches=%d dual_viewport_frames=%d bridge_apply=1 bridge_restore=0 apply_readback_routes=%d runtime_resumed=true",
+			routeCount, lastBatch, len(preview.Frames), routeCount)
 		return
 	}
 	checkReadback("apply", beforeLastSizes)
@@ -580,7 +584,8 @@ WHERE task_id=$1 AND action='apply' AND result='mismatch' AND batch_number=$2 AN
 		t.Fatalf("conditioned restore not reconciled: sends=%d dropped=%d receipt lookups=%d cached=%d mismatches=%d",
 			scope.posts.Load(), scope.dropped.Load(), scope.lookups.Load(), scope.stale.Load(), mismatches)
 	}
-	t.Logf("late route mismatch confirmed %d times, one apply, one conditional restore, both original receipts reconciled", mismatches)
+	t.Logf("isolated coverage: routes=%d preview_batches=%d dual_viewport_frames=%d bridge_apply=1 bridge_restore=1 apply_readback_routes=%d restore_readback_routes=%d confirmed_mismatches=%d lost_responses=%d original_receipt_lookups=%d",
+		routeCount, lastBatch, len(preview.Frames), beforeLast, routeCount, mismatches, scope.dropped.Load(), scope.lookups.Load())
 }
 
 type templateBatchFixtureTransport struct {

@@ -12,7 +12,7 @@ define('ARTEXSEO_BRIDGE_RELEASE_PATHS', array('/artex-theme-article/'));"
 # Cross-kernel desktop file sharing does not provide coherent symlink renames.
 classic_worker_arch="$(docker image inspect "$wp_image" --format '{{.Architecture}}')"
 CGO_ENABLED=0 GOOS=linux GOARCH="$classic_worker_arch" go build -o "$fixture/artexseo-theme-worker" ./cmd/artexseo-theme-worker
-docker run -d --name "$prefix-theme-worker" --network "$prefix" -p 127.0.0.1::9443 \
+docker run -d --name "$prefix-theme-worker" --network "$prefix" -p 127.0.0.1::9443 -p 127.0.0.1::9444 \
   -v "$prefix-theme-store:/artex-theme-store:rw" --entrypoint /bin/sh "$wp_image" -c 'exec tail -f /dev/null' >/dev/null
 docker cp "$fixture/artexseo-theme-worker" "$prefix-theme-worker:/usr/local/bin/artexseo-theme-worker"
 docker exec "$prefix-theme-worker" mkdir -m 0700 -p /run/artex-fixture
@@ -36,11 +36,13 @@ case "$1" in
     exit 1
     ;;
   remote)
-    docker exec "$worker" mkdir -m 0700 -p /run/artex-fixture/remote
-    docker cp "$staging/remote-credentials/." "$worker:/run/artex-fixture/remote"
-    docker exec "$worker" chmod 600 /run/artex-fixture/remote/signing-key /run/artex-fixture/remote/server-key.pem
-    docker exec -d "$worker" artexseo-theme-worker -config /run/artex-fixture/remote/worker.json
-    docker port "$worker" 9443/tcp
+    case "${2:-}" in 9443|9444) port="$2" ;; *) exit 64 ;; esac
+    remote="/run/artex-fixture/remote-$port"
+    docker exec "$worker" mkdir -m 0700 -p "$remote"
+    docker cp "$staging/remote-$port/." "$worker:$remote"
+    docker exec "$worker" chmod 600 "$remote/signing-key" "$remote/server-key.pem"
+    docker exec -d "$worker" artexseo-theme-worker -config "$remote/worker.json"
+    docker port "$worker" "$port/tcp"
     ;;
   preview)
     docker exec "$worker" mkdir -p /artex-theme-store/preview
@@ -93,9 +95,16 @@ export ARTEX_WP_FIXTURE_ARTIFACT_REQUIRED=1
 export ARTEX_WP_FIXTURE_ARTIFACT_ROOT="$fixture/theme-store"
 export ARTEX_WP_FIXTURE_ARTIFACT_LINT="$fixture/theme-lint"
 export ARTEX_WP_FIXTURE_ARTIFACT_DRIVER="$fixture/theme-driver"
-if go test -json -race -p 1 -count=1 ./server -run '^TestWordPressThemeArtifactLifecycle$' > "$fixture/theme-artifact-tests.json"; then
+classic_batch_cases='^(SharedRuntimeLargeImpactUnixSocket|SharedRuntimeLargeImpactRemoteNodes|SharedRuntimeSingleRemoteWorker)$'
+classic_artifact_result=theme-artifact
+classic_artifact_filter=(-run '^TestWordPressThemeArtifactLifecycle$' -skip "^TestWordPressThemeArtifactLifecycle$/${classic_batch_cases}")
+if [ "${ARTEX_WP_FIXTURE_MODE:-}" = classic-batches ]; then
+  classic_artifact_result=theme-artifact-batches
+  classic_artifact_filter=(-run "^TestWordPressThemeArtifactLifecycle$/${classic_batch_cases}")
+fi
+if go test -json -race -p 1 -count=1 ./server "${classic_artifact_filter[@]}" > "$fixture/theme-artifact-tests.json"; then
   go_result=0
 else
   go_result=$?
 fi
-python3 integrations/wordpress/test/go-results.py "$fixture/theme-artifact-tests.json" "$results" "$go_result" theme-artifact
+python3 integrations/wordpress/test/go-results.py "$fixture/theme-artifact-tests.json" "$results" "$go_result" "$classic_artifact_result"
