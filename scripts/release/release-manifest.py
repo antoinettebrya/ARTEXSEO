@@ -118,7 +118,7 @@ def main():
     schemas = sorted((ROOT / "integrations" / "wordpress").glob("wordpress-*.schema.json"))
     manifest = {
         "format": "ARTEXSEOReleaseManifest@1",
-        "designation": "R6-RC1" if version == "1.0.0-rc.1" else None,
+        "designation": {"1.0.0-rc.1": "R6-RC1", "1.0.0-rc.2": "R6-RC1.1"}.get(version),
         "version": version, "tag": f"v{version}", "git_sha": args.revision,
         "repository": REPOSITORY, "published": not args.dry_run,
         "images": {"center": f"{IMAGE}@{args.image_digest}", "preview": f"{IMAGE}-preview@{args.preview_image_digest}"},
@@ -142,6 +142,13 @@ def main():
         },
         "support": f"https://github.com/{REPOSITORY}/issues",
     }
+    if version == "1.0.0-rc.2":
+        manifest["compatibility"]["deployment_qualification"] = {
+            "previous_candidate": {"version": "1.0.0-rc.1", "git_sha": "5ec44791f611d5687188bc266bf8657e8255f797"},
+            "classic": "verified generations readable by a separate PHP UID under the worker's umask 0077",
+            "preview": "candidate preview and public style readback after abnormal renderer restart",
+            "legacy_post_metadata": "archived plain-body and SEO evidence, a new task and independent QA before update",
+        }
     output = args.dist / "release-manifest.json"
     output.write_text(json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
     (args.dist / "SHA256SUMS").write_text("".join(f"{digest(file)}  {file.name}\n" for file in [*archives, sbom, output]))

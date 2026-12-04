@@ -6,7 +6,7 @@ on:
     inputs:
       version:
         description: "要验证的语义版本。手动运行只产出工作流制品。"
-        default: v1.0.0-rc.1
+        default: v1.0.0-rc.2
         required: true
         type: string
 
@@ -225,11 +225,18 @@ jobs:
         run: |
           set -euo pipefail
           image=artexseo-preview:release-check
+          packages=()
+          if ! command -v certutil >/dev/null; then
+            packages+=(libnss3-tools)
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] && ! command -v skopeo >/dev/null; then
+            packages+=(skopeo)
+          fi
+          if (( ${#packages[@]} )); then
+            sudo apt-get update
+            sudo apt-get install -y "${packages[@]}"
+          fi
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            if ! command -v skopeo >/dev/null; then
-              sudo apt-get update
-              sudo apt-get install -y skopeo
-            fi
             skopeo --override-os linux --override-arch amd64 copy \
               oci-archive:/tmp/artexseo-preview.oci.tar "docker-daemon:$image"
           else
@@ -250,8 +257,10 @@ jobs:
     needs: [source, binaries]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
     env:
-      PREVIOUS: 03c0e15600d30d0114e0c823341df74c70db496c
       TAG: ${{ needs.source.outputs.version }}
       REVISION: ${{ needs.source.outputs.revision }}
     steps:
@@ -259,43 +268,34 @@ jobs:
         with:
           ref: ${{ needs.source.outputs.revision }}
           persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@v4
         with:
-          ref: 03c0e15600d30d0114e0c823341df74c70db496c
-          path: previous
-          persist-credentials: false
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version-file: go.mod
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: previous/web/package-lock.json
+          name: release-artifacts
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: antoinettebrya/ARTEXSEO
+          run-id: '47276114753' # Accepted R6-RC1 (5ec44791)
+          path: ${{ runner.temp }}/previous
       - uses: actions/download-artifact@v4
         with:
           name: pkg-linux-amd64
           path: ${{ runner.temp }}/candidate
-      - name: Package the previous accepted source
-        working-directory: previous
-        env:
-          ARTEX_PACKAGE: "1"
-          ARTEX_COMPRESS: "0"
-          ARTEX_PACKAGE_DIR: ${{ runner.temp }}/previous
-          ARTEX_OUTPUT_DIR: ${{ runner.temp }}/previous
+      - name: Verify previous accepted release archive
+        working-directory: ${{ runner.temp }}/previous
         run: |
-          test "$(git rev-parse HEAD)" = "$PREVIOUS"
-          ARTEX_BUILD_VERSION="$PREVIOUS" ./build.sh --target linux/amd64
+          sha256sum --check <<'SUMS'
+          20479a7d6c04bb789bb59c1bb43570d0e34c2c2703198c827a7fab0978b0c7bc  release-manifest.json
+          ee83395f0b19bdfdd9cb581dc5257532e2e7fc5c2fabd3553eb6ed2d919c1183  artexseo-1.0.0-rc.1-linux-amd64.zip
+          SUMS
       - name: Verify clean installation, upgrade and restored encrypted data
         run: |
           test "$(git rev-parse HEAD)" = "$REVISION"
           migration="$(LC_ALL=C ls db/seo_migrations/[0-9]*_*.sql | tail -1)"
           migration="${migration##*/}"
           candidate="$RUNNER_TEMP/candidate/artexseo-${TAG#v}-linux-amd64.zip"
-          previous="$RUNNER_TEMP/previous/artex-$PREVIOUS-linux-amd64.zip"
+          previous="$RUNNER_TEMP/previous/artexseo-1.0.0-rc.1-linux-amd64.zip"
           sha256sum "$candidate" "$previous"
           python3 scripts/release/verify-center-artifacts.py \
-            --previous-zip "$previous" --previous-version "$PREVIOUS" --previous-seo 0063 \
+            --previous-zip "$previous" --previous-version v1.0.0-rc.1 --previous-seo 0064 \
             --candidate-zip "$candidate" --candidate-version "$TAG" --candidate-seo "${migration%%_*}"
 
   verify-wordpress-artifacts:

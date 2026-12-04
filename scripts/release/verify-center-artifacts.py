@@ -372,7 +372,7 @@ def main():
     parser.add_argument("--previous-version", required=True)
     parser.add_argument("--previous-seo", default="0063")
     parser.add_argument("--candidate-zip", type=Path, required=True)
-    parser.add_argument("--candidate-version", default="v1.0.0-rc.1")
+    parser.add_argument("--candidate-version", default="v1.0.0-rc.2")
     parser.add_argument("--candidate-seo", required=True)
     args = parser.parse_args()
     for candidate in (args.previous_version, args.candidate_version):

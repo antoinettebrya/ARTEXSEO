@@ -1,6 +1,6 @@
-# ARTEXSEO R6-RC1 安装、升级和恢复
+# ARTEXSEO R6-RC1.1 安装、升级和恢复
 
-R6-RC1 的语义版本为 `v1.0.0-rc.1`。正式安装从经过核验的发布清单取对应制品。手动运行发布工作流得到的清单标注 `published: false`，其中的镜像由工作流提供 OCI 归档。
+R6-RC1.1 的候选版本为 `v1.0.0-rc.2`。正式安装从经过核验的发布清单取对应制品。手动运行发布工作流得到的清单标注 `published: false`，其中的镜像由工作流提供 OCI 归档。
 
 [ARTEXSEO 发布](https://github.com/antoinettebrya/ARTEXSEO/releases) · [支持](https://github.com/antoinettebrya/ARTEXSEO/issues)
 
@@ -15,7 +15,7 @@ sha256sum --check SHA256SUMS
 macOS 使用 `shasum -a 256 -c SHA256SUMS`。使用 GitHub CLI 核验使用的 ZIP 的构建出处：
 
 ```bash
-gh attestation verify artexseo-install-1.0.0-rc.1.zip --repo antoinettebrya/ARTEXSEO
+gh attestation verify artexseo-install-1.0.0-rc.2.zip --repo antoinettebrya/ARTEXSEO
 ```
 
 按实际安装平台选择 Linux 或 macOS 的中心 ZIP。镜像和 Theme Worker 支持 Linux amd64、arm64。Windows 使用 Linux 容器或 WSL2。安装 ZIP 包含 Compose、配置示例、生成版加载器和隔离预览组件。Bridge ZIP 通过 WordPress 的插件安装入口上传。
@@ -36,8 +36,8 @@ curl --fail --silent http://127.0.0.1:8787/api/health
 
 ```bash
 skopeo inspect --raw oci-archive:artexseo-center.oci.tar | sha256sum
-skopeo --override-os linux --override-arch amd64 copy oci-archive:artexseo-center.oci.tar docker-daemon:artexseo-center:rc1-local
-export ARTEXSEO_IMAGE=artexseo-center:rc1-local
+skopeo --override-os linux --override-arch amd64 copy oci-archive:artexseo-center.oci.tar docker-daemon:artexseo-center:rc2-local
+export ARTEXSEO_IMAGE=artexseo-center:rc2-local
 docker compose up -d --wait
 ```
 
@@ -52,6 +52,8 @@ docker compose up -d --wait
 默认沿用站点现有 SEO 输出。若站点使用 WordPress 核心标题输出，在确认没有 SEO 插件接管后，可在站点私有配置中启用 `ARTEXSEO_BRIDGE_SEO_METADATA_ENABLED`，并由站点所有者在中心发布策略中选择 Bridge 原生输出。WordPress 连接会报告适配器能力。启用 Yoast、Rank Math 等冲突插件时保留原插件输出，Bridge 拒绝新的 SEO 字段操作。经典主题需调用 `wp_head()` 并声明 `title-tag`。 [SEO 字段部署与验收](architecture-freeze/RC1_SEO_FIELDS.md)
 
 Classic 文件发布需要站点侧 Theme Worker。解压适配 VPS 架构的 Worker ZIP，运行 `artexseo-theme-worker -version` 核对版本。以专用用户安装 `worker.example.json` 和 systemd 示例。填入该站点的唯一 Worker 身份、安装 UUID、授权路径、主题、文件列表和策略修订。密钥以只读私有文件保存。Worker 用 HTTPS 双向 TLS 验证中心端，用独立操作密钥核对操作许可。所有节点需要同步时钟。
+
+Worker 与 PHP 使用不同的系统账号，Worker 服务继续使用 `UMask=0077`。代际存储根由 Worker 所有，赋予 PHP 到达 `current` 所需的逐级目录遍历权限，例如 Worker 持有的根目录可使用 `0711`。已验证代际内的目录和文件分别可读至 `0755` 和 `0644`，PHP 以只读权限访问主题文件。操作回执、运行目录、配置和密钥仍由 Worker 私有目录及文件权限保护。安装及升级后，使用 PHP 的实际账号检查当前代际和嵌套样式，再在隔离站验证发布与恢复。
 
 在同一文件系统初始化工作目录，并让 WordPress 指向经过验证的当前代际。把安装 ZIP 的 `artexseo-theme-artifact-loader.php` 安装为该站点专用 MU 插件，按以下文档设置代际路径和主题名称。多节点使用同一安装 UUID、独立节点身份及凭据。 [Theme Worker 运维合同](architecture-freeze/R6_04C_3_REMOTE_THEME_OPERATIONS.md)
 
@@ -77,9 +79,13 @@ docker compose -f preview/compose.yml up -d
 docker compose -f compose.yml -f preview/center.compose.yml up -d --wait
 ```
 
+预览进程使用专用的持久套接字目录。服务重启时先取得该目录的进程锁，只有确认为同一所属 UID 且无监听的 Unix 套接字才按原路径回收。目录冲突时先核对容器实例、挂载路径及所有者。
+
 证据不足、主题版本不同、快照未准备或无法独立回读时，任务将等待或进入明确的失败状态。常见排查顺序是检查套接字、浏览器与 WordPress 日志、已验证代际、精确公开路由、TLS 和资源版本。快照不可访问时保留原发布版本。
 
 ## 5. 升级和回退
+
+RC2 升级演练以已验收的 `v1.0.0-rc.1` 制品和迁移 0064 为起点。请从旧版工作流取得原清单和原制品。 [RC1 验收记录与制品](https://github.com/antoinettebrya/ARTEXSEO/actions/runs/47276114753)
 
 升级前暂停站点自动运行，核对是否有未确定的发布、恢复或回执查询。完成现有对账后停止中心服务并记录已验证的上一个制品和摘要。备份 PostgreSQL、`data`、`keys`、站点授权配置、部署配置和主题代际存储。为 WordPress 分别生成其数据库和文件备份。主题 Worker 的版本、配置及操作回执也纳入备份。
 
@@ -89,6 +95,12 @@ docker compose -f compose.yml -f preview/center.compose.yml up -d --wait
 
 ## 6. 从源码复核发行制品
 
-在 `seo-rebuild` 发起 `release` 手动工作流并填写 `v1.0.0-rc.1`，下载 `release-artifacts` 和 `oci-images`。手动工作流只构建和上传 GitHub Actions 制品。可在隔离容器从 OCI 归档导入镜像，并按清单 SHA 测试启动。测试期间由原站点试点规则约束外部调用。
+在 `seo-rebuild` 发起 `release` 手动工作流并填写 `v1.0.0-rc.2`，下载 `release-artifacts` 和 `oci-images`。手动工作流只构建和上传 GitHub Actions 制品。可在隔离容器从 OCI 归档导入镜像，并按清单 SHA 测试启动。测试期间由原站点试点规则约束外部调用。
 
-本地复核源码 ZIP 时，可按目标平台设置 `ARTEX_BUILD_VERSION=v1.0.0-rc.1 ARTEX_PACKAGE=1` 后运行 `./build.sh --target linux/amd64`。附加包使用 `python3 scripts/release/package-addons.py --version v1.0.0-rc.1 --output dist`。可复用原 GitHub provenance、SBOM 与 SHA-256 结果核对软件包与源码。
+本地复核源码 ZIP 时，可按目标平台设置 `ARTEX_BUILD_VERSION=v1.0.0-rc.2 ARTEX_PACKAGE=1` 后运行 `./build.sh --target linux/amd64`。附加包使用 `python3 scripts/release/package-addons.py --version v1.0.0-rc.2 --output dist`。可复用原 GitHub provenance、SBOM 与 SHA-256 结果核对软件包与源码。
+
+### RC2 单站资格
+
+隔离作业验证分离账号下的主题读取、发布与恢复，验证旧文章缺少 SEO 摘要时由归档证据续接至新任务和独立审核，并验证预览容器异常重启后的候选预览与公开样式回读。以精确提交的作业和制品清单为验收依据。
+
+实际单站仍需登记目标站和授权范围，接通真实模型与数据，核对安装身份和输出适配器，再完成新文、旧文、主题和备份恢复的现场证据。WRT-30 依据该站的试点证据放行。
