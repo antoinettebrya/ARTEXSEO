@@ -124,6 +124,7 @@ func TestWordPressRC1SEO(t *testing.T) {
 			}
 		}
 	})
+	t.Run("ExistingPlainMetadataRecapture", testRC1PlainMetadataRecapture)
 	t.Run("ExistingManagedPage", func(t *testing.T) {
 		runWordPressManagedWorkflowFixture(t, "/rc1-seo-existing/", "rc1-seo-existing", false, 1, false, true)
 	})

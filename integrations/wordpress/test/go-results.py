@@ -52,7 +52,8 @@ if os.environ.get("ARTEX_WP_FIXTURE_REQUIRE_BROWSER") == "1":
 
 if len(sys.argv) > 4 and sys.argv[4] == "rc1-seo":
     runtime = "TestWordPressRC1SEO"
-    required = {runtime, runtime + "/CreateWithImageAndIndependentQA", runtime + "/ExistingManagedPage"}
+    required = {runtime, runtime + "/CreateWithImageAndIndependentQA", runtime + "/ExistingManagedPage",
+                runtime + "/ExistingPlainMetadataRecapture"}
 
 if len(sys.argv) > 4 and sys.argv[4] == "v3":
     workflow = "TestWordPressR504/SharedWorkflowAndMonitoring"

@@ -26,14 +26,11 @@ func (x *SEOReleaseTx) SourceRecaptured() (bool, error) {
 func (x *SEOReleaseTx) ArchiveSourceRecapture(a *SEOAutonomousApproval, c SEOBridgeConnection, object wordpress.ReleaseObject,
 	public wordpress.PublicPage, original *SEOOriginalContent, existing *SEOReleaseExecution) error {
 	run := x.run
-	adapter, version := run.SEOFieldsCapability()
-	metadataRefresh := adapter != "" && run.Original != nil && run.Original.WordPressSEOHash == "" &&
-		object.Fields.SEOAdapter == adapter && object.Fields.SEOAdapterVersion == version &&
-		original != nil && original.WordPressSEOHash != "" && original.WordPressSEOHash == object.Fields.SEOSourceHash() &&
-		(run.Original.WordPressBodyHash == "" || run.Original.WordPressBodyHash == original.WordPressBodyHash)
-	if run.Mode != "update" || run.Original == nil || run.Original.WordPressBodyHash != "" && !metadataRefresh || run.RefreshedFrom != "" ||
-		a.SiteID != run.SiteID || a.TaskID != run.TaskID || c.Site != run.SiteID || original == nil ||
-		(original.WordPressEditMode != SEOBodyPreserveSlots && !(metadataRefresh && original.WordPressEditMode == SEOBodyPlain)) || original.WordPressBodyHash != wordpress.Hash([]byte(object.Fields.Content)) ||
+	adapter, revision := run.SEOFieldsCapability()
+	if !validSEOSourceRecapture(run, original) || a.SiteID != run.SiteID || a.TaskID != run.TaskID || c.Site != run.SiteID ||
+		original.WordPressBodyHash != wordpress.Hash([]byte(object.Fields.Content)) ||
+		adapter != "" && (!object.Fields.ValidSEO() || object.Fields.SEOAdapter != adapter ||
+			object.Fields.SEOAdapterVersion != revision || original.WordPressSEOHash != object.Fields.SEOSourceHash()) ||
 		object.Fields.Status != "publish" || object.URL != run.TargetURL || public.URL != run.TargetURL ||
 		public.Status != 200 || public.BodyStatus != "matched" {
 		return ErrSEOAutonomousConflict
@@ -76,6 +73,29 @@ ON CONFLICT DO NOTHING`, run.SiteID, g.ID)
 	return err
 }
 
+// A plain article is eligible only to backfill missing V4 metadata evidence.
+// Older structured captures can still recover a missing raw-body identity.
+func validSEOSourceRecapture(prior *SEOContentRun, captured *SEOOriginalContent) bool {
+	if prior.Mode != "update" || prior.PageUpdate != nil || prior.RefreshedFrom != "" || prior.Original == nil ||
+		captured == nil || !wordpress.ValidHash(captured.WordPressBodyHash) {
+		return false
+	}
+	source := prior.Original
+	adapter, revision := prior.SEOFieldsCapability()
+	if adapter == "" {
+		return source.WordPressBodyHash == "" && captured.WordPressSEOHash == "" &&
+			captured.WordPressEditMode == SEOBodyPreserveSlots
+	}
+	if adapter != wordpress.BridgeNativeSEO || !wordpress.ValidHash(revision) || !wordpress.ValidHash(captured.WordPressSEOHash) ||
+		source.WordPressSEOHash != "" && source.WordPressSEOHash != captured.WordPressSEOHash ||
+		source.WordPressBodyHash != "" && source.WordPressBodyHash != captured.WordPressBodyHash {
+		return false
+	}
+	metadataRefresh := source.WordPressSEOHash == ""
+	return metadataRefresh && captured.WordPressEditMode == SEOBodyPlain ||
+		(source.WordPressBodyHash == "" || metadataRefresh) && captured.WordPressEditMode == SEOBodyPreserveSlots
+}
+
 const seoSourceRecaptureAdmission = `FROM seo.release_source_recaptures r
 JOIN seo.sites site ON site.id=r.site_id AND site.status='active'
 JOIN seo.tasks prior ON (prior.site_id,prior.id)=(r.site_id,r.task_id)
@@ -84,6 +104,7 @@ JOIN public.tasks task ON task.id=prior.shared_task_id AND task.status='done' AN
 JOIN seo.autonomous_content_runs source ON (source.site_id,source.task_id)=(r.site_id,r.task_id)
 JOIN seo.autonomous_approvals a ON (a.site_id,a.task_id,a.id)=(r.site_id,r.task_id,r.approval_id)
 JOIN seo.pages p ON (p.site_id,p.id,p.latest_version_id)=(r.site_id,r.page_id,r.page_version_id)
+JOIN seo.page_versions captured ON (captured.site_id,captured.page_id,captured.id)=(r.site_id,r.page_id,r.page_version_id)
 JOIN seo.cms_connections c ON (c.site_id,c.id,c.revision)=(r.site_id,r.connection_id,r.connection_revision)
  AND c.status='verified' AND c.is_current AND c.bridge_v2 AND c.canonical_origin=site.origin
 JOIN seo.cms_capabilities cap ON (cap.site_id,cap.connection_id,cap.revision)=(r.site_id,r.connection_id,r.connection_revision)
@@ -147,15 +168,37 @@ func (d *DB) CreateSEOSourceRecaptureTask(ctx context.Context, r SEOSourceRecapt
 }
 
 func bindSEOSourceRecapture(ctx context.Context, tx *sql.Tx, r *SEOSourceRecapture, run *SEOContentRun) error {
-	var found bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 `+seoSourceRecaptureAdmission+`
- AND (r.site_id,r.task_id,r.page_id,r.page_version_id)=($1,$2,$3,$4) AND source.target_path=$5)`,
-		r.Site, r.Task, run.PageID, run.PageVersion, run.TargetPath).Scan(&found)
+	if run.SiteID != r.Site || run.Mode != "update" || run.ReleasePolicy == nil || run.Original == nil {
+		return ErrSEOAutonomousConflict
+	}
+	var previous, capture []byte
+	err := tx.QueryRowContext(ctx, `SELECT source.record,captured.record `+seoSourceRecaptureAdmission+`
+ AND (r.site_id,r.task_id,r.page_id,r.page_version_id)=($1,$2,$3,$4) AND source.target_path=$5`,
+		r.Site, r.Task, run.PageID, run.PageVersion, run.TargetPath).Scan(&previous, &capture)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrSEOAutonomousConflict
+	}
 	if err != nil {
 		return err
 	}
-	if !found || run.SiteID != r.Site || run.Mode != "update" || run.ReleasePolicy == nil || run.Original == nil ||
-		!wordpress.ValidHash(run.Original.WordPressBodyHash) || run.Original.WordPressEditMode != SEOBodyPreserveSlots {
+	var prior SEOContentRun
+	var evidence struct {
+		SourceType string                `json:"source_type"`
+		SourceTask string                `json:"source_task_id"`
+		Observed   SEOReleaseObservation `json:"observed_wordpress"`
+		Public     wordpress.PublicPage  `json:"public_page"`
+	}
+	captured, err := originalSEOContent(capture, run.TargetURL)
+	if err != nil || json.Unmarshal(previous, &prior) != nil || json.Unmarshal(capture, &evidence) != nil ||
+		prior.SiteID != r.Site || prior.TaskID != r.Task || prior.PageID != run.PageID ||
+		prior.PageVersion == "" || prior.PageVersion == run.PageVersion || prior.TargetURL != run.TargetURL ||
+		prior.Policy.ID != run.Policy.ID || prior.Policy.Revision != run.Policy.Revision ||
+		!run.ReleasePolicy.Authorizes(prior.ReleasePolicy) ||
+		evidence.SourceType != "wordpress_source_recapture" || evidence.SourceTask != r.Task ||
+		evidence.Observed.URL != run.TargetURL || evidence.Observed.Status != "publish" || evidence.Observed.At.IsZero() ||
+		!wordpress.ValidHash(evidence.Observed.Hash) || !wordpress.ValidHash(evidence.Observed.Version) ||
+		evidence.Public.URL != run.TargetURL || evidence.Public.Status != 200 || evidence.Public.BodyStatus != "matched" ||
+		!sameSEOOriginalContent(captured, run.Original) || !validSEOSourceRecapture(&prior, captured) {
 		return ErrSEOAutonomousConflict
 	}
 	run.RefreshedFrom = r.Task

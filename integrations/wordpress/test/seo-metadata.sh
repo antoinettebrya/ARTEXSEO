@@ -52,7 +52,7 @@ define('ARTEXSEO_PILOT_USER_ID', $release_user);
 define('ARTEXSEO_BRIDGE_RELEASE_ENABLED', true);
 define('ARTEXSEO_BRIDGE_RELEASE_RESTORE', true);
 define('ARTEXSEO_BRIDGE_SEO_METADATA_ENABLED', true);
-define('ARTEXSEO_BRIDGE_RELEASE_PATHS', array('/rc1-seo-draft/', '/rc1-seo-new/'));
+define('ARTEXSEO_BRIDGE_RELEASE_PATHS', array('/rc1-seo-draft/', '/rc1-seo-new/', '/rc1-seo-recapture/'));
 define('ARTEXSEO_BRIDGE_MEDIA_ENABLED', true);
 define('ARTEXSEO_BRIDGE_INVENTORY_ENABLED', true);
 define('ARTEXSEO_BRIDGE_MANAGED_UPDATE_RULES', array(array('object_type' => 'page', 'prefix' => '/', 'fields' => array('content', 'title'))));"
