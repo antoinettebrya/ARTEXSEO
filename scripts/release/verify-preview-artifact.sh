@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+trap 'printf "Preview artifact verification failed at line %s\n" "$LINENO" >&2' ERR
 umask 022
 if [ "$#" -ne 2 ]; then
   printf '%s\n' "用法：$0 <本机安装 ZIP> <已导入的预览镜像>" >&2
@@ -8,6 +9,7 @@ fi
 case "$1" in /*) archive="$1" ;; *) archive="$PWD/$1" ;; esac
 test -f "$archive"
 image="$2"
+command -v certutil >/dev/null
 docker image inspect "$image" >/dev/null
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/artexseo-preview-artifact.XXXXXXXX")"
 project="artex-preview-$(basename "$scratch" | cut -d. -f2 | tr '[:upper:]' '[:lower:]')"
@@ -16,9 +18,11 @@ gid="$(id -g)"
 cd "$scratch"
 readonly wp_image=wordpress@sha256:9b46af6a41fd0dcb2e5cf85033a6350d05010356847ede1cfcac5cf94292eb26
 readonly cli_image=wordpress:cli-php8.3@sha256:fc50189ac8d3256891d0d964f8d80cf62189eb6262f53c7fd8bfc40debd71029
-compose=(docker compose -p "$project" -f preview/compose.yml)
+compose=(docker compose -p "$project" -f preview/compose.yml -f preview/browser-fixture.yml)
+legacy_listener=""
 cleanup() {
   if [ "$?" -ne 0 ]; then "${compose[@]}" logs --tail=25 browser wordpress >&2 || true; fi
+  if [ -n "$legacy_listener" ]; then docker rm -f "$legacy_listener" >/dev/null 2>&1 || true; fi
   "${compose[@]}" down --volumes >/dev/null 2>&1 || true
   cd /
   if ! rm -rf "$scratch" 2>/dev/null; then
@@ -30,7 +34,8 @@ cleanup() {
 }
 trap cleanup EXIT
 unzip -q "$archive"
-mkdir -p mounts/socket mounts/mirrors/site-example/versions mounts/wordpress/wp-content/{mu-plugins,themes/managed-classic} preview/keys
+mkdir -p mounts/socket mounts/mirrors/site-example/versions mounts/wordpress/wp-content/{mu-plugins,themes/managed-classic} \
+  mounts/browser-home/.pki/nssdb mounts/socket-tests/{regular,live,foreign} preview/keys
 chmod 0755 mounts
 export ARTEXSEO_PREVIEW_IMAGE="$image"
 export ARTEXSEO_PREVIEW_SOCKET_DIR="$scratch/mounts/socket"
@@ -41,14 +46,76 @@ export ARTEXSEO_PREVIEW_DB_PASSWORD
 cp preview/browser.example.json preview/browser.json
 cp preview/wordpress-config.example.php preview/wordpress-config.php
 cp preview/wordpress/artexseo-preview-loader.php mounts/wordpress/wp-content/mu-plugins/
+cat > preview/browser-fixture.yml <<'YAML'
+services:
+  browser:
+    environment:
+      HOME: /var/lib/artexseo-fixture-browser
+    volumes:
+      - ../mounts/browser-home:/var/lib/artexseo-fixture-browser
+YAML
+
+# Test the real HTTPS readback contract with an ephemeral root trusted only by the fixture browser.
+(
+  umask 077
+  mkdir tls
+  openssl req -new -x509 -newkey rsa:2048 -nodes -days 1 -sha256 \
+    -subj '/CN=ARTEXSEO Fixture Root' -addext 'basicConstraints=critical,CA:TRUE' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -keyout tls/root.key -out tls/root.pem 2> tls/openssl.log
+  openssl req -new -newkey rsa:2048 -nodes -subj '/CN=site-example.public.internal' \
+    -keyout tls/site.key -out tls/site.csr 2>> tls/openssl.log
+  cat > tls/site.ext <<'CONF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:site-example.public.internal
+CONF
+  openssl x509 -req -days 1 -sha256 -extfile tls/site.ext -in tls/site.csr \
+    -CA tls/root.pem -CAkey tls/root.key -CAcreateserial -out tls/site.pem 2>> tls/openssl.log
+  certutil -N -d sql:mounts/browser-home/.pki/nssdb --empty-password
+  certutil -A -d sql:mounts/browser-home/.pki/nssdb -t 'C,,' -n 'ARTEXSEO fixture root' -i tls/root.pem
+)
+cat > tls/site.conf <<'CONF'
+<VirtualHost *:443>
+  ServerName site-example.public.internal
+  DocumentRoot /var/www/html
+  SSLEngine on
+  SSLCertificateFile /etc/apache2/artexseo-fixture.pem
+  SSLCertificateKeyFile /etc/apache2/artexseo-fixture.key
+</VirtualHost>
+CONF
+python3 - <<'PY'
+import json, pathlib
+browser = pathlib.Path("preview/browser.json")
+config = json.loads(browser.read_text())
+config[0]["live_origin"] = "https://site-example.public.internal"
+config[0]["live_address"] = config[0]["preview_address"]
+browser.write_text(json.dumps(config))
+wordpress = pathlib.Path("preview/wordpress-config.php")
+config = wordpress.read_text()
+config = config.replace(
+    "define('WP_HOME', 'http://site-example.preview.internal');\ndefine('WP_SITEURL', 'http://site-example.preview.internal');",
+    """$fixture_origin = isset($_SERVER['HTTPS'], $_SERVER['HTTP_HOST']) &&
+    $_SERVER['HTTPS'] === 'on' && $_SERVER['HTTP_HOST'] === 'site-example.public.internal'
+    ? 'https://site-example.public.internal' : 'http://site-example.preview.internal';
+define('WP_HOME', $fixture_origin);
+define('WP_SITEURL', $fixture_origin);""",
+)
+assert "define('WP_HOME', $fixture_origin)" in config
+wordpress.write_text(config)
+PY
 openssl rand -hex 32 > preview/keys/site-example.key
 cp preview/keys/site-example.key preview/wordpress-site.key
 chmod 0600 preview/keys/site-example.key preview/wordpress-site.key
 docker run --rm --network none --entrypoint /bin/sh \
   --mount "type=bind,src=$scratch/mounts/socket,dst=/socket" \
+  --mount "type=bind,src=$scratch/mounts/browser-home,dst=/browser-home" \
+  --mount "type=bind,src=$scratch/mounts/socket-tests,dst=/socket-tests" \
   --mount "type=bind,src=$scratch/preview/keys/site-example.key,dst=/browser.key" \
   --mount "type=bind,src=$scratch/preview/wordpress-site.key,dst=/wordpress.key" \
-  "$wp_image" -c 'chown 1000:1000 /socket /browser.key && chmod 0700 /socket && chown 33:33 /wordpress.key'
+  "$wp_image" -c 'chown 1000:1000 /socket /browser.key && chmod 0700 /socket && chown 33:33 /wordpress.key &&
+    chown -R 1000:1000 /browser-home && chown 1000:1000 /socket-tests/* && chmod 0700 /socket-tests/*'
 theme="$scratch/mounts/wordpress/wp-content/themes/managed-classic"
 cat > "$theme/style.css" <<'CSS'
 /* Theme Name: Managed Classic */
@@ -83,6 +150,11 @@ request = dict(contract_version="WordPressThemePreview@1", site_id="site-example
                routes=["/"], changed_files=files(candidate),
                style_probes=[{"selector":"body","property":"background-color"}])
 (root/"request.json").write_text(json.dumps(request))
+probes = [{"selector": "body", "property": "background-color"}]
+public = dict(contract_version="WordPressThemePublicStyle@1", site_id="site-example",
+              origin="https://site-example.public.internal", route="/",
+              frames=[dict(width=width, computed_styles=probes) for width in (1440, 412)])
+(root/"public-request.json").write_text(json.dumps(public))
 PY
 "${compose[@]}" up -d snapshot_db wordpress
 wp_id="$("${compose[@]}" ps -q wordpress)"
@@ -103,18 +175,43 @@ wp core install --url=http://site-example.preview.internal --title=ARTEXSEO-RC1 
   --admin_user=isolated-owner --admin_password="$(openssl rand -hex 18)" --admin_email=fixture@example.invalid --skip-email >/dev/null
 wp rewrite structure '/%postname%/' >/dev/null
 wp theme activate managed-classic
-"${compose[@]}" up -d browser
-for attempt in $(seq 1 30); do
-  browser_id="$("${compose[@]}" ps -q browser)"
-  if [ -n "$browser_id" ] && docker exec "$browser_id" test -S /run/artexseo-preview/renderer.sock; then break; fi
-  sleep 1
-done
-docker run --rm --network none -i --entrypoint /renderer-client \
-  --mount "type=bind,src=$scratch/mounts/socket,dst=/run/artexseo-preview,readonly" \
-  --mount "type=bind,src=$scratch/preview/artexseo-preview,dst=/renderer-client,readonly" \
-  "$wp_image" < request.json > evidence.json
-python3 - <<'PY'
-import base64, json, pathlib
+docker cp tls/site.pem "$wp_id:/etc/apache2/artexseo-fixture.pem"
+docker cp tls/site.key "$wp_id:/etc/apache2/artexseo-fixture.key"
+docker cp tls/site.conf "$wp_id:/etc/apache2/sites-available/artexseo-fixture.conf"
+docker exec "$wp_id" sh -ec 'a2enmod ssl && a2ensite artexseo-fixture && apache2ctl graceful' >/dev/null
+
+socket_path=/run/artexseo-preview/renderer.sock
+socket_mount="type=bind,src=$scratch/mounts/socket,dst=/run/artexseo-preview"
+wait_for_socket() {
+  local container="$1" attempt
+  for attempt in $(seq 1 30); do
+    if docker exec "$container" node -e '
+      const client = require("node:net").createConnection(process.argv[1]);
+      client.once("connect", () => { client.destroy(); process.exit(0); });
+      client.once("error", () => process.exit(1));
+      client.setTimeout(1000, () => process.exit(1));
+    ' "$socket_path" >/dev/null 2>&1; then return; fi
+    sleep 1
+  done
+  return 1
+}
+
+socket_stamp() {
+  docker run --rm --network none --entrypoint /usr/bin/stat --mount "$socket_mount,readonly" \
+    "$wp_image" -c '%d:%i:%u:%a:%F' "$socket_path"
+}
+
+render() {
+  docker run --rm --network none -i --entrypoint /renderer-client \
+    --mount "$socket_mount,readonly" \
+    --mount "type=bind,src=$scratch/preview/artexseo-preview,dst=/renderer-client,readonly" \
+    "$wp_image" < "$1" > "$2"
+}
+
+check_candidate() {
+  render request.json evidence.json
+  python3 - "$1" <<'PY'
+import base64, json, pathlib, sys
 proof = json.loads(pathlib.Path("evidence.json").read_text())
 request = json.loads(pathlib.Path("request.json").read_text())
 assert "failures" not in proof, proof.get("failures")
@@ -123,13 +220,130 @@ assert proof["candidate_sha256"] == request["candidate_sha256"]
 assert proof["target_manifest_sha256"] == request["target_manifest_sha256"]
 assert {"php_syntax", "php_display_scope", "native_template", "content"} <= set(proof["checks"])
 assert len(proof["captures"]) == 2
-for width, frame in zip((1440,412),proof["captures"]):
-    assert frame["width"]==width and frame["route"]=="/"
+for width, frame in zip((1440, 412), proof["captures"]):
+    assert frame["width"] == width and frame["route"] == "/"
     assert base64.b64decode(frame["screenshot"]).startswith(b"\x89PNG")
-    assert frame["computed_styles"][0]["value"]=="rgb(175, 195, 214)", frame["computed_styles"]
+    assert frame["computed_styles"][0]["value"] == "rgb(175, 195, 214)", frame["computed_styles"]
     assert frame["template_sha256"] == request["changed_files"][0]["sha256"]
     assert frame["stylesheets"] == [request["changed_files"][1]]
     assert "RC1 隔离候选真实渲染" in frame["public_html"]
-print("PASS packaged Unix socket + isolated WordPress 7.1.5 + Chromium 1440/412: candidate PHP and linked CSS verified")
-print("PASS production WordPress calls and external provider calls: 0")
+print(f"PASS {sys.argv[1]}: packaged Unix socket, WordPress 7.1.5 and Chromium 1440/412 verified candidate PHP and CSS")
 PY
+}
+
+check_public_styles() {
+  render public-request.json public-evidence.json
+  python3 - "$1" "$2" <<'PY'
+import json, pathlib, sys
+proof = json.loads(pathlib.Path("public-evidence.json").read_text())
+expected = json.loads(pathlib.Path("public-request.json").read_text())
+assert {key: value for key, value in proof.items() if key != "frames"} == {
+    key: value for key, value in expected.items() if key != "frames"
+}, proof
+assert [frame["width"] for frame in proof["frames"]] == [1440, 412]
+for frame in proof["frames"]:
+    assert frame["computed_styles"] == [
+        {"selector": "body", "property": "background-color", "value": sys.argv[2]}
+    ], frame
+print(f"PASS {sys.argv[1]}: isolated public HTTPS readback verified actual Chromium styles at 1440/412")
+PY
+}
+
+require_refusal() {
+  local expected_status="$1" diagnostic="${2:-}" status=0
+  "${compose[@]}" run --rm --no-deps -T browser > refused.log 2>&1 || status=$?
+  if [ "$status" -ne "$expected_status" ]; then
+    cat refused.log >&2
+    printf 'Unexpected second listener exit: %s\n' "$status" >&2
+    return 1
+  fi
+  if [ -n "$diagnostic" ] && ! grep -Fq "$diagnostic" refused.log; then
+    cat refused.log >&2
+    return 1
+  fi
+}
+
+use_socket_fixture() {
+  export ARTEXSEO_PREVIEW_SOCKET_DIR="$scratch/mounts/socket-tests/$1"
+  socket_mount="type=bind,src=$ARTEXSEO_PREVIEW_SOCKET_DIR,dst=/run/artexseo-preview"
+}
+
+"${compose[@]}" up -d browser
+browser_id="$("${compose[@]}" ps -q browser)"
+wait_for_socket "$browser_id"
+check_candidate "before crash"
+check_public_styles "before crash" "rgb(217, 235, 239)"
+original_socket="$(socket_stamp)"
+require_refusal 73
+test "$(socket_stamp)" = "$original_socket"
+printf '%s\n' 'PASS concurrent container could not replace the active socket'
+
+# A manual Docker kill pauses the restart policy, so the fixture can inspect the actual stale socket.
+docker update --restart=no "$browser_id" >/dev/null
+docker kill --signal KILL "$browser_id" >/dev/null
+test "$(docker inspect -f '{{.State.ExitCode}}' "$browser_id")" = 137
+test "$(socket_stamp)" = "$original_socket"
+docker update --restart=unless-stopped "$browser_id" >/dev/null
+docker start "$browser_id" >/dev/null
+wait_for_socket "$browser_id"
+printf '%s\n' 'PASS service restarted with the stale socket left in place'
+
+# Kill Node rather than the init process to exercise the deployed restart policy too.
+restart_count="$(docker inspect -f '{{.RestartCount}}' "$browser_id")"
+docker exec "$browser_id" node -e '
+  const fs = require("node:fs");
+  const children = fs.readFileSync("/proc/1/task/1/children", "utf8").trim().split(/\s+/);
+  for (const pid of children) {
+    if (fs.readFileSync("/proc/" + pid + "/cmdline", "utf8").split("\0").includes("/opt/artexseo-preview/browser.cjs")) {
+      process.kill(Number(pid), "SIGKILL");
+      process.exit(0);
+    }
+  }
+  process.exit(1);
+'
+for attempt in $(seq 1 30); do
+  if [ "$(docker inspect -f '{{.RestartCount}}' "$browser_id")" -gt "$restart_count" ]; then break; fi
+  sleep 1
+done
+test "$(docker inspect -f '{{.RestartCount}}' "$browser_id")" -gt "$restart_count"
+wait_for_socket "$browser_id"
+check_candidate "after automatic restart"
+python3 - <<'PY'
+import pathlib
+css = pathlib.Path("mounts/wordpress/wp-content/themes/managed-classic/style.css")
+css.write_text(css.read_text().replace("#d9ebef", "#8cc7d8"))
+PY
+check_public_styles "after automatic restart" "rgb(140, 199, 216)"
+
+"${compose[@]}" stop browser >/dev/null
+use_socket_fixture regular
+docker run --rm --network none --user 1000:1000 --entrypoint /bin/sh --mount "$socket_mount" "$wp_image" \
+  -c 'umask 077; printf fixture > "$1"' sh "$socket_path"
+require_refusal 1 '预览套接字所有者、权限或文件类型无效'
+docker run --rm --network none --user 1000:1000 --entrypoint /bin/sh --mount "$socket_mount" "$wp_image" \
+  -c 'test -f "$1" && test ! -L "$1" && test "$(cat "$1")" = fixture && rm "$1"' sh "$socket_path"
+printf '%s\n' 'PASS regular file at socket path remained intact'
+
+use_socket_fixture live
+legacy_listener="$(docker run -d --network none --user 1000:1000 --entrypoint node --mount "$socket_mount" "$image" \
+  -e 'process.umask(0o077); require("node:net").createServer((client) => client.end()).listen(process.argv[1]);' "$socket_path")"
+wait_for_socket "$legacy_listener"
+live_socket="$(socket_stamp)"
+require_refusal 1 '预览套接字仍在使用或无法确认状态'
+test "$(socket_stamp)" = "$live_socket"
+wait_for_socket "$legacy_listener"
+printf '%s\n' 'PASS uncoordinated live listener remained intact'
+
+docker rm -f "$legacy_listener" >/dev/null
+legacy_listener=""
+use_socket_fixture foreign
+docker run --rm --network none --user 0:0 --entrypoint node --mount "$socket_mount" "$image" -e '
+  process.umask(0o077);
+  require("node:net").createServer().listen(process.argv[1], () => process.exit(0));
+' "$socket_path"
+foreign_socket="$(socket_stamp)"
+case "$foreign_socket" in *:0:700:socket) ;; *) printf 'Unexpected foreign socket: %s\n' "$foreign_socket" >&2; exit 1 ;; esac
+require_refusal 1 '预览套接字所有者、权限或文件类型无效'
+test "$(socket_stamp)" = "$foreign_socket"
+printf '%s\n' 'PASS socket owned by a different user remained intact'
+printf '%s\n' 'PASS production WordPress calls and external provider calls: 0'

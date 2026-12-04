@@ -18,4 +18,4 @@ LABEL org.opencontainers.image.source="https://github.com/antoinettebrya/ARTEXSE
       org.opencontainers.image.version="${ARTEX_VERSION}" \
       org.opencontainers.image.revision="${ARTEX_REVISION}"
 USER 1000:1000
-ENTRYPOINT ["node","/opt/artexseo-preview/browser.cjs"]
+ENTRYPOINT ["/usr/bin/flock","--nonblock","--conflict-exit-code","73","--no-fork","/run/artexseo-preview","node","/opt/artexseo-preview/browser.cjs"]

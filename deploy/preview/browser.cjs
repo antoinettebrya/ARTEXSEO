@@ -2,7 +2,7 @@
 
 const { createHash, createHmac } = require("node:crypto");
 const { createServer } = require("node:http");
-const { isIP } = require("node:net");
+const { createConnection, isIP } = require("node:net");
 const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
@@ -274,7 +274,39 @@ async function publicStyles(site, packet) {
   return { contract_version: packet.contract_version, site_id: site.site_id, origin: site.origin.origin, route: packet.route, frames };
 }
 
-function start(sites) {
+async function prepareSocket() {
+  const uid = process.getuid();
+  const dir = fs.lstatSync(path.dirname(socket));
+  requireCondition(dir.isDirectory() && dir.uid === uid && (dir.mode & 0o022) === 0,
+    "预览套接字目录的所有者或权限无效");
+  process.umask(0o077);
+
+  const previous = fs.lstatSync(socket, { throwIfNoEntry: false });
+  if (!previous) return;
+  requireCondition(previous.isSocket() && previous.uid === uid && (previous.mode & 0o077) === 0,
+    "预览套接字所有者、权限或文件类型无效");
+
+  const refused = await new Promise((resolve) => {
+    const client = createConnection(socket);
+    const finish = (stale) => {
+      client.destroy();
+      resolve(stale);
+    };
+    client.once("connect", () => finish(false));
+    client.once("error", (error) => finish(error.code === "ECONNREFUSED"));
+    client.setTimeout(1000, () => finish(false));
+  });
+  requireCondition(refused, "预览套接字仍在使用或无法确认状态");
+
+  const current = fs.lstatSync(socket);
+  requireCondition(current.isSocket() && current.uid === uid && current.mode === previous.mode &&
+    current.dev === previous.dev && current.ino === previous.ino && current.ctimeMs === previous.ctimeMs,
+    "预览套接字在检查期间发生变化");
+  fs.unlinkSync(socket);
+}
+
+async function start(sites) {
+  await prepareSocket();
   let busy = false;
   const server = createServer({ requestTimeout: 10000, headersTimeout: 3000 }, async (request, response) => {
     response.setHeader("Cache-Control", "no-store");
@@ -314,13 +346,13 @@ function start(sites) {
       busy = false;
     }
   });
-  const dir = fs.lstatSync(path.dirname(socket));
-  requireCondition(dir.isDirectory() && dir.uid === process.getuid() && (dir.mode & 0o022) === 0);
-  process.umask(0o077);
   server.listen(socket);
   for (const signal of ["SIGTERM", "SIGINT"]) {
     process.once(signal, () => server.close(() => process.exit(0)));
   }
 }
 
-start(loadConfig(configPath));
+start(loadConfig(configPath)).catch((error) => {
+  console.error(error.message);
+  process.exitCode = 1;
+});

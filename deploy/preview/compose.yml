@@ -2,6 +2,7 @@
 services:
   browser:
     image: ${ARTEXSEO_PREVIEW_IMAGE:?请从发布清单填写 ARTEXSEO_PREVIEW_IMAGE}
+    init: true
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]
