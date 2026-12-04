@@ -17,7 +17,7 @@ import { LayoutControls } from "./sidebar/layout-controls";
 import { SearchDialog } from "./sidebar/search-dialog";
 import { ThemeSwitcher } from "./sidebar/theme-switcher";
 
-const RELEASES_URL = "https://github.com/BaaRai/ARTEX/releases";
+const RELEASES_URL = "https://github.com/antoinettebrya/ARTEXSEO/releases";
 const UPDATE_DISMISSED_KEY = "artex-update-dismissed";
 
 export function MainContent({ children }: { children: ReactNode }) {

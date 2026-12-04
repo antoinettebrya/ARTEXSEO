@@ -21,14 +21,12 @@ services:
     restart: unless-stopped
 
   artex:
-    # Built from this checkout. The previous reference was a third-party
-    # namespace whose repository is gone: whoever controls that name could
-    # publish the tag this file would pull.
+    # Build the validated ARTEXSEO source and its release Skills.
     build:
       context: .
       args:
         ARTEX_VERSION: ${ARTEX_VERSION:-dev}
-    image: artex:local
+    image: artexseo:local
     # Agent processes run as an unprivileged executor (-exec-uid): no setuid program
     # or file capability may raise them back to root.
     security_opt:
@@ -80,9 +78,6 @@ services:
       # JWT signing key and secret key (jwt.key, secret.key), kept out of data/, which the file manager browses.
       # Persisting it keeps users signed in across container rebuilds.
       - ./keys:/app/keys
-      # Mount skills/ from the project root into the container (overriding the image's built-in /app/skills);
-      # skill changes require no image rebuild — the container reads the host copy.
-      - ./skills:/app/skills
     restart: unless-stopped
 
 volumes:

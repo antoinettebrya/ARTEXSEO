@@ -1,0 +1,14 @@
+[
+  {
+    "site_id": "site-example",
+    "stylesheet": "managed-classic",
+    "live_origin": "https://example.com",
+    "live_address": "192.0.2.10",
+    "preview_origin": "http://site-example.preview.internal",
+    "preview_address": "172.30.64.10",
+    "store_root": "/var/lib/artexseo-preview/mirrors/site-example",
+    "preview_key_file": "/etc/artexseo-preview/keys/site-example.key",
+    "routes": ["/", "/articles/example/"],
+    "files": ["index.php", "style.css"]
+  }
+]

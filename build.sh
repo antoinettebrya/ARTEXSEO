@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ARTEX cross-platform release builder.
+# ARTEXSEO cross-platform release builder.
 #
 # The default mode builds one target and embeds the already-exported frontend.
 # `./build.sh --release` builds and packages all supported desktop/server targets.
@@ -35,18 +35,18 @@ Usage:
   ./build.sh --release               Build and package all supported targets
 
 Options:
-  --release              Build the amd64/arm64 targets for Linux, macOS, and Windows, and generate zips
+  --release              Build the amd64/arm64 targets for Linux and macOS, and generate zips
   --target OS/ARCH       Set a single target, e.g. windows/amd64
   --upx                  Force UPX compression of the binary (may affect compatibility on some Linux environments)
   --no-compress          No UPX; use only Go linker trimming and zip compression
   --help                 Show this help
 
 The multi-target list can be overridden via ARTEX_TARGETS, e.g.:
-  ARTEX_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
+  ARTEX_TARGETS=linux/amd64,linux/arm64 ./build.sh --release
 EOF
 }
 
-RELEASE_TARGETS_DEFAULT="linux/amd64,linux/arm64,darwin/amd64,darwin/arm64,windows/amd64"
+RELEASE_TARGETS_DEFAULT="linux/amd64,linux/arm64,darwin/amd64,darwin/arm64"
 ARTEX_RELEASE="${ARTEX_RELEASE:-0}"
 ARTEX_COMPRESS="${ARTEX_COMPRESS:-off}"
 ARTEX_PACKAGE="${ARTEX_PACKAGE:-0}"
@@ -165,7 +165,7 @@ package_binary() {
   binary="$1"
   goos="$2"
   goarch="$3"
-  package_name="artex-${ARTEX_BUILD_VERSION}-${goos}-${goarch}"
+  package_name="artexseo-${ARTEX_BUILD_VERSION}-${goos}-${goarch}"
   package_root="${ARTEX_PACKAGE_DIR}/${package_name}"
   archive="${ARTEX_PACKAGE_DIR}/${package_name}.zip"
 
@@ -173,19 +173,11 @@ package_binary() {
   rm -rf "$package_root" "$archive"
   mkdir -p "$package_root"
   cp "$binary" "$package_root/"
-  # The guardian start script is the official entry point: the page's one-click
-  # update relies on it to relaunch the process after it exits; running the artex
-  # binary directly means it never comes back up after an update. Ship only the one
-  # matching the target OS.
-  if [ "$goos" = "windows" ]; then
-    cp start.bat "$package_root/"
-  else
-    cp start.sh "$package_root/"
-    chmod +x "$package_root/start.sh"
-  fi
-  cp -R skills "$package_root/"
-  cp config.example.json "$package_root/"
-  if [ -f README.md ]; then cp README.md "$package_root/"; fi
+  cp start.sh config.example.json README.md LICENSE "$package_root/"
+  chmod +x "$package_root/start.sh"
+  mkdir -p "$package_root/docs"
+  cp docs/RELEASE_INSTALL.md "$package_root/docs/"
+  scripts/release/copy-skills.sh "$package_root/skills"
   (cd "$ARTEX_PACKAGE_DIR" && zip -q -r -9 "$(basename "$archive")" "$(basename "$package_root")")
   rm -rf "$package_root"
   ok "Release archive: $archive"
@@ -200,12 +192,11 @@ build_target() {
   goos="${target%%/*}"
   goarch="${target##*/}"
   case "$goos" in
-    linux|darwin|windows) ;;
-    *) die "unsupported OS: $goos (supported: linux, darwin, windows)" ;;
+    linux|darwin) ;;
+    *) die "unsupported OS: $goos (supported: linux and macOS; Windows can run the Linux container via WSL2)" ;;
   esac
 
   binary_name="artex"
-  [ "$goos" = "windows" ] && binary_name="artex.exe"
   if [ -n "${ARTEX_OUTPUT:-}" ] && [ "$ARTEX_RELEASE" != "1" ]; then
     output="$ARTEX_OUTPUT"
   else

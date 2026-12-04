@@ -20,11 +20,7 @@ sync_repo(){
     # Continuing would rebuild the OLD tree and still print "Build complete":
     # exactly the silent stale upgrade this script exists to prevent.
     cat >&2 <<'RECOVER'
-[!] git pull could not fast-forward. This happens when the checkout has local
-    changes, or when it was cloned before the history rewrite of 2026-10-23.
-    Refusing to rebuild stale code. Recover, then rerun this script:
-      keep your changes:  git stash && git fetch origin && git reset --hard origin/main && git stash pop
-      discard them:       git fetch origin && git reset --hard origin/main
+[!] 本地提交与远端无法快进。请保留现有改动，检查 ARTEXSEO 的当前分支及远端后重试。
 RECOVER
     die "aborting: nothing was rebuilt"
   fi
@@ -47,7 +43,7 @@ update_docker(){
   docker compose up -d artex
   ok "Update complete → http://localhost:8787"
   info "View logs: docker compose logs -f artex"
-  info "Clean up old images (optional): docker image prune -f"
+  info "Keep the prior image and deployment backup until verification is complete"
 }
 
 # ── (2) Local build update ──────────────────────────────
@@ -71,7 +67,7 @@ update_local(){
 }
 
 echo "=============================="
-echo "  ARTEX Update"
+echo "  ARTEXSEO Update"
 echo "  1) Docker update (pull new image and rebuild)"
 echo "  2) Local update (rebuild with go)"
 echo "=============================="

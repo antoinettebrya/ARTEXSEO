@@ -1,0 +1,6 @@
+#!/bin/sh
+# Trusted executable for ARTEX_SEO_THEME_SOURCE_CONFIG.
+set -eu
+exec /usr/bin/curl --silent --show-error --fail --max-time 420 \
+    --unix-socket /run/artexseo-preview/renderer.sock \
+    --header 'Content-Type: application/json' --data-binary @- http://localhost/render

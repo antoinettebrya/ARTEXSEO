@@ -1,0 +1,8 @@
+services:
+  artex:
+    environment:
+      ARTEX_SEO_THEME_SOURCE_CONFIG: /etc/artexseo/themes/center-themes.json
+    volumes:
+      - ./theme-config:/etc/artexseo/themes:ro
+      - ${ARTEXSEO_PREVIEW_MIRRORS:?请填写已验证主题代际镜像目录}:/var/lib/artexseo-preview/mirrors:rw
+      - ${ARTEXSEO_PREVIEW_SOCKET_DIR:?请填写专用套接字目录}:/run/artexseo-preview:ro

@@ -1,0 +1,21 @@
+[Unit]
+Description=ARTEXSEO Classic Theme Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=artexseo-worker
+Group=artexseo-worker
+ExecStart=/usr/local/bin/artexseo-theme-worker -config /etc/artexseo/worker/worker.json
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/artexseo/themes/managed-classic
+RuntimeDirectory=artexseo-theme-worker
+RuntimeDirectoryMode=0700
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

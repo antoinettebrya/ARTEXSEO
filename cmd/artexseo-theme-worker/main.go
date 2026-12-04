@@ -216,10 +216,17 @@ func listenThemeSocket(socket string) (*net.UnixListener, *os.File, error) {
 	return listener, lock, nil
 }
 
+var version = "dev"
+
 func main() {
+	showVersion := flag.Bool("version", false, "print the packaged worker version and exit")
 	configPath := flag.String("config", "", "theme worker JSON configuration")
 	initial := flag.String("initialize-from", "", "initialize a new store from a trusted source directory and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(version)
+		return
+	}
 	if *configPath == "" {
 		flag.Usage()
 		os.Exit(2)

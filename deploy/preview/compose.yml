@@ -1,0 +1,56 @@
+# Dedicated isolated snapshot. Prepare the WordPress copy as described in RELEASE_INSTALL.md.
+services:
+  browser:
+    image: ${ARTEXSEO_PREVIEW_IMAGE:?请从发布清单填写 ARTEXSEO_PREVIEW_IMAGE}
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 120
+    mem_limit: 1g
+    cpus: 2
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    shm_size: 128m
+    volumes:
+      - ./browser.json:/etc/artexseo-preview/browser.json:ro
+      - ./keys:/etc/artexseo-preview/keys:ro
+      - ${ARTEXSEO_PREVIEW_SOCKET_DIR:?请填写专用套接字目录}:/run/artexseo-preview:rw
+      - ${ARTEXSEO_PREVIEW_MIRRORS:?请填写已验证主题代际镜像目录}:/var/lib/artexseo-preview/mirrors:ro
+    networks: [snapshot, browser_egress]
+    restart: unless-stopped
+  wordpress:
+    image: wordpress@sha256:9b46af6a41fd0dcb2e5cf85033a6350d05010356847ede1cfcac5cf94292eb26
+    environment:
+      WORDPRESS_DB_HOST: snapshot_db
+      WORDPRESS_DB_USER: wp_preview
+      WORDPRESS_DB_NAME: wp_preview
+      WORDPRESS_DB_PASSWORD: ${ARTEXSEO_PREVIEW_DB_PASSWORD:?请填写隔离快照数据库密码}
+      WORDPRESS_CONFIG_EXTRA: require '/etc/artexseo-preview/config.php';
+    volumes:
+      - ${ARTEXSEO_PREVIEW_WORDPRESS:?请填写脱敏 WordPress 快照目录}:/var/www/html
+      - ./wordpress-config.php:/etc/artexseo-preview/config.php:ro
+      - ${ARTEXSEO_PREVIEW_MIRRORS:?请填写已验证主题代际镜像目录}:/var/lib/artexseo-preview/mirrors:ro
+      - ./wordpress-site.key:/run/artexseo-preview/site-example.key:ro
+    networks:
+      snapshot:
+        ipv4_address: 172.30.64.10
+  snapshot_db:
+    image: mariadb:11.4.13@sha256:a8992b5e5404d11e03c54a31d0c1bdea3fd116d283aa6d1a627551f29045309b
+    environment:
+      MARIADB_RANDOM_ROOT_PASSWORD: "yes"
+      MARIADB_DATABASE: wp_preview
+      MARIADB_USER: wp_preview
+      MARIADB_PASSWORD: ${ARTEXSEO_PREVIEW_DB_PASSWORD:?请填写隔离快照数据库密码}
+    volumes:
+      - snapshot_data:/var/lib/mysql
+    networks: [snapshot]
+volumes:
+  snapshot_data:
+networks:
+  snapshot:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.64.0/24
+  browser_egress: {}

@@ -1,0 +1,13 @@
+content-brief
+content-refresh
+content-writing
+image-brief
+internal-link-analysis
+keyword-research
+schema-analysis
+search-intent-analysis
+seo-quality-assurance
+seo-task-planning
+serp-analysis
+technical-seo-audit
+wordpress-content-operations

@@ -1,0 +1,22 @@
+[
+  {
+    "site_id": "site-example",
+    "store_root": "/var/lib/artexseo-preview/mirrors/site-example",
+    "preview_executable": "/usr/local/bin/artexseo-preview",
+    "remote_workers": [
+      {
+        "scope": {
+          "installation_id": "c0cf3860-2d8f-4d95-ac98-767bb6f42537",
+          "worker_id": "worker-one"
+        },
+        "endpoint": "https://worker-one.example.com:9443",
+        "key_file": "/etc/artexseo/themes/worker-one.key",
+        "tls": {
+          "certificate": "/etc/artexseo/themes/center.pem",
+          "key": "/etc/artexseo/themes/center-key.pem",
+          "ca": "/etc/artexseo/themes/worker-ca.pem"
+        }
+      }
+    ]
+  }
+]

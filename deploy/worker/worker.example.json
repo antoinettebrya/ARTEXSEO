@@ -1,0 +1,21 @@
+{
+  "root": "/srv/artexseo/themes/managed-classic",
+  "key_file": "/etc/artexseo/worker/operation.key",
+  "policy": {
+    "site_id": "site-example",
+    "stylesheet": "managed-classic",
+    "revision": 1,
+    "routes": ["/"],
+    "files": ["index.php", "style.css"]
+  },
+  "remote": {
+    "listen": "192.0.2.10:9443",
+    "worker_id": "worker-one",
+    "installation_id": "c0cf3860-2d8f-4d95-ac98-767bb6f42537",
+    "tls": {
+      "certificate": "/etc/artexseo/worker/tls/server.pem",
+      "key": "/etc/artexseo/worker/tls/server-key.pem",
+      "ca": "/etc/artexseo/worker/tls/client-ca.pem"
+    }
+  }
+}
