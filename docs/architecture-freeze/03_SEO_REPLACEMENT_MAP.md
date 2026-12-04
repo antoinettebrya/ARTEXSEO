@@ -47,6 +47,8 @@ SEO 源码证据 [HTTP 入口](https://github.com/antoinettebrya/ARTEXSEO/blob/8
 | 2 | `logs` | `/system/logs` | 共用日志和按站点范围过滤的审计 |
 | 2 | `settings` | `/system/settings` | 运行健康、身份权限、默认预算及接入状态 |
 
+SEO 总览沿用原控制台的指标卡、时间选择、趋势图、近期活动和站点列表。首次打开汇总全部可见站点，管理员看到工作区全部站点，站点成员按现有授权范围查看。站点列表保留全部可见站点及明细入口，选择单站后切换汇总、趋势和活动。任务、页面、问题、机会、数据归档、提案、审批、报告、发布、模板及监控显示台账累计数。搜索和模型用量按所选时间窗统计。搜索图仅使用当前已授权来源的定稿 URL 级归档，区分有覆盖的空结果、局部覆盖和缺失日期。模型用量按已有共享任务用量记录统计。
+
 启动隔离 PostgreSQL、ARTEX 服务和静态前端后，使用 Chrome 逐一验证了管理员和站点成员各 22 项的直达、刷新、顺序和高亮。键盘导航、移动端菜单和访客登录跳转通过。验收时成员只能列出获准的站点，访问其他站点返回 HTTP 404，访问管理员接口返回 HTTP 403。 [冻结导航定义](https://github.com/antoinettebrya/ARTEXSEO/blob/e5c7bfcbdd893db26c08f0b004e0169b4ab6ca85/web/src/navigation/sidebar/sidebar-items.ts#L67)
 
 R3 的导航顺序和路径由 `web/scripts/seo-navigation.test.mjs` 纳入原前端检查。管理员使用原 LLM 管理和日志页面。站点成员可从同一导航读取其会员资格允许的记录，进入管理员专用槽位时显示权限状态。站点数据列表展示最近 50 条记录。

@@ -3,13 +3,17 @@ package server
 import (
 	"net/http"
 	"slices"
+	"strconv"
 
 	"github.com/Autumn-27/artex/db"
 )
 
+const seoOverviewRoute = "GET /api/seo/v1/overview"
+
 func (s *Server) registerSEOConsoleRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/auth/seo-login", s.seoMemberLogin)
 	mux.HandleFunc("POST /api/auth/seo-logout", s.seoMemberLogout)
+	mux.HandleFunc(seoOverviewRoute, s.seoOverview)
 	mux.HandleFunc("GET /api/seo/v1/sites", s.seoConsoleSites)
 	mux.HandleFunc("POST /api/seo/v1/sites", s.registerSEOSite)
 	mux.HandleFunc("GET /api/seo/v1/sites/{site}/tasks/{id}", s.getSEOSharedTask)
@@ -18,6 +22,30 @@ func (s *Server) registerSEOConsoleRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/seo/v1/sites/{site}/mcp", s.seoMCPView)
 	mux.HandleFunc("PUT /api/seo/v1/sites/{site}/mcp", s.saveSEOMCP)
 	mux.HandleFunc("POST /api/seo/v1/sites/{site}/mcp/discover", s.refreshSEOMCP)
+}
+
+func (s *Server) seoOverview(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	registry := s.requireSEORegistry(w)
+	if registry == nil {
+		return
+	}
+	query := r.URL.Query()
+	days := 30
+	if raw := query.Get("days"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid overview date range")
+			return
+		}
+		days = parsed
+	}
+	view, err := registry.pg.SEOOverview(r.Context(), seoMemberFrom(r).ID, query.Get("site"), days)
+	if err != nil {
+		writeSEOTaskError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) requireSEORegistry(w http.ResponseWriter) *seoRegistry {

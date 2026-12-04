@@ -30,7 +30,7 @@ func seoMemberRoute(pattern string) bool {
 		return true
 	}
 	switch pattern {
-	case "GET /api/seo/v1/sites",
+	case seoOverviewRoute, "GET /api/seo/v1/sites",
 		"GET /api/seo/v1/sites/{site}/collections/{kind}",
 		"GET /api/seo/v1/sites/{site}/tasks/{id}":
 		return true
@@ -65,7 +65,7 @@ func seoProductRoute(pattern string) bool {
 	// SEO role bindings and site-scoped tasks. Their registration and per-site checks still apply.
 	case "GET /api/seo/v1/model-bindings", "PUT /api/seo/v1/model-bindings/{role}",
 		"POST /api/seo/v1/model-bindings/{role}/snapshot",
-		"GET /api/seo/v1/sites", "POST /api/seo/v1/sites", "POST /api/seo/v1/tasks",
+		seoOverviewRoute, "GET /api/seo/v1/sites", "POST /api/seo/v1/sites", "POST /api/seo/v1/tasks",
 		"GET /api/seo/v1/sites/{site}/tasks/{id}", "POST /api/seo/v1/sites/{site}/tasks/{id}/control",
 		"GET /api/seo/v1/sites/{site}/collections/{kind}", "GET /api/seo/v1/registry",
 		"GET /api/seo/v1/sites/{site}/mcp", "PUT /api/seo/v1/sites/{site}/mcp", "POST /api/seo/v1/sites/{site}/mcp/discover":

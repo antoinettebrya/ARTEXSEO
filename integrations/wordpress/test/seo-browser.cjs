@@ -41,6 +41,36 @@ async function mutation(page, suffix, action, expected = 200) {
   return response.json();
 }
 
+async function checkOverview(page, administrator) {
+  const response = page.waitForResponse((res) => new URL(res.url()).pathname === "/api/seo/v1/overview");
+  await page.goto(base + "/dashboard/?site=" + site);
+  const loaded = await response;
+  assert.equal(loaded.status(), 200);
+  const overview = await loaded.json();
+  assert.equal(new URL(loaded.url()).searchParams.has("site"), false);
+  assert(overview.sites.some((row) => row.id === site));
+  assert.equal(overview.sites.some((row) => row.id === "beta"), administrator);
+  const dashboard = page.locator('[data-seo-slot="dashboard"]');
+  await dashboard.getByRole("heading", { name: tr("SEO Overview"), exact: true }).waitFor();
+  const scope = dashboard.getByRole("combobox", { name: "总览站点" });
+  await scope.waitFor();
+  assert.equal(await scope.inputValue(), "");
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  if (administrator) {
+    const filtered = page.waitForResponse((res) => {
+      const url = new URL(res.url());
+      return url.pathname === "/api/seo/v1/overview" && url.searchParams.get("site") === "beta";
+    });
+    await scope.selectOption("beta");
+    const loadedSite = await filtered;
+    assert.equal(loadedSite.status(), 200);
+    const view = await loadedSite.json();
+    assert.equal(view.totals.sites, 1);
+    assert.equal(view.sites.length, overview.sites.length);
+    assert(view.recent.every((record) => record.site_id === "beta"));
+  }
+}
+
 async function siteOwner(browser) {
   const context = await newContext(browser, "seo-site-member", process.env.ARTEX_R505_UI_SESSION);
   try {
@@ -57,6 +87,7 @@ async function siteOwner(browser) {
       assert.equal(await row.getByText(tr("Published and verified"), { exact: true }).count(), 0);
       return;
     }
+    await checkOverview(page, false);
     await page.goto(base + "/function/workspace/?site=" + site);
     const release = page.getByText(tr("Autonomous WordPress release"), { exact: true })
       .locator("xpath=ancestor::*[@data-slot='card'][1]");
@@ -119,6 +150,7 @@ async function operator(browser) {
     const page = await context.newPage();
     page.setDefaultTimeout(14000);
 
+    await checkOverview(page, true);
     await page.goto(base + "/system/agents/?site=" + site);
     await page.getByText("seo_goal_analyzer", { exact: true }).waitFor();
     await page.getByRole("link", { name: "Manage model bindings" }).click();
@@ -132,9 +164,18 @@ async function operator(browser) {
     assert.equal(binding.revision, 2);
 
     await page.goto(base + "/function/workspace/?site=" + site);
+    const betaWorkspace = page.waitForResponse((res) => res.url().endsWith("/api/seo/v1/sites/beta/autonomous"));
+    const betaReleases = page.waitForResponse((res) => res.url().endsWith("/api/seo/v1/sites/beta/autonomous/releases"));
     await page.locator("#seo-site-selection").selectOption("beta");
-    await page.getByText("No content automation policy.", { exact: true }).waitFor();
-    assert.equal(await page.getByText("Release history", { exact: true }).count(), 0);
+    const beta = await (await betaWorkspace).json();
+    const betaRelease = await (await betaReleases).json();
+    assert.equal(beta.can_manage, true);
+    assert.equal(beta.policy, null);
+    assert.equal(betaRelease.can_configure, true);
+    assert.equal(betaRelease.can_manage, false);
+    assert.equal(betaRelease.releases?.length ?? 0, 0);
+    await page.getByRole("button", { name: "Save policy", exact: true }).waitFor();
+    assert.equal(await page.getByText(operation, { exact: true }).count(), 0);
     await page.locator("#seo-site-selection").selectOption(site);
     await page.getByText("Release history", { exact: true }).waitFor();
 

@@ -10,9 +10,10 @@ import { t } from "@/i18n";
 import type { Settings } from "@/lib/types";
 import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
 
-import { type ConsoleRow, Notice, SEOCollection } from "./records";
+import { Notice, SEOCollection } from "./records";
 import { AutonomousContent } from "./autonomous-content";
 import { AutonomousRelease } from "./autonomous-release";
+import { SEODashboard } from "./dashboard";
 import { MCPPanel, RegistryPanel } from "./registry";
 import { SEOPageCatalog } from "./page-catalog";
 import { SEODataSync } from "./search-sources";
@@ -42,6 +43,7 @@ export function SEOPage({ children }: { children: ReactNode }) {
     return <Notice>{t("This workspace route is unavailable.")}</Notice>;
   }
   const id = nav.id;
+  if (id === "dashboard") return <SEODashboard />;
   const operatorOnly = operatorSlots.has(id);
   if (data && !data.member && sharedPages.has(id)) {
     return (
@@ -72,7 +74,6 @@ export function SEOPage({ children }: { children: ReactNode }) {
         </Notice>
       );
     }
-    if (id === "dashboard") return <Overview key={site.id} />;
     if (id === "chat")
       return <GoalForm key={site.id} site={site} enabled={data.shared_tasks_enabled} member={data.member} />;
     if (id === "tasks") return <SEOTasksPanel key={site.id} site={site} detail={root !== path} />;
@@ -99,34 +100,6 @@ export function SEOPage({ children }: { children: ReactNode }) {
       </div>
       {renderSlot()}
     </section>
-  );
-}
-
-function Overview() {
-  const { site } = useSEO();
-  const result = useSEORequest<{ rows: ConsoleRow[] }>(site ? sitePath(site.id) + "/collections/summary" : null);
-  if (result?.error) return <Notice error>{result.error}</Notice>;
-  if (!result?.value) return <Notice>{t("Loading SEO records…")}</Notice>;
-  return (
-    <>
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        {result.value.rows.map((row) => (
-          <Card key={row.id} className="gap-2">
-            <CardHeader>
-              <CardTitle className="text-muted-foreground text-sm">{t(row.label)}</CardTitle>
-            </CardHeader>
-            <CardContent className="font-semibold text-2xl tabular-nums">{row.detail}</CardContent>
-          </Card>
-        ))}
-      </div>
-      <div className="flex items-center justify-between gap-3">
-        <h2 className="font-medium">{t("SEO Tasks")}</h2>
-        <Button asChild size="sm" variant="outline">
-          <Link href="/function/tasks">{t("View tasks")}</Link>
-        </Button>
-      </div>
-      <SEOCollection kind="tasks" />
-    </>
   );
 }
 

@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
 
+import { DashboardSectionTitle as SectionTitle } from "@/components/dashboard-section-title";
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -103,26 +104,6 @@ function statusBg(code: number): string {
 
 function LiveDot({ className }: { className?: string }) {
   return <span className={cn("inline-block size-1.5 shrink-0 animate-pulse rounded-full bg-blue-400", className)} />;
-}
-
-function SectionTitle({
-  icon: Icon,
-  children,
-  sub,
-}: {
-  icon: React.ElementType;
-  children: React.ReactNode;
-  sub?: React.ReactNode;
-}) {
-  return (
-    <div className="mb-3 flex items-center justify-between">
-      <div className="flex items-center gap-1.5 text-xs font-semibold">
-        <Icon className="size-3.5 text-muted-foreground" />
-        {children}
-      </div>
-      {sub && <span className="text-[10px] text-muted-foreground">{sub}</span>}
-    </div>
-  );
 }
 
 // ── page ─────────────────────────────────────────────────────────────────────
