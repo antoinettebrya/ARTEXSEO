@@ -112,6 +112,7 @@ function RecoveryDetails({ recovery }: { recovery?: ReleaseRecovery }) {
 
 interface ReleaseWorkspace {
   policy: ReleasePolicy | null;
+  can_configure?: boolean;
   can_manage: boolean;
   pilot_configured: boolean;
   releases: ReleaseEntry[];
@@ -349,6 +350,7 @@ export function AutonomousRelease({ site }: { site: SEOSite }) {
   const [error, setError] = useState("");
   const result = useSEORequest<ReleaseWorkspace>(url + "/releases", request);
   const view = result?.value;
+  const canConfigure = view?.can_configure ?? view?.can_manage ?? false;
   const retrying = [...(view?.releases ?? []), ...(view?.monitoring ?? [])]
     .some((item) => item.recovery?.status === "retry_waiting" || item.recovery?.status === "recovering");
   useEffect(() => {
@@ -383,10 +385,10 @@ export function AutonomousRelease({ site }: { site: SEOSite }) {
             </Badge>}
             <Button variant="outline" size="sm" disabled={working} onClick={() => setRequest((value) => value + 1)}>{t("Refresh")}</Button>
           </div>
-          {view.can_manage && <SEOLaunchReadiness path={url + "/releases?launch_readiness=1"} revision={readinessRevision} />}
-          {view.can_manage && <ReleasePolicyForm key={view.policy?.revision ?? 0} policy={view.policy} paths={site.paths} working={working}
+          {canConfigure && <SEOLaunchReadiness path={url + "/releases?launch_readiness=1"} revision={readinessRevision} />}
+          {canConfigure && <ReleasePolicyForm key={view.policy?.revision ?? 0} policy={view.policy} paths={site.paths} working={working}
             onSave={(settings) => void apply("/release-policy", "PUT", { expected_revision: view.policy?.revision ?? 0, settings })} />}
-          {view.can_manage && view.policy?.settings.auto_publish_enabled && <Button variant="destructive" size="sm" disabled={working}
+          {canConfigure && view.policy?.settings.auto_publish_enabled && <Button variant="destructive" size="sm" disabled={working}
             onClick={() => void apply("/release-policy", "PUT", {
               expected_revision: view.policy?.revision ?? 0, settings: { auto_publish_enabled: false },
             })}>{t("Disable automatic release")}</Button>}

@@ -32,7 +32,7 @@ func (s *Server) saveSEOTopicGrowth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Close()
-	owner, err := wpOperator(r, tx)
+	owner, err := s.wpConfigurationOperator(r, tx)
 	if err != nil {
 		respondAutonomous(w, tx, http.StatusOK, nil, err)
 		return

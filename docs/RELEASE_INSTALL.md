@@ -51,6 +51,8 @@ docker compose up -d --wait
 
 在 ARTEXSEO 选中已登记的站点，将连接码粘贴到 WordPress Bridge 卡片并验证。平台核对 HTTPS 地址，自动绑定所选站点 ID 和 WordPress 安装 UUID，验证安装身份和能力，再加密保存凭据。连接码含有凭据，仅在管理后台签发时显示。请在 15 分钟内直接粘贴到 ARTEXSEO 的连接表单。配对前重新签发会撤销旧码。旧安装仍可使用已经部署的私有配置和 ARTEXSEO 的「旧版插件手动连接」。新内容、媒体和更新继续经过同一 Bridge 的发布授权、签名、幂等、CAS 与回读。WordPress V1 用于历史读取。 [专用角色与连接配置](architecture-freeze/R4_03_EXTERNAL_PILOT.md)
 
+系统管理员使用同一个后台配置站点和模型。「SEO 数据同步」按站点设置数据源。页面采集只需启用并保存，读取站点已批准的公开路径。Google Search Console 和 DataForSEO 分别使用自己的凭据。模型在「大语言模型 → SEO 模型绑定」配置。部署配置中的 `ARTEX_SEO_SHARED_TASKS=1` 启动 SEO 任务提交和同步调度。内容生产与自动发布在「SEO 工作空间」设置，发布继续使用站点当前的 Bridge 能力和试点授权。 [搜索数据源和主题增长](architecture-freeze/R6_04A_SEARCH_AND_TOPICS.md)
+
 默认沿用站点现有 SEO 输出。若站点使用 WordPress 核心标题输出，在确认没有 SEO 插件接管后，可在站点私有配置中启用 `ARTEXSEO_BRIDGE_SEO_METADATA_ENABLED`，并由站点所有者在中心发布策略中选择 Bridge 原生输出。WordPress 连接会报告适配器能力。启用 Yoast、Rank Math 等冲突插件时保留原插件输出，Bridge 拒绝新的 SEO 字段操作。经典主题需调用 `wp_head()` 并声明 `title-tag`。 [SEO 字段部署与验收](architecture-freeze/RC1_SEO_FIELDS.md)
 
 Classic 文件发布需要站点侧 Theme Worker。解压适配 VPS 架构的 Worker ZIP，运行 `artexseo-theme-worker -version` 核对版本。以专用用户安装 `worker.example.json` 和 systemd 示例。填入该站点的唯一 Worker 身份、安装 UUID、授权路径、主题、文件列表和策略修订。密钥以只读私有文件保存。Worker 用 HTTPS 双向 TLS 验证中心端，用独立操作密钥核对操作许可。所有节点需要同步时钟。

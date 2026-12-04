@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useId, useState, type FormEvent } from "react";
 import { Download } from "lucide-react";
 import { CopyButton } from "@/components/copy-button";
@@ -242,6 +243,9 @@ export function WordPressAssets({ site, member }: { site: string; member: boolea
                   setHealthy(undefined);
                   setRefresh((v) => v + 1);
                 })}>{t("Disable connection")}</Button>}
+              {!member && active && <Button asChild size="sm" variant="outline">
+                <Link href={{ pathname: "/function/sync", query: { site } }}>前往 SEO 数据同步</Link>
+              </Button>}
             </div>
           </>
         ) : state?.value && <p className="text-sm text-muted-foreground">{t("No verified WordPress connection.")}</p>}

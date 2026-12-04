@@ -262,7 +262,7 @@ export function SEOTopicFindings({ site }: { site: SEOSite }) {
       <CardHeader className="flex flex-wrap items-center justify-between gap-2">
         <CardTitle className="text-base">主题机会</CardTitle>
         <div className="flex flex-wrap gap-2">
-          <Button asChild variant="outline" size="sm"><Link href="/function/intercept">增长策略</Link></Button>
+          <Button asChild variant="outline" size="sm"><Link href="/system/intercept">增长策略</Link></Button>
           <Button variant="outline" size="sm" type="button" onClick={() => setRevision((n) => n + 1)}>刷新</Button>
         </div>
       </CardHeader>

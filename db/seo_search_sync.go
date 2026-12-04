@@ -341,11 +341,25 @@ ORDER BY last.attempted_at NULLS FIRST,p.slot LIMIT $4`, site.ID, site.Pages, gs
 }
 
 func (d *DB) CreateSEOSearchTask(ctx context.Context, site, key, account, session string, trigger SEOSearchTrigger) (string, *Task, error) {
+	return d.createSEOSearchTask(ctx, SEOTaskRequest{SiteID: site}, key, account, session, trigger)
+}
+
+// CreateSEOWorkspaceSearchTask admits an interactive sync after the server
+// authenticates the workspace administrator on the configured HTTPS origin.
+func (d *DB) CreateSEOWorkspaceSearchTask(ctx context.Context, site, key string, trigger SEOSearchTrigger) (string, *Task, error) {
+	if trigger.Automatic || trigger.TopicDiscovery {
+		return "", nil, ErrSEOBridgeDenied
+	}
+	request := SEOTaskRequest{SiteID: site, workspaceSubmission: true}
+	return d.createSEOSearchTask(ctx, request, key, "", "", trigger)
+}
+
+func (d *DB) createSEOSearchTask(ctx context.Context, request SEOTaskRequest, key, account, session string, trigger SEOSearchTrigger) (string, *Task, error) {
 	if trigger.Source != "" && !knownSearchSource(trigger.Source) || trigger.StartDate == "" && trigger.EndDate != "" ||
 		trigger.StartDate != "" && (trigger.Source != "gsc" || !ValidSEOSearchWindow(trigger.StartDate, trigger.EndDate)) {
 		return "", nil, ErrSEOTaskInput
 	}
-	request := SEOTaskRequest{SiteID: site, Kind: SEOWorkflowKind, Goal: "同步站点搜索证据"}
+	request.Kind, request.Goal = SEOWorkflowKind, "同步站点搜索证据"
 	return d.createSEOSharedTask(ctx, request, key, account, session, nil, nil, &trigger, nil, nil, nil)
 }
 

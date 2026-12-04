@@ -85,7 +85,7 @@ func (s *Server) getAutonomousWorkspace(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	defer tx.Close()
-	owner, err := wpOperator(r, tx)
+	owner, err := s.wpConfigurationOperator(r, tx)
 	if err != nil && !errors.Is(err, db.ErrSEOBridgeDenied) {
 		writeSEOTaskError(w, err)
 		return
@@ -105,7 +105,7 @@ func (s *Server) saveAutonomousPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Close()
-	owner, err := wpOperator(r, tx)
+	owner, err := s.wpConfigurationOperator(r, tx)
 	if err != nil {
 		writeSEOTaskError(w, err)
 		return
@@ -123,8 +123,12 @@ func (s *Server) createAutonomousTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	member := seoMemberFrom(r)
-	cookie, err := r.Cookie(seoMemberCookie)
-	if member.ID == "" || err != nil || !seoMemberSameOrigin(r) {
+	workspace := s.seoWorkspaceAdministrator(r)
+	var session string
+	if cookie, err := r.Cookie(seoMemberCookie); err == nil {
+		session = cookie.Value
+	}
+	if !seoMemberSameOrigin(r) || !workspace && (member.ID == "" || session == "") {
 		writeSEOTaskError(w, db.ErrSEOBridgeDenied)
 		return
 	}
@@ -138,7 +142,7 @@ func (s *Server) createAutonomousTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	request.SiteID, request.Kind = r.PathValue("site"), db.SEOWorkflowKind
-	s.admitSEOSharedTask(w, r, request, member.ID, cookie.Value)
+	s.admitSEOSharedTask(w, r, request, member.ID, session, workspace)
 }
 
 func (s *Server) getAutonomousProposal(w http.ResponseWriter, r *http.Request) {

@@ -40,7 +40,7 @@ func (s *Server) saveSEOSearchSource(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Close()
 	source := r.PathValue("source")
-	owner, err := wpOperator(r, tx)
+	owner, err := s.wpConfigurationOperator(r, tx)
 	if err == nil && source == "gsc" && input.Enabled {
 		if searchsync.ValidateGSCProperty(input.Settings.Property, tx.Site.Origin) != nil {
 			err = db.ErrSEOTaskInput
@@ -61,13 +61,21 @@ func (s *Server) createSEOSearchTask(w http.ResponseWriter, r *http.Request) {
 	if s.requireSEORegistry(w) == nil {
 		return
 	}
+	if s.engine.seoHostStage == nil {
+		writeErr(w, http.StatusServiceUnavailable, "SEO 数据同步调度尚未启用。")
+		return
+	}
 	var trigger db.SEOSearchTrigger
 	if !decodeSEORequest(w, r, &trigger) {
 		return
 	}
 	member := seoMemberFrom(r)
-	cookie, err := r.Cookie(seoMemberCookie)
-	if err != nil || member.ID == "" || !seoMemberSameOrigin(r) {
+	workspace := s.seoWorkspaceAdministrator(r)
+	var session string
+	if cookie, err := r.Cookie(seoMemberCookie); err == nil {
+		session = cookie.Value
+	}
+	if !seoMemberSameOrigin(r) || !workspace && (member.ID == "" || session == "") {
 		writeSEOTaskError(w, db.ErrSEOBridgeDenied)
 		return
 	}
@@ -76,7 +84,7 @@ func (s *Server) createSEOSearchTask(w http.ResponseWriter, r *http.Request) {
 		writeSEOTaskError(w, db.ErrSEOTaskInput)
 		return
 	}
-	id, task, err := s.admitSEOSearchTask(r.Context(), r.PathValue("site"), keys[0], member.ID, cookie.Value, trigger)
+	id, task, err := s.admitSEOSearchTask(r.Context(), r.PathValue("site"), keys[0], member.ID, session, trigger, workspace)
 	if err != nil {
 		writeSEOTaskError(w, err)
 		return
@@ -87,10 +95,17 @@ func (s *Server) createSEOSearchTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]string{"id": id})
 }
 
-func (s *Server) admitSEOSearchTask(ctx context.Context, site, key, account, session string, trigger db.SEOSearchTrigger) (string, *db.Task, error) {
+func (s *Server) admitSEOSearchTask(ctx context.Context, site, key, account, session string, trigger db.SEOSearchTrigger, workspace bool) (string, *db.Task, error) {
 	s.concMu.Lock()
 	defer s.concMu.Unlock()
-	id, task, err := s.m.pg.CreateSEOSearchTask(ctx, site, key, account, session, trigger)
+	var id string
+	var task *db.Task
+	var err error
+	if workspace {
+		id, task, err = s.m.pg.CreateSEOWorkspaceSearchTask(ctx, site, key, trigger)
+	} else {
+		id, task, err = s.m.pg.CreateSEOSearchTask(ctx, site, key, account, session, trigger)
+	}
 	if task != nil {
 		s.m.registerTask(task)
 	}
@@ -98,7 +113,7 @@ func (s *Server) admitSEOSearchTask(ctx context.Context, site, key, account, ses
 }
 
 func (s *Server) startSEOScheduledSearch(ctx context.Context, site db.SEOSearchDueSite, topics bool) bool {
-	_, task, err := s.admitSEOSearchTask(ctx, site.Site, site.Key, "", "", db.SEOSearchTrigger{Automatic: true, TopicDiscovery: topics})
+	_, task, err := s.admitSEOSearchTask(ctx, site.Site, site.Key, "", "", db.SEOSearchTrigger{Automatic: true, TopicDiscovery: topics}, false)
 	return err == nil && task != nil
 }
 

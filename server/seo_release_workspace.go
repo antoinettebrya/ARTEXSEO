@@ -24,13 +24,27 @@ func (s *Server) getReleaseWorkspace(w http.ResponseWriter, r *http.Request) {
 		respondAutonomous(w, tx, http.StatusOK, nil, err)
 		return
 	}
-	out, err := tx.ReleaseWorkspace(err == nil)
-	if err == nil {
+	canManage := err == nil
+	canConfigure := canManage
+	if !canManage && s.seoWorkspaceAdministrator(r) {
+		_, err = s.wpConfigurationOperator(r, tx)
+		if err != nil && !errors.Is(err, db.ErrSEOBridgeDenied) {
+			respondAutonomous(w, tx, http.StatusOK, nil, err)
+			return
+		}
+		canConfigure = err == nil
+	}
+	out, err := tx.ReleaseWorkspace(canConfigure)
+	out.CanManage = canManage
+	if err == nil && canConfigure {
 		if connection, lookupErr := tx.Connection(""); lookupErr == nil {
 			out.PilotReady = currentWPReleasePilot().matches(connection)
 		}
 	}
-	respondAutonomous(w, tx, http.StatusOK, out, err)
+	respondAutonomous(w, tx, http.StatusOK, struct {
+		db.SEOReleaseWorkspace
+		CanConfigure bool `json:"can_configure"`
+	}{SEOReleaseWorkspace: out, CanConfigure: canConfigure}, err)
 }
 
 func (s *Server) saveReleasePolicy(w http.ResponseWriter, r *http.Request) {
@@ -43,7 +57,7 @@ func (s *Server) saveReleasePolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Close()
-	owner, err := wpOperator(r, tx)
+	owner, err := s.wpConfigurationOperator(r, tx)
 	if err != nil {
 		respondAutonomous(w, tx, http.StatusOK, nil, err)
 		return

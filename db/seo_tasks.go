@@ -39,6 +39,8 @@ type SEOTaskRequest struct {
 	Paths   []string           `json:"paths,omitempty"`
 	Kind    string             `json:"kind,omitempty"`
 	Content *SEOContentRequest `json:"content,omitempty"`
+
+	workspaceSubmission bool
 }
 
 type SEOTaskScope struct {
@@ -124,6 +126,16 @@ func (d *DB) CreateSEOAutonomousTask(ctx context.Context, request SEOTaskRequest
 	return d.createSEOSharedTask(ctx, request, key, account, session, nil, nil, nil, nil, nil, nil)
 }
 
+// CreateSEOWorkspaceAutonomousTask admits a content request after the server
+// authenticates the workspace administrator on the configured HTTPS origin.
+func (d *DB) CreateSEOWorkspaceAutonomousTask(ctx context.Context, request SEOTaskRequest, key string) (string, *Task, error) {
+	if request.Content == nil || request.Kind != SEOWorkflowKind {
+		return "", nil, ErrSEOBridgeDenied
+	}
+	request.workspaceSubmission = true
+	return d.createSEOSharedTask(ctx, request, key, "", "", nil, nil, nil, nil, nil, nil)
+}
+
 func (d *DB) createSEOSharedTask(ctx context.Context, request SEOTaskRequest, key, account, session string, monitor *SEOReleaseMonitorSchedule,
 	refresh *SEOSourceRecapture, search *SEOSearchTrigger, topic *SEOTopicAdmissionRequest, catalog *SEOPageCatalogRequest, update *SEOPageUpdateRequest,
 	template ...*SEOTemplateImplementationRequest) (string, *Task, error) {
@@ -168,8 +180,13 @@ FROM seo.sites WHERE id=$1 FOR UPDATE`, request.SiteID).Scan(&status, &origin, &
 		return "", nil, err
 	}
 	if request.Content != nil && monitor == nil && refresh == nil && topic == nil && update == nil || search != nil && !search.Automatic {
-		auth := SEOBridgeTx{q: tx, ctx: ctx, Site: SEOConsoleSite{ID: request.SiteID}}
-		owner, err := auth.Member(account, session)
+		auth := SEOBridgeTx{q: tx, ctx: ctx, Site: SEOConsoleSite{ID: request.SiteID, Status: status, Origin: origin}}
+		var owner SEOBridgeMember
+		if request.workspaceSubmission {
+			owner, err = auth.WorkspaceConfigurationOwner(true)
+		} else {
+			owner, err = auth.Member(account, session)
+		}
 		if err != nil {
 			return "", nil, err
 		}

@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"golang.org/x/crypto/argon2"
 )
 
@@ -24,6 +25,10 @@ var (
 const (
 	seoAccountHashPrefix = "$argon2id$v=19$m=19456,t=2,p=1$"
 	SEOMemberSessionTTL  = 12 * time.Hour
+	// This reserved namespace is never available to a personal account. The
+	// marker satisfies the account column format without encoding a password.
+	seoWorkspaceConfigLoginPrefix = "artexseo-workspace-config-"
+	seoWorkspaceConfigLockedHash  = "$argon2id$v=19$workspace-configuration-locked"
 )
 
 type SEOMember struct {
@@ -32,7 +37,54 @@ type SEOMember struct {
 
 func NormalizeSEOMemberLogin(login string) (string, bool) {
 	login = strings.ToLower(strings.TrimSpace(login))
-	return login, seoMemberLoginPattern.MatchString(login)
+	return login, seoMemberLoginPattern.MatchString(login) && !strings.HasPrefix(login, seoWorkspaceConfigLoginPrefix)
+}
+
+// WorkspaceConfigurationOwner supplies an audit and policy actor only to
+// callers that already authorized the workspace administrator for a specific
+// configuration operation and hold the site lock. Reads can use the role for
+// presentation on a site without persisting an account or membership.
+func (x *SEOBridgeTx) WorkspaceConfigurationOwner(create bool) (SEOBridgeMember, error) {
+	id := uuid.NewSHA1(uuid.NameSpaceOID, []byte("ARTEXSEO workspace configuration\x00"+x.Site.ID)).String()
+	login := seoWorkspaceConfigLoginPrefix + id
+	owner := SEOBridgeMember{ID: id, Role: "site_owner", Revision: 1}
+	var storedLogin, hash, status string
+	err := x.q.QueryRowContext(x.ctx, `SELECT login,password_hash,status FROM seo.accounts WHERE id=$1 FOR SHARE`, id).
+		Scan(&storedLogin, &hash, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		if !create {
+			return owner, nil
+		}
+		if x.Site.Status != "active" {
+			return SEOBridgeMember{}, ErrSEOSitePaused
+		}
+		if _, err := x.q.ExecContext(x.ctx, `INSERT INTO seo.accounts(id,login,password_hash,created_at)
+VALUES($1,$2,$3,now())`, id, login, seoWorkspaceConfigLockedHash); err != nil {
+			return SEOBridgeMember{}, err
+		}
+		if _, err := x.q.ExecContext(x.ctx, `INSERT INTO seo.site_memberships(site_id,account_id,role,created_at,updated_at)
+VALUES($1,$2,'site_owner',now(),now())`, x.Site.ID, id); err != nil {
+			return SEOBridgeMember{}, err
+		}
+		_, err = x.q.ExecContext(x.ctx, `INSERT INTO seo.account_events(id,site_id,subject_id,event_type,created_at)
+VALUES(gen_random_uuid(),$1,$2,'owner_bootstrapped',now())`, x.Site.ID, id)
+		return owner, err
+	}
+	if err != nil {
+		return SEOBridgeMember{}, err
+	}
+	if storedLogin != login || hash != seoWorkspaceConfigLockedHash || status != "active" {
+		return SEOBridgeMember{}, ErrSEOBridgeDenied
+	}
+	err = x.q.QueryRowContext(x.ctx, `SELECT revision FROM seo.site_memberships m
+WHERE m.site_id=$1 AND m.account_id=$2 AND m.role='site_owner' AND m.revoked_at IS NULL
+AND EXISTS (SELECT 1 FROM seo.account_events e WHERE e.site_id=m.site_id AND e.subject_id=m.account_id
+            AND e.actor_id IS NULL AND e.event_type='owner_bootstrapped') FOR SHARE OF m`, x.Site.ID, id).
+		Scan(&owner.Revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SEOBridgeMember{}, ErrSEOBridgeDenied
+	}
+	return owner, err
 }
 
 func checkSEOMemberPassword(password, hash string) bool {
@@ -110,7 +162,7 @@ func (d *DB) LoginSEOMember(ctx context.Context, login, password string) (string
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
-	if !checkSEOMemberPassword(password, hash) || status != "active" {
+	if !checkSEOMemberPassword(password, hash) || status != "active" || strings.HasPrefix(login, seoWorkspaceConfigLoginPrefix) {
 		return "", ErrSEOMemberLogin
 	}
 	var raw [32]byte
@@ -144,7 +196,7 @@ func (d *DB) ResolveSEOMember(ctx context.Context, token string) (SEOMember, err
 	}
 	err := d.QueryRowContext(ctx, `SELECT a.id,a.login FROM seo.accounts a JOIN seo.account_sessions s ON s.account_id=a.id
 WHERE s.token_hash=$1 AND a.status='active' AND s.auth_version=a.auth_version
-AND s.revoked_at IS NULL AND s.expires_at>now()`, hash).Scan(&member.ID, &member.Login)
+AND s.revoked_at IS NULL AND s.expires_at>now() AND a.login NOT LIKE $2`, hash, seoWorkspaceConfigLoginPrefix+"%").Scan(&member.ID, &member.Login)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrSEOMemberLogin
 	}

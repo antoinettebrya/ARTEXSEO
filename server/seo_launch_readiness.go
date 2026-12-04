@@ -59,7 +59,7 @@ func (s *Server) getSEOLaunchReadiness(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Close()
-	if _, err := wpOperator(r, tx); err != nil {
+	if _, err := s.wpConfigurationOperator(r, tx); err != nil {
 		wpError(w, err)
 		return
 	}

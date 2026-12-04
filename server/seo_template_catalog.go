@@ -18,7 +18,7 @@ func (s *Server) getSEOTemplateCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Close()
-	owner, err := wpOperator(r, tx)
+	owner, err := s.wpConfigurationOperator(r, tx)
 	if err != nil && !errors.Is(err, db.ErrSEOBridgeDenied) {
 		writeSEOTaskError(w, err)
 		return
@@ -58,7 +58,7 @@ func (s *Server) saveSEOTemplatePolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Close()
-	owner, err := wpOperator(r, tx)
+	owner, err := s.wpConfigurationOperator(r, tx)
 	if err != nil {
 		writeSEOTaskError(w, err)
 		return

@@ -78,10 +78,10 @@ func (s *Server) createSEOSharedTask(w http.ResponseWriter, r *http.Request) {
 	if request.Kind == db.SEOWorkflowKind && s.requireSEORegistry(w) == nil {
 		return
 	}
-	s.admitSEOSharedTask(w, r, request, "", "")
+	s.admitSEOSharedTask(w, r, request, "", "", false)
 }
 
-func (s *Server) admitSEOSharedTask(w http.ResponseWriter, r *http.Request, request db.SEOTaskRequest, account, session string) {
+func (s *Server) admitSEOSharedTask(w http.ResponseWriter, r *http.Request, request db.SEOTaskRequest, account, session string, workspace bool) {
 	w.Header().Set("Cache-Control", "no-store")
 	keys := r.Header.Values("Idempotency-Key")
 	if len(keys) != 1 {
@@ -92,9 +92,12 @@ func (s *Server) admitSEOSharedTask(w http.ResponseWriter, r *http.Request, requ
 	var id string
 	var shared *db.Task
 	var err error
-	if account != "" {
+	switch {
+	case workspace:
+		id, shared, err = s.m.pg.CreateSEOWorkspaceAutonomousTask(r.Context(), request, keys[0])
+	case account != "":
 		id, shared, err = s.m.pg.CreateSEOAutonomousTask(r.Context(), request, keys[0], account, session)
-	} else {
+	default:
 		id, shared, err = s.m.pg.CreateSEOSharedTask(r.Context(), request, keys[0])
 	}
 	if shared != nil {
