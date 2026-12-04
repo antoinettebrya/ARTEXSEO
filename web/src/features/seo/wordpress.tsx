@@ -2,6 +2,7 @@
 
 import { useState, type FormEvent } from "react";
 import { Download } from "lucide-react";
+import { CopyButton } from "@/components/copy-button";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -183,13 +184,25 @@ export function WordPressAssets({ site, member }: { site: string; member: boolea
     <Card className="min-w-0">
       <WordPressBridgeHeader />
       <CardContent className="space-y-4">
+        {!member && (
+          <div className="space-y-2 rounded border p-3 text-sm">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-medium">平台站点 ID</span>
+              <code className="select-all break-all">{site}</code>
+              <CopyButton text={site} label="复制站点 ID" successMessage="已复制站点 ID" />
+            </div>
+            <p className="text-muted-foreground">
+              在 WordPress 私有配置中设置 <code className="break-all">ARTEXSEO_BRIDGE_SITE_ID</code>。然后打开 WordPress 后台「设置 → ARTEXSEO Bridge」，复制安装 UUID 并填到下方。
+            </p>
+          </div>
+        )}
         {state?.error && <Notice error>{state.error}</Notice>}
         {action.failure && <Notice error>{action.failure}</Notice>}
         {connection ? (
           <>
             <dl className="grid gap-2 break-all text-sm sm:grid-cols-[auto_1fr]">
               <dt>{t("Status")}</dt><dd><Badge variant="secondary">{t(connection.status)}</Badge></dd>
-              <dt>{t("Site identity")}</dt><dd>{connection.remote_site_identity}</dd>
+              <dt>WordPress 安装 UUID</dt><dd>{connection.remote_site_identity}</dd>
               <dt>{t("Connection ID")}</dt><dd>{connection.connection_id}</dd>
               <dt>{t("Version")}</dt><dd>WordPress {connection.profile.identity.wp_version} · Bridge {connection.profile.identity.bridge_version || "1"} · {t("Revision")} {connection.revision}</dd>
               <dt>{t("Execution user")}</dt><dd>{connection.profile.identity.user_id}</dd>
@@ -229,7 +242,10 @@ export function WordPressAssets({ site, member }: { site: string; member: boolea
         ) : state?.value && <p className="text-sm text-muted-foreground">{t("No verified WordPress connection.")}</p>}
         {!member && state?.value && (
           <form onSubmit={connect} className="grid gap-3 rounded border p-3 sm:grid-cols-2">
-            <label className="space-y-1 text-sm">{t("Site identity")}<Input name="identity" defaultValue={connection?.remote_site_identity} required /></label>
+            <label className="space-y-1 text-sm">
+              WordPress 安装 UUID
+              <Input name="identity" defaultValue={connection?.remote_site_identity} required autoCapitalize="none" spellCheck={false} />
+            </label>
             <label className="space-y-1 text-sm">{t("Username")}<Input name="login" required autoComplete="off" /></label>
             <label className="space-y-1 text-sm">{t("Application Password")}<Input name="password" type="password" required autoComplete="new-password" /></label>
             <label className="space-y-1 text-sm">{t("Bridge signing key")}<Input name="signing" type="password" required autoComplete="new-password" /></label>

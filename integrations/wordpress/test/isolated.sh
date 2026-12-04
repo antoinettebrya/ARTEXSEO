@@ -136,6 +136,7 @@ else
   docker cp integrations/wordpress/artexseo-bridge "$prefix-wp:/var/www/html/wp-content/plugins/"
 fi
 check PHP_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/artexseo-bridge.php
+check PHP_admin_settings_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/admin.php
 check PHP_seo_metadata_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-seo-metadata.php
 check PHP_release_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release.php
 check PHP_create_routes_syntax docker exec "$prefix-wp" php -l /var/www/html/wp-content/plugins/artexseo-bridge/release-create-routes.php
