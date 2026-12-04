@@ -108,13 +108,17 @@ func editorialMetadataPrompt(schema map[string]any, text, kind string, enabled b
 		return schema, text
 	}
 	if kind == "write" || kind == "repair" {
-		return editorialMetadataSchema(schema), text + " 根据冻结的 SEO 输出能力提供独立 seo_title 和 meta_description。title 是原生文章标题，description 是编辑摘要。SEO 字段使用简体中文纯文本，准确反映最终正文和搜索意图，不使用 HTML。"
+		return editorialMetadataSchema(schema), text + " Supply independent seo_title and meta_description fields under the frozen SEO output capability. The title field is the native article title and description is the editorial summary. Use plain text that accurately reflects the final article and its search intent."
 	}
-	return schema, text + " 独立审核 prior.draft 中的 seo_title、meta_description 和冻结适配器。核对标题和描述与实际正文、目标页、搜索意图及引用证据的一致性，将问题计入 technical_consistency 检查。"
+	return schema, text + " Independently review prior.draft.seo_title, prior.draft.meta_description and the frozen adapter. Check language against editorial.language. Check the fields against the article, target page, search intent and cited evidence. Report violations in technical_consistency."
 }
 
 func editorialSystemPrompt(kind string, version int) []string {
 	metadata := db.SEOEditorialHasMetadata(version)
+	boundary := workflowBoundary
+	if metadata {
+		boundary = workflowReadOnlyBoundary + " Use the frozen editorial.language for editorial prose, including seo_title and meta_description. Return a single JSON object without Markdown."
+	}
 	version = db.SEOEditorialBase(version)
 	var text string
 	var schema map[string]any
@@ -149,11 +153,11 @@ func editorialSystemPrompt(kind string, version int) []string {
 		}
 		schema, text = editorialMetadataPrompt(schema, text, kind, metadata)
 		body, _ := json.Marshal(schema)
-		return []string{workflowBoundary, text, "Return the single JSON object below, up to 14 KB. Cite IDs supplied in the input.", string(body)}
+		return []string{boundary, text, "Return the single JSON object below, up to 14 KB. Cite IDs supplied in the input.", string(body)}
 	}
 	schema, text = editorialMetadataPrompt(schema, text, kind, metadata)
 	body, _ := json.Marshal(schema)
-	return []string{workflowBoundary, text, "Keep the same ordered paragraph, H2 and H3 slots in original.blocks when preserve_wordpress_slots is true, or when a legacy original has wordpress_body_sha256 and omits wordpress_edit_mode. Rewrite text within those slots. The publishing system retains existing lists, images and separators.",
+	return []string{boundary, text, "Keep the same ordered paragraph, H2 and H3 slots in original.blocks when preserve_wordpress_slots is true, or when a legacy original has wordpress_body_sha256 and omits wordpress_edit_mode. Rewrite text within those slots. The publishing system retains existing lists, images and separators.",
 		"Return only the JSON object below. Use plain text, up to 14 KB. Never invent facts, experience, observations, traffic, or source IDs. Distinguish observed evidence from expected benefits.", string(body)}
 }
 
