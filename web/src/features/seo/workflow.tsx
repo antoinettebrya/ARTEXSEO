@@ -38,7 +38,7 @@ interface Result {
   gaps?: string[];
   contract_version?: number;
   artifacts?: WorkflowArtifact[];
-  article?: { draft: { title: string } };
+  article?: { draft: { title: string; seo_title?: string; meta_description?: string } };
   qa?: { report: { overall_status: string } };
 }
 
@@ -160,6 +160,8 @@ function ResultText({ result }: { result: Result }) {
       {result.status && <p>{t(result.status)}{result.reason && <> · {t(result.reason)}</>}</p>}
       {result.summary && <p className="whitespace-pre-wrap break-words">{result.summary}</p>}
       {result.article && <p className="break-words">{result.article.draft.title}</p>}
+      {result.article?.draft.seo_title && <p className="break-words text-sm">SEO 标题 · {result.article.draft.seo_title}</p>}
+      {result.article?.draft.meta_description && <p className="break-words text-sm">Meta 描述 · {result.article.draft.meta_description}</p>}
       {result.qa && <p>{t(result.qa.report.overall_status)}</p>}
       {result.roles?.length ? <p className="break-words">{result.roles.map((role) => t(role)).join(", ")}</p> : null}
       {result.observations?.length ? (

@@ -46,33 +46,37 @@ func FreezeSEOImageModels(ctx context.Context, tx *sql.Tx, models map[string]SEO
 			return err
 		}
 		costBlocks := run.ReleasePolicy.BlocksAICost()
-		snapshot.Candidates = slices.DeleteFunc(snapshot.Candidates, func(c SEOModelCandidate) bool {
-			if c.Provider != "openai" || c.Price.Currency != "EUR" {
-				return true
-			}
-			if role == SEOImageGenRole {
-				return !c.ImageGeneration || costBlocks && c.Price.ImageMicros <= 0
-			}
-			if !c.VisionInput || costBlocks && seoVisionReserveCost(c, int(stageTokens)) <= 0 {
-				return true
-			}
-			// The visual reviewer cannot be any of the generation or text-writing
-			// candidates. This also applies if a fallback becomes active.
-			for _, independent := range []string{SEOImageGenRole, SEOContentRole, SEORepairerRole} {
-				for _, other := range models[independent].Candidates {
-					if c.ProfileID == other.ProfileID || strings.EqualFold(c.Model, other.Model) {
-						return true
-					}
-				}
-			}
-			return false
-		})
+		snapshot.Candidates = selectSEOImageModelCandidates(snapshot.Candidates, role, costBlocks, int(stageTokens), models)
 		if len(snapshot.Candidates) == 0 {
 			return ErrSEOModelIndependence
 		}
 		models[role] = snapshot
 	}
 	return nil
+}
+
+func selectSEOImageModelCandidates(candidates []SEOModelCandidate, role string, costBlocks bool, stageTokens int, models map[string]SEOModelSnapshot) []SEOModelCandidate {
+	return slices.DeleteFunc(candidates, func(c SEOModelCandidate) bool {
+		if c.Provider != "openai" || c.Price.Currency != "EUR" {
+			return true
+		}
+		if role == SEOImageGenRole {
+			return !c.ImageGeneration || costBlocks && c.Price.ImageMicros <= 0
+		}
+		if !c.VisionInput || costBlocks && seoVisionReserveCost(c, stageTokens) <= 0 {
+			return true
+		}
+		// The visual reviewer cannot be any of the generation or text-writing
+		// candidates. This also applies if a fallback becomes active.
+		for _, independent := range []string{SEOImageGenRole, SEOContentRole, SEORepairerRole} {
+			for _, other := range models[independent].Candidates {
+				if c.ProfileID == other.ProfileID || strings.EqualFold(c.Model, other.Model) {
+					return true
+				}
+			}
+		}
+		return false
+	})
 }
 
 type SEOApprovedImage struct {

@@ -37,6 +37,7 @@ interface Article {
   created_at: string;
   draft: {
     brief: string; title: string; description: string; h1: string;
+    seo_title?: string; meta_description?: string;
     sections: { level: number; heading: string; paragraphs: string[] }[] | null;
     faq: { question: string; answer: string }[] | null;
     citations: { claim: string; evidence_id: string }[];
@@ -259,6 +260,10 @@ function ArticleView({ article }: { article: Article }) {
   return (
     <div className="space-y-3 break-words">
       <p className="font-medium">{draft.title}</p>
+      {(draft.seo_title || draft.meta_description) && <dl className="space-y-1 text-sm">
+        {draft.seo_title && <div><dt className="font-medium">SEO 标题</dt><dd className="break-words">{draft.seo_title}</dd></div>}
+        {draft.meta_description && <div><dt className="font-medium">Meta 描述</dt><dd className="break-words">{draft.meta_description}</dd></div>}
+      </dl>}
       <p>{draft.description}</p>
       <p>{t("Content brief")} · {draft.brief}</p>
       <p>{t("Search intent")} · {draft.search_intent} · {draft.keyword_cluster.join(", ")}</p>

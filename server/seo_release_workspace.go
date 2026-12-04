@@ -10,6 +10,10 @@ import (
 )
 
 func (s *Server) getReleaseWorkspace(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("launch_readiness") == "1" {
+		s.getSEOLaunchReadiness(w, r)
+		return
+	}
 	tx := s.wpTransaction(w, r)
 	if tx == nil {
 		return

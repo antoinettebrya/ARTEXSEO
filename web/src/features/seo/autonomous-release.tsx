@@ -13,11 +13,14 @@ import { setVisibleInterval } from "@/lib/polling";
 import { CreateRouteFields, type SEOCreateRule } from "./create-route-fields";
 import { Notice } from "./records";
 import { ImagePolicyFields, type SEOImagePolicy } from "./image-policy";
+import { SEOLaunchReadiness } from "./launch-readiness";
 import { pageCatalogStateLabel } from "./page-catalog";
 import { sitePath, useSEORequest, type SEOSite } from "./session";
 
 type ReleaseSettings = {
   auto_publish_enabled: boolean;
+  seo_adapter?: "bridge_native";
+  seo_adapter_version?: string;
   allowed_post_types: string[];
   allowed_paths: string[];
   create_rules?: SEOCreateRule[];
@@ -53,7 +56,10 @@ export interface ReleaseEntry {
   status: string;
   reason?: string;
   recovery?: ReleaseRecovery;
-  public_page?: { body_status?: string };
+  public_page?: {
+    body_status?: string;
+    seo_head?: { title: string; title_count: number; description: string; description_count: number };
+  };
   grant?: {
     approval_id: string;
     approval_version: number;
@@ -145,6 +151,7 @@ function ReleasePolicyForm({ policy, paths, working, onSave }: {
     event.preventDefault();
     onSave({
       ...settings,
+      seo_adapter_version: undefined,
       rollback_if_unchanged: updates && settings.rollback_if_unchanged,
       auto_replan_enabled: updates && settings.auto_replan_enabled,
       create_rules: creates && routes.length ? routes : undefined,
@@ -160,6 +167,11 @@ function ReleasePolicyForm({ policy, paths, working, onSave }: {
       </label>
       {settings.auto_publish_enabled && <>
         <p className="text-sm text-muted-foreground">{t("Posts only. Independent final QA and readback are required.")}</p>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={settings.seo_adapter === "bridge_native"}
+            onChange={(event) => setSettings({ ...settings, seo_adapter: event.target.checked ? "bridge_native" : undefined })} />
+          通过 Bridge 发布并验证 SEO 标题与描述
+        </label>
         <fieldset className="space-y-2">
           <legend className="text-sm font-medium">{t("Approved paths")}</legend>
           <div className="flex flex-wrap gap-3">
@@ -281,6 +293,12 @@ export function ReleaseHistory({ releases, monitoring, origin, onAction, working
                 {t("Post ID")} {release.receipt.remote_object_id} · {t("Remote revision")} {release.receipt.remote_revision_id}
               </p>}
               {release.readback && <p className="break-all text-xs">{t("Independent readback")} · {release.readback.fields_hash}</p>}
+              {release.public_page?.seo_head && <dl className="space-y-1 break-words text-xs">
+                <div><dt className="font-medium">公开页面 SEO 标题</dt>
+                  <dd>{release.public_page.seo_head.title || "未找到标题"} · {release.public_page.seo_head.title_count} 个标签</dd></div>
+                <div><dt className="font-medium">公开页面 Meta 描述</dt>
+                  <dd>{release.public_page.seo_head.description || "未找到描述"} · {release.public_page.seo_head.description_count} 个标签</dd></div>
+              </dl>}
               {release.readback?.page_optimization && <>
                 <p>{pageCatalogStateLabel(release.readback.page_optimization.status)}</p>
                 {!!release.readback.page_optimization.resolved?.length && <p>已解决 {release.readback.page_optimization.resolved.map(pageCatalogStateLabel).join("、")}</p>}
@@ -326,6 +344,7 @@ export function ReleaseHistory({ releases, monitoring, origin, onAction, working
 export function AutonomousRelease({ site }: { site: SEOSite }) {
   const url = sitePath(site.id) + "/autonomous";
   const [request, setRequest] = useState(0);
+  const [readinessRevision, setReadinessRevision] = useState(0);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
   const result = useSEORequest<ReleaseWorkspace>(url + "/releases", request);
@@ -342,6 +361,7 @@ export function AutonomousRelease({ site }: { site: SEOSite }) {
     try {
       await http(url + path, { method, body: JSON.stringify(data ?? {}) });
       setRequest((value) => value + 1);
+      if (path === "/release-policy") setReadinessRevision((value) => value + 1);
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : String(problem));
     } finally {
@@ -363,6 +383,7 @@ export function AutonomousRelease({ site }: { site: SEOSite }) {
             </Badge>}
             <Button variant="outline" size="sm" disabled={working} onClick={() => setRequest((value) => value + 1)}>{t("Refresh")}</Button>
           </div>
+          {view.can_manage && <SEOLaunchReadiness path={url + "/releases?launch_readiness=1"} revision={readinessRevision} />}
           {view.can_manage && <ReleasePolicyForm key={view.policy?.revision ?? 0} policy={view.policy} paths={site.paths} working={working}
             onSave={(settings) => void apply("/release-policy", "PUT", { expected_revision: view.policy?.revision ?? 0, settings })} />}
           {view.can_manage && view.policy?.settings.auto_publish_enabled && <Button variant="destructive" size="sm" disabled={working}
