@@ -10,6 +10,14 @@
 # binaries job uses, so the image binary and the published release binary come from
 # one source.
 
+# ---------------------------------------------------------------- Bridge ZIP ---
+FROM --platform=$BUILDPLATFORM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df AS bridge
+WORKDIR /src
+COPY scripts/release/package-addons.py ./scripts/release/package-addons.py
+COPY integrations/wordpress/artexseo-bridge/ ./integrations/wordpress/artexseo-bridge/
+COPY LICENSE ./LICENSE
+RUN python3 scripts/release/package-addons.py --bridge-zip /out/artexseo-bridge.zip
+
 # ---------------------------------------------------------------- frontend ---
 # Pinned to the Node 22 line the CI/release workflows use. On the build platform
 # only; the frontend static export is architecture-independent.
@@ -19,7 +27,9 @@ WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --ignore-scripts
 COPY web/ ./
-RUN npm run build:static
+# The separate Python stage provides the ZIP in place of npm's postbuild script.
+RUN npm --ignore-scripts run build:static
+COPY --from=bridge /out/artexseo-bridge.zip ./out/downloads/artexseo-bridge.zip
 
 # ------------------------------------------------------------- Go binary ---
 # Pinned to the exact Go release go.mod requires. The official image sets

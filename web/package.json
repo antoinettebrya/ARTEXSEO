@@ -6,6 +6,7 @@
     "dev": "next dev",
     "build": "next build",
     "build:static": "NEXT_EXPORT=1 next build",
+    "postbuild:static": "python3 ../scripts/release/package-addons.py --bridge-zip out/downloads/artexseo-bridge.zip",
     "start": "next start",
     "lint": "biome lint",
     "format": "biome format --write",

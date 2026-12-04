@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
+import { Download } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -127,6 +128,20 @@ function useBridgeAction() {
   return { busy, failure, run };
 }
 
+function WordPressBridgeHeader() {
+  return (
+    <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+      <CardTitle role="heading" aria-level={2}>WordPress Bridge</CardTitle>
+      <Button asChild size="sm" variant="outline">
+        <a href="/downloads/artexseo-bridge.zip" download="artexseo-bridge.zip" aria-label="下载插件（ZIP），WordPress Bridge">
+          <Download aria-hidden="true" data-icon="inline-start" />
+          下载插件（ZIP）
+        </a>
+      </Button>
+    </CardHeader>
+  );
+}
+
 export function WordPressAssets({ site, member }: { site: string; member: boolean }) {
   const path = wpPath(site);
   const [refresh, setRefresh] = useState(0);
@@ -166,7 +181,7 @@ export function WordPressAssets({ site, member }: { site: string; member: boolea
 
   return (
     <Card className="min-w-0">
-      <CardHeader><CardTitle>WordPress Bridge</CardTitle></CardHeader>
+      <WordPressBridgeHeader />
       <CardContent className="space-y-4">
         {state?.error && <Notice error>{state.error}</Notice>}
         {action.failure && <Notice error>{action.failure}</Notice>}
@@ -406,5 +421,17 @@ export function WordPressExecutions({ site }: { site: string }) {
 
 export function WordPressAssetsSlot() {
   const { site, data } = useSEO();
-  return site && data ? <WordPressAssets key={site.id} site={site.id} member={data.member} /> : null;
+  if (!data) return null;
+  if (site) return <WordPressAssets key={site.id} site={site.id} member={data.member} />;
+
+  return (
+    <Card className="min-w-0">
+      <WordPressBridgeHeader />
+      <CardContent>
+        <p className="text-sm text-muted-foreground">
+          {data.member ? "请联系站点管理员授权访问并完成绑定。" : "添加或选择站点后，即可绑定 WordPress Bridge。"}
+        </p>
+      </CardContent>
+    </Card>
+  );
 }

@@ -342,6 +342,11 @@ def verify(work, pg, old_bin, new_bin, args):
 
         with center(new_bin, work / "fresh", pg.dsn("fresh"), new, provider_port) as app:
             require(app.request("/api/auth/status") == {"initialized": False}, "candidate fresh install was already initialized")
+            if args.candidate_bridge_zip is not None:
+                expected_bridge = args.candidate_bridge_zip.read_bytes()
+                require(app.request("/downloads/artexseo-bridge.zip", raw=True) == expected_bridge,
+                        "candidate Bridge download differs from the release plugin archive")
+                print("PASS embedded WordPress Bridge download matches the release plugin ZIP", flush=True)
             app.setup("Fresh!" + secrets.token_hex(16))
             require(pg.seo_revision("fresh") == args.candidate_seo and pg.migrations("fresh") == migrations,
                     "fresh and upgraded candidates did not reach the same migration set")
@@ -374,6 +379,7 @@ def main():
     parser.add_argument("--candidate-zip", type=Path, required=True)
     parser.add_argument("--candidate-version", default="v1.0.0-rc.2")
     parser.add_argument("--candidate-seo", required=True)
+    parser.add_argument("--candidate-bridge-zip", type=Path)
     args = parser.parse_args()
     for candidate in (args.previous_version, args.candidate_version):
         require(re.fullmatch(r"[A-Za-z0-9.-]{1,80}", candidate), "unsafe version argument")

@@ -247,7 +247,7 @@ jobs:
           if-no-files-found: error
 
   verify-center-artifacts:
-    needs: [source, binaries]
+    needs: [source, binaries, addons]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -272,6 +272,10 @@ jobs:
         with:
           name: pkg-linux-amd64
           path: ${{ runner.temp }}/candidate
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-addons
+          path: ${{ runner.temp }}/candidate
       - name: Verify previous accepted release archive
         working-directory: ${{ runner.temp }}/previous
         run: |
@@ -279,7 +283,7 @@ jobs:
           20479a7d6c04bb789bb59c1bb43570d0e34c2c2703198c827a7fab0978b0c7bc  release-manifest.json
           ee83395f0b19bdfdd9cb581dc5257532e2e7fc5c2fabd3553eb6ed2d919c1183  artexseo-1.0.0-rc.1-linux-amd64.zip
           SUMS
-      - name: Verify clean installation, upgrade and restored encrypted data
+      - name: Verify installation, Bridge download, upgrade and restored encrypted data
         run: |
           test "$(git rev-parse HEAD)" = "$REVISION"
           migration="$(LC_ALL=C ls db/seo_migrations/[0-9]*_*.sql | tail -1)"
@@ -289,7 +293,8 @@ jobs:
           sha256sum "$candidate" "$previous"
           python3 scripts/release/verify-center-artifacts.py \
             --previous-zip "$previous" --previous-version v1.0.0-rc.1 --previous-seo 0064 \
-            --candidate-zip "$candidate" --candidate-version "$TAG" --candidate-seo "${migration%%_*}"
+            --candidate-zip "$candidate" --candidate-version "$TAG" --candidate-seo "${migration%%_*}" \
+            --candidate-bridge-zip "$RUNNER_TEMP/candidate/artexseo-bridge-${TAG#v}.zip"
 
   verify-wordpress-artifacts:
     needs: [source, addons]

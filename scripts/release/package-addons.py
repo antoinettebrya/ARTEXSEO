@@ -7,17 +7,22 @@ from pathlib import Path
 import runpy
 import subprocess
 import tempfile
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 
 ROOT = Path(__file__).resolve().parents[2]
-contract = runpy.run_path(str(Path(__file__).with_name("release-manifest.py")))
 
 
-def archive(destination, files):
+def archive(destination, files, *, stable=False):
     with ZipFile(destination, "w", compression=ZIP_DEFLATED, compresslevel=9) as output:
         for source, name in files:
-            output.write(source, name)
+            if stable:
+                entry = ZipInfo(name)  # Fixed timestamp independent of checkout time.
+                entry.create_system = 3
+                entry.external_attr = 0o100644 << 16
+                output.writestr(entry, source.read_bytes(), compress_type=ZIP_STORED)
+            else:
+                output.write(source, name)
 
 
 def under(source, destination):
@@ -25,11 +30,28 @@ def under(source, destination):
             for item in sorted(source.rglob("*")) if item.is_file()]
 
 
+def package_bridge(destination):
+    plugin = ROOT / "integrations" / "wordpress" / "artexseo-bridge"
+    if not (plugin / "artexseo-bridge.php").is_file():
+        raise FileNotFoundError("WordPress Bridge plugin entry point is missing")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    archive(destination, under(plugin, "artexseo-bridge") + [(ROOT / "LICENSE", "artexseo-bridge/LICENSE")], stable=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--version")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--bridge-zip", type=Path, help="Build only the WordPress plugin ZIP at this path")
     args = parser.parse_args()
+    if args.bridge_zip is not None:
+        if args.version is not None or args.output is not None:
+            parser.error("--bridge-zip cannot be combined with --version or --output")
+        package_bridge(args.bridge_zip)
+        return
+    if args.version is None or args.output is None:
+        parser.error("--version and --output are required to package all add-ons")
+    contract = runpy.run_path(str(Path(__file__).with_name("release-manifest.py")))
     version = contract["release_version"](args.version)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -46,9 +68,7 @@ def main():
                      (ROOT / "docs" / "RELEASE_INSTALL.md", "RELEASE_INSTALL.md")]
                     + under(ROOT / "deploy" / "worker", "deploy"))
 
-    plugin = ROOT / "integrations" / "wordpress" / "artexseo-bridge"
-    archive(out / f"artexseo-bridge-{version}.zip",
-            under(plugin, "artexseo-bridge") + [(ROOT / "LICENSE", "artexseo-bridge/LICENSE")])
+    package_bridge(out / f"artexseo-bridge-{version}.zip")
     archive(out / f"artexseo-install-{version}.zip", [
         (ROOT / file, name) for file, name in (
             ("README.md", "README.md"), ("LICENSE", "LICENSE"), (".env.example", ".env.example"),
