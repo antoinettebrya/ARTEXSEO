@@ -100,7 +100,7 @@ classic_artifact_result=theme-artifact
 classic_artifact_filter=(-run '^TestWordPressThemeArtifactLifecycle$' -skip "^TestWordPressThemeArtifactLifecycle$/${classic_batch_cases}")
 if [ "${ARTEX_WP_FIXTURE_MODE:-}" = classic-batches ]; then
   classic_artifact_result=theme-artifact-batches
-  classic_artifact_filter=(-timeout 42m -run "^TestWordPressThemeArtifactLifecycle$/${classic_batch_cases}")
+  classic_artifact_filter=(-timeout 56m -run "^TestWordPressThemeArtifactLifecycle$/${classic_batch_cases}")
 fi
 if go test -json -race -p 1 -count=1 ./server "${classic_artifact_filter[@]}" > "$fixture/theme-artifact-tests.json"; then
   go_result=0

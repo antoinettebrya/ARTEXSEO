@@ -19,7 +19,7 @@ jobs:
         include:
           - scenario: classic-batches
             mode: classic-batches
-            timeout: 55
+            timeout: 70
           - scenario: 257_whole_scope
             mode: large-template
             timeout: 90

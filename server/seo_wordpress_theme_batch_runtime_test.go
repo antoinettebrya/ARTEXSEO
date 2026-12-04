@@ -115,7 +115,7 @@ func runClassicBatchTemplateRuntime(t *testing.T, staging, driver, socket string
 		Password: strings.TrimSpace(string(wpFixtureFile(t, "ARTEX_WP_FIXTURE_RELEASE_PASSWORD")))}
 	armSEOReleaseFixture(t, f.s, site, f.owner, seoReleaseWorkflowFixture{
 		transport: &wpReleaseFixtureTransport{base: wp.transport.base}, credential: credential,
-		pilotLifetime: 25 * time.Minute,
+		pilotLifetime: 35 * time.Minute,
 	})
 	execution := t.TempDir()
 	sourceDir := filepath.Join(execution, "source")
@@ -188,7 +188,8 @@ func runClassicBatchTemplateRuntime(t *testing.T, staging, driver, socket string
 	go func() { defer close(done); scheduler.Run(scheduleCtx) }()
 	defer func() { cancel(); <-done }()
 	var taskID string
-	waitSEOAcceptanceFor(t, 17*time.Minute, "full Classic automatic restore", func() bool {
+	// Allow the real retry backoff and all restored Chromium route reads.
+	waitSEOAcceptanceFor(t, 25*time.Minute, "full Classic automatic restore", func() bool {
 		var completed bool
 		var reason string
 		err := f.pg.QueryRowContext(ctx, `SELECT COALESCE(max(task.id),''),
