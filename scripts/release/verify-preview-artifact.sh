@@ -9,7 +9,6 @@ fi
 case "$1" in /*) archive="$1" ;; *) archive="$PWD/$1" ;; esac
 test -f "$archive"
 image="$2"
-command -v certutil >/dev/null
 docker image inspect "$image" >/dev/null
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/artexseo-preview-artifact.XXXXXXXX")"
 scratch="$(cd "$scratch" && pwd -P)"
@@ -73,10 +72,6 @@ subjectAltName=DNS:site-example.public.internal
 CONF
   openssl x509 -req -days 1 -sha256 -extfile tls/site.ext -in tls/site.csr \
     -CA tls/root.pem -CAkey tls/root.key -CAcreateserial -out tls/site.pem 2>> tls/openssl.log
-  for store in mounts/browser-home/.pki/nssdb mounts/browser-home/.local/share/pki/nssdb; do
-    certutil -N -d "sql:$store" --empty-password
-    certutil -A -d "sql:$store" -t 'C,,' -n 'ARTEXSEO fixture root' -i tls/root.pem
-  done
 )
 cat > tls/site.conf <<'CONF'
 <VirtualHost *:443>
@@ -118,6 +113,35 @@ docker run --rm --network none --entrypoint /bin/sh \
   --mount "type=bind,src=$scratch/preview/wordpress-site.key,dst=/wordpress.key" \
   "$wp_image" -c 'chown 1000:1000 /socket /browser.key && chmod 0700 /socket && chown 33:33 /wordpress.key &&
     chown -R 1000:1000 /browser-home && chown 1000:1000 /socket-tests/* && chmod 0700 /socket-tests/*'
+
+# Seed the disposable trust store with the renderer image's NSS version, UID and absolute path.
+# The temporary setup container leaves the published image and system trust unchanged.
+docker run --rm --user 0:0 --entrypoint /bin/sh \
+  --env HOME=/var/lib/artexseo-fixture-browser --env XDG_DATA_HOME=/var/lib/artexseo-fixture-browser/.local/share \
+  --mount "type=bind,src=$scratch/mounts/browser-home,dst=/var/lib/artexseo-fixture-browser" \
+  --mount "type=bind,src=$scratch/tls/root.pem,dst=/fixture-root.pem,readonly" \
+  "$image" -ec '
+    nss_version="$(dpkg-query -W libnss3 | cut -f2)"
+    if ! command -v certutil >/dev/null; then
+      sed -i "s|http://deb.debian.org|https://deb.debian.org|g" /etc/apt/sources.list.d/debian.sources
+      apt-get -o Acquire::Retries=2 -o Acquire::https::Timeout=30 -q update
+      DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 -o Acquire::https::Timeout=30 -qy \
+        install --no-install-recommends "libnss3-tools=$nss_version"
+    fi
+    test "$(dpkg-query -W libnss3-tools | cut -f2)" = "$nss_version"
+    cp /fixture-root.pem /tmp/artexseo-ca.pem
+    chmod 0644 /tmp/artexseo-ca.pem
+    as_browser() { setpriv --reuid=1000 --regid=1000 --clear-groups certutil "$@"; }
+    expected="$(tr -d "\r\n" < /fixture-root.pem)"
+    for store in "$HOME/.pki/nssdb" "$XDG_DATA_HOME/pki/nssdb"; do
+      as_browser -N -d "sql:$store" --empty-password
+      as_browser -A -d "sql:$store" -t "C,," -n "ARTEXSEO fixture root" -i /tmp/artexseo-ca.pem
+      actual="$(as_browser -L -d "sql:$store" -n "ARTEXSEO fixture root" -a | tr -d "\r\n")"
+      test "$actual" = "$expected"
+      as_browser -L -d "sql:$store" | grep -Eq "^ARTEXSEO fixture root +C,,[[:space:]]*$"
+    done
+    printf "PASS fixture CA readback at both renderer paths with NSS %s and UID 1000\n" "$nss_version"
+  '
 theme="$scratch/mounts/wordpress/wp-content/themes/managed-classic"
 cat > "$theme/style.css" <<'CSS'
 /* Theme Name: Managed Classic */

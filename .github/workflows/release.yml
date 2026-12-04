@@ -225,18 +225,11 @@ jobs:
         run: |
           set -euo pipefail
           image=artexseo-preview:release-check
-          packages=()
-          if ! command -v certutil >/dev/null; then
-            packages+=(libnss3-tools)
-          fi
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] && ! command -v skopeo >/dev/null; then
-            packages+=(skopeo)
-          fi
-          if (( ${#packages[@]} )); then
-            sudo apt-get update
-            sudo apt-get install -y "${packages[@]}"
-          fi
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if ! command -v skopeo >/dev/null; then
+              sudo apt-get update
+              sudo apt-get install -y skopeo
+            fi
             skopeo --override-os linux --override-arch amd64 copy \
               oci-archive:/tmp/artexseo-preview.oci.tar "docker-daemon:$image"
           else
