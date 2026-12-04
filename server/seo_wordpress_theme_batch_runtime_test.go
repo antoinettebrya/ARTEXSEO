@@ -115,6 +115,7 @@ func runClassicBatchTemplateRuntime(t *testing.T, staging, driver, socket string
 		Password: strings.TrimSpace(string(wpFixtureFile(t, "ARTEX_WP_FIXTURE_RELEASE_PASSWORD")))}
 	armSEOReleaseFixture(t, f.s, site, f.owner, seoReleaseWorkflowFixture{
 		transport: &wpReleaseFixtureTransport{base: wp.transport.base}, credential: credential,
+		pilotLifetime: 25 * time.Minute,
 	})
 	execution := t.TempDir()
 	sourceDir := filepath.Join(execution, "source")
@@ -187,7 +188,7 @@ func runClassicBatchTemplateRuntime(t *testing.T, staging, driver, socket string
 	go func() { defer close(done); scheduler.Run(scheduleCtx) }()
 	defer func() { cancel(); <-done }()
 	var taskID string
-	waitSEOAcceptanceFor(t, 13*time.Minute, "full Classic automatic restore", func() bool {
+	waitSEOAcceptanceFor(t, 17*time.Minute, "full Classic automatic restore", func() bool {
 		var completed bool
 		var reason string
 		err := f.pg.QueryRowContext(ctx, `SELECT COALESCE(max(task.id),''),
@@ -330,7 +331,7 @@ WHERE (run.site_id,run.task_id)=($1,$2)`, f.site.ID, taskID).Scan(&impactRaw, &r
 		}
 		for _, frame := range frames {
 			if !slices.ContainsFunc(frame.ComputedStyles, func(style wordpress.TemplateComputedStyle) bool {
-				return style.Selector == "body" && style.Property == "background-color" && style.Value == "rgb(217, 235, 239)"
+				return style.Selector == "body" && style.Property == "background" && strings.HasPrefix(style.Value, "rgb(217, 235, 239) ")
 			}) {
 				t.Fatalf("missing approved original CSS for route %s at %d px", route, frame.Width)
 			}

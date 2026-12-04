@@ -16,7 +16,7 @@
 
 ## 验收入口
 
-精确 SHA 的常规 CI 执行七项作业，包括全量 Go Race 和原隔离 WordPress 测试。独立扩展工作流分开运行 Classic 25 路由，以及 `257_whole_scope`、`257_last_preview_blocked`、`512_later_public_mismatch`。每个作业检查精确 SHA 和对应的 Go 测试结果。未运行或跳过任何必需场景都会使作业失败。
+精确 SHA 的常规 CI 执行七项作业，包括全量 Go Race 和原隔离 WordPress 测试。独立扩展工作流分开运行 Classic 25 路由，以及 `257_whole_scope`、`257_last_preview_blocked`、`512_later_public_mismatch`。每个作业检查精确 SHA 和对应的 Go 测试结果。未运行或跳过任何必需场景都会使作业失败。 Classic 扩展验收使用隔离试点授权窗口及独立测试时限，保留实际调度退避。
 
 本机需要提供独立 PostgreSQL、Docker 和 Playwright。在仓库根目录，使用 `ARTEX_WP_FIXTURE_MODE=classic-batches bash integrations/wordpress/test/isolated.sh` 运行 Classic。使用 `ARTEX_WP_FIXTURE_MODE=large-template ARTEX_WP_LARGE_TEMPLATE_SCENARIO=257_whole_scope bash integrations/wordpress/test/isolated.sh` 运行指定规模场景。日志记录影响路由、批次、双视口覆盖、发送与落盘对账，以及发布和恢复回读。
 

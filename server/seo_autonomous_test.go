@@ -123,6 +123,7 @@ type seoReleaseWorkflowFixture struct {
 	transport     *wpReleaseFixtureTransport
 	credential    wordpress.Credential
 	sourceUpdates bool
+	pilotLifetime time.Duration
 }
 
 func testSEOAutonomousWorkflow(t *testing.T, release bool, wp *seoReleaseWorkflowFixture) {
@@ -587,8 +588,12 @@ func armSEOReleaseFixture(t *testing.T, s *Server, site db.SEOSite, owner string
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	lifetime := wp.pilotLifetime
+	if lifetime <= 0 {
+		lifetime = 15 * time.Minute
+	}
 	pilot := wpReleasePilot{Site: c.Site, Connection: c.ID, ConnectionRevision: c.Revision, Remote: c.Remote,
-		Profile: c.ProfileHash, Capability: identity.Revision, Expires: time.Now().Add(15 * time.Minute),
+		Profile: c.ProfileHash, Capability: identity.Revision, Expires: time.Now().Add(lifetime),
 		PilotEvidence: wordpress.Hash([]byte("isolated R5 fixture configuration"))}
 	path := filepath.Join(t.TempDir(), "pilot.json")
 	raw, _ := json.Marshal(pilot)
