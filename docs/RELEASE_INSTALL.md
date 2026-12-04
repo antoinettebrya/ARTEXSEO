@@ -30,7 +30,7 @@ docker compose up -d --wait
 curl --fail --silent http://127.0.0.1:8787/api/health
 ```
 
-`/api/health` 应返回当前版本和服务状态。在本机打开 `http://127.0.0.1:8787`，完成初始化并授权站点。反向代理部署时填写 `ARTEX_SEO_PUBLIC_ORIGIN`。完成真实 WRT-30 后按试点记录准备权限受限的 `site-config/pilot.json`，再启用 `ARTEX_SEO_WORDPRESS_RELEASE_PILOT`。备份恢复演练的脱敏凭据登记在 `site-config/backup-rehearsal.json`。服务使用 PostgreSQL 16，启动时执行原迁移机制。保留 PostgreSQL 数据、`data` 及 `keys`。数据库中已加密的凭据依赖对应密钥恢复。仅允许经过认证的操作员管理连接。 [单站外部试点](architecture-freeze/R4_03_EXTERNAL_PILOT.md) · [单站上线与恢复](architecture-freeze/RC1_SINGLE_SITE_READINESS.md)
+`/api/health` 可检查服务是否响应。请登录工作台核对运行版本。在本机打开 `http://127.0.0.1:8787`，完成初始化并授权站点。反向代理部署时填写 `ARTEX_SEO_PUBLIC_ORIGIN`。完成真实 WRT-30 后按试点记录准备权限受限的 `site-config/pilot.json`，再启用 `ARTEX_SEO_WORDPRESS_RELEASE_PILOT`。备份恢复演练的脱敏报告摘要登记在 `site-config/backup-rehearsal.json`。服务使用 PostgreSQL 16，启动时执行原迁移机制。保留 PostgreSQL 数据、`data` 及 `keys`。数据库中已加密的凭据依赖对应密钥恢复。仅允许经过认证的操作员管理连接。 [单站外部试点](architecture-freeze/R4_03_EXTERNAL_PILOT.md) · [单站上线与恢复](architecture-freeze/RC1_SINGLE_SITE_READINESS.md)
 
 对于 `published: false` 的候选，使用工作流下载的实际 OCI 归档。先将其镜像清单摘要与 `release-manifest.json` 对照，再将本机架构导入 Docker。下例用于 Linux amd64，ARM64 使用 `arm64`。
 
