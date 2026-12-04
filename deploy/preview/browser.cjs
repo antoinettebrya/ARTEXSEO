@@ -274,6 +274,17 @@ async function publicStyles(site, packet) {
   return { contract_version: packet.contract_version, site_id: site.site_id, origin: site.origin.origin, route: packet.route, frames };
 }
 
+function publicStyleFailure(error) {
+  if (!(error instanceof Error)) return "public_style_evidence_unavailable";
+  const network = error.message.match(/\bnet::(ERR_[A-Z0-9_]{1,48})\b/u);
+  if (network) return network[1];
+  if (/\bEAGAIN\b|Resource temporarily unavailable|pthread_create/u.test(error.message)) return "chromium_resource_unavailable";
+  if (error.name === "TimeoutError") return "chromium_timeout";
+  if (error.message.startsWith("browserType.launch:")) return "chromium_launch_failed";
+  if (/^browser\.newContext:|^browserContext\.newPage:/u.test(error.message)) return "chromium_context_failed";
+  return "public_style_evidence_unavailable";
+}
+
 async function prepareSocket() {
   const uid = process.getuid();
   const dir = fs.lstatSync(path.dirname(socket));
@@ -320,6 +331,7 @@ async function start(sites) {
       return;
     }
     busy = true;
+    let checkingPublicStyles = false;
     try {
       let length = 0;
       const chunks = [];
@@ -334,13 +346,17 @@ async function start(sites) {
       let result;
       switch (packet.contract_version) {
         case "WordPressThemePreview@1": result = await preview(site, packet); break;
-        case "WordPressThemePublicStyle@1": result = await publicStyles(site, packet); break;
+        case "WordPressThemePublicStyle@1":
+          checkingPublicStyles = true;
+          result = await publicStyles(site, packet);
+          break;
         default: throw new Error("invalid contract");
       }
       const body = JSON.stringify(result);
       requireCondition(Buffer.byteLength(body) <= 16 << 20, "preview evidence exceeds its packet budget");
       response.end(body);
-    } catch {
+    } catch (error) {
+      if (checkingPublicStyles) console.error("公开样式回读失败 %s", publicStyleFailure(error));
       response.writeHead(422).end();
     } finally {
       busy = false;

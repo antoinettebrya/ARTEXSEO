@@ -34,7 +34,7 @@ cleanup() {
 trap cleanup EXIT
 unzip -q "$archive"
 mkdir -p mounts/socket mounts/mirrors/site-example/versions mounts/wordpress/wp-content/{mu-plugins,themes/managed-classic} \
-  mounts/browser-home/.pki/nssdb mounts/socket-tests/{regular,live,foreign} preview/keys
+  mounts/browser-home/.pki/nssdb mounts/browser-home/.local/share/pki/nssdb mounts/socket-tests/{regular,live,foreign} preview/keys
 chmod 0755 mounts
 export ARTEXSEO_PREVIEW_IMAGE="$image"
 export ARTEXSEO_PREVIEW_SOCKET_DIR="$scratch/mounts/socket"
@@ -50,6 +50,7 @@ services:
   browser:
     environment:
       HOME: /var/lib/artexseo-fixture-browser
+      XDG_DATA_HOME: /var/lib/artexseo-fixture-browser/.local/share
     volumes:
       - ../mounts/browser-home:/var/lib/artexseo-fixture-browser
 YAML
@@ -72,8 +73,10 @@ subjectAltName=DNS:site-example.public.internal
 CONF
   openssl x509 -req -days 1 -sha256 -extfile tls/site.ext -in tls/site.csr \
     -CA tls/root.pem -CAkey tls/root.key -CAcreateserial -out tls/site.pem 2>> tls/openssl.log
-  certutil -N -d sql:mounts/browser-home/.pki/nssdb --empty-password
-  certutil -A -d sql:mounts/browser-home/.pki/nssdb -t 'C,,' -n 'ARTEXSEO fixture root' -i tls/root.pem
+  for store in mounts/browser-home/.pki/nssdb mounts/browser-home/.local/share/pki/nssdb; do
+    certutil -N -d "sql:$store" --empty-password
+    certutil -A -d "sql:$store" -t 'C,,' -n 'ARTEXSEO fixture root' -i tls/root.pem
+  done
 )
 cat > tls/site.conf <<'CONF'
 <VirtualHost *:443>
@@ -230,8 +233,44 @@ print(f"PASS {sys.argv[1]}: packaged Unix socket, WordPress 7.1.5 and Chromium 1
 PY
 }
 
+diagnose_chromium_https() {
+  docker exec "$browser_id" sh -c 'for name in pids.current pids.max pids.events; do
+    if [ -r "/sys/fs/cgroup/$name" ]; then
+      printf "%s: " "$name"
+      cat "/sys/fs/cgroup/$name"
+    fi
+  done' >&2
+  docker exec -i "$browser_id" node >&2 <<'JS'
+const { chromium } = require("playwright");
+const target = "https://site-example.public.internal/wp-content/themes/managed-classic/style.css";
+(async () => {
+  const browser = await chromium.launch({ headless: true, chromiumSandbox: false, timeout: 10000,
+    args: ["--disable-background-networking", "--proxy-server=direct://",
+      "--host-resolver-rules=MAP site-example.public.internal 172.30.64.10,MAP * ~NOTFOUND"] });
+  try {
+    const context = await browser.newContext({ javaScriptEnabled: false, serviceWorkers: "block", acceptDownloads: false });
+    const page = await context.newPage();
+    await page.route("**/*", (route) => route.request().url() === target ? route.continue() : route.abort());
+    const response = await page.goto(target, { waitUntil: "load", timeout: 10000 });
+    if (!response?.ok() || response.url() !== target) throw new Error("unexpected fixture response");
+    console.error("Chromium HTTPS diagnostic verified the fixture");
+  } finally {
+    await browser.close();
+  }
+})().catch((error) => {
+  const network = error.message.match(/\bnet::(ERR_[A-Z0-9_]{1,48})\b/u);
+  const stage = error.message.startsWith("browserType.launch:") ? "chromium_launch_failed" : "unexpected_fixture_response";
+  console.error("Chromium HTTPS diagnostic failed: %s", network?.[1] || stage);
+  process.exitCode = 1;
+});
+JS
+}
+
 check_public_styles() {
-  render public-request.json public-evidence.json
+  if ! render public-request.json public-evidence.json; then
+    diagnose_chromium_https || true
+    return 1
+  fi
   python3 - "$1" "$2" <<'PY'
 import json, pathlib, sys
 proof = json.loads(pathlib.Path("public-evidence.json").read_text())
@@ -270,6 +309,13 @@ use_socket_fixture() {
 "${compose[@]}" up -d browser
 browser_id="$("${compose[@]}" ps -q browser)"
 wait_for_socket "$browser_id"
+docker exec -i "$browser_id" sh -c 'umask 077; cat > /tmp/artexseo-fixture-ca.pem' < tls/root.pem
+docker exec "$browser_id" curl --silent --show-error --fail --noproxy '*' \
+  --retry 4 --retry-connrefused --retry-delay 1 --max-time 10 \
+  --cacert /tmp/artexseo-fixture-ca.pem --resolve site-example.public.internal:443:172.30.64.10 \
+  https://site-example.public.internal/wp-content/themes/managed-classic/style.css > tls/https.css
+cmp "$theme/style.css" tls/https.css
+printf '%s\n' 'PASS renderer network verified fixture HTTPS certificate, hostname and CSS with curl'
 check_candidate "before crash"
 check_public_styles "before crash" "rgb(217, 235, 239)"
 original_socket="$(socket_stamp)"
