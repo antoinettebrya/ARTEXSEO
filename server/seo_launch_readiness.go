@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/searchsync"
 	"github.com/Autumn-27/artex/internal/wordpress"
 	"github.com/Autumn-27/artex/llmpool"
 )
@@ -32,6 +34,9 @@ type seoLaunchCheck struct {
 	Capabilities []string   `json:"capabilities,omitempty"`
 	ObservedAt   *time.Time `json:"observed_at,omitempty"`
 	NextAt       *time.Time `json:"next_at,omitempty"`
+	WindowStart  string     `json:"window_start,omitempty"`
+	WindowEnd    string     `json:"window_end,omitempty"`
+	WindowDays   int        `json:"window_days,omitempty"`
 }
 
 const (
@@ -302,6 +307,24 @@ func launchSourceChecks(sources []db.SEOSearchSource, sourceErr error) []seoLaun
 		if sourceErr == nil && at >= 0 {
 			source := sources[at]
 			item.ObservedAt, item.NextAt = source.LastSuccess, source.NextAt
+			if name == "gsc" {
+				var coverage []searchsync.GSCDay
+				if json.Unmarshal(source.Coverage, &coverage) == nil {
+					dates := map[string]bool{}
+					for _, day := range coverage {
+						if _, err := time.Parse(time.DateOnly, day.Day); err == nil && (day.State == "final" || day.State == "empty") {
+							dates[day.Day] = true
+							if item.WindowStart == "" || day.Day < item.WindowStart {
+								item.WindowStart = day.Day
+							}
+							if day.Day > item.WindowEnd {
+								item.WindowEnd = day.Day
+							}
+						}
+					}
+					item.WindowDays = len(dates)
+				}
+			}
 			switch source.Status {
 			case "unconfigured", "disabled":
 				item.Status, item.Reason = seoLaunchDisabled, "source_"+source.Status

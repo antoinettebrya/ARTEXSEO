@@ -124,3 +124,19 @@ func TestSEOLaunchBackupEvidenceRequiresMatchingFreshRestore(t *testing.T) {
 		t.Fatalf("world-readable evidence unexpectedly trusted: %+v", check)
 	}
 }
+
+func TestSEOLaunchReadinessReportsCheckedGSCDates(t *testing.T) {
+	items := launchSourceChecks([]db.SEOSearchSource{{Source: "gsc", Status: "ready", Coverage: json.RawMessage(`[
+  {"day":"2026-11-28","state":"empty"},
+  {"day":"2026-11-29","state":"missing"},
+  {"day":"2026-11-30","state":"final"},
+  {"day":"2026-11-30","state":"final"},
+  {"day":"2026-12-01","state":"incomplete"},
+  {"day":"invalid","state":"final"}
+]`)}}, nil)
+	item := items[0]
+	if item.Key != "source_gsc" || item.WindowStart != "2026-11-28" ||
+		item.WindowEnd != "2026-11-30" || item.WindowDays != 2 {
+		t.Fatalf("unexpected checked GSC dates: %+v", item)
+	}
+}

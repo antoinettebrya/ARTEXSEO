@@ -92,6 +92,7 @@ func TestWordPressRC1SEO(t *testing.T) {
 		if err := reloaded.enableSEOSharedTasks(f.textProvider); err != nil {
 			t.Fatal(err)
 		}
+		f.pg = resumeDB
 		f.handler = reloaded.Handler()
 		scope.hideReceipts.Store(false)
 		reloaded.restoreTaskRuntimes()
@@ -105,6 +106,8 @@ func TestWordPressRC1SEO(t *testing.T) {
 			t.Fatalf("incomplete RC workflow %s/%s approvals=%v releases=%+v sends=%d",
 				task.State, task.EndReason, task.AutonomousApproval != nil, task.Releases, scope.posts.Load())
 		}
+		f.call(http.MethodGet, "/api/seo/v1/sites/"+site.ID+"/tasks/"+id, nil, "", http.StatusOK)
+		t.Log("original draft reconciled, one media import, one draft write and one publish write")
 		for _, release := range task.Releases {
 			if release.Status != "verified" || release.Receipt == nil || release.Receipt.Contract != wordpress.SEOPublishContract ||
 				release.Receipt.SEOAdapterVersion != policy.SEOAdapterVersion || release.Grant.Approval != task.AutonomousApproval.ID || release.Grant.ApprovalVersion != task.AutonomousApproval.Version ||

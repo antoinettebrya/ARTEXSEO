@@ -19,6 +19,9 @@ interface Check {
   capabilities?: string[];
   observed_at?: string;
   next_at?: string;
+  window_start?: string;
+  window_end?: string;
+  window_days?: number;
 }
 
 interface Readiness {
@@ -188,6 +191,7 @@ export function SEOLaunchReadiness({ path, revision }: { path: string; revision:
             {[item.version, item.identity, ...(item.capabilities ?? [])].filter(Boolean).length > 0 &&
               <p className="break-all">{[item.version, item.identity, ...(item.capabilities ?? [])].filter(Boolean).join(" · ")}</p>}
             {item.observed_at && <p>最近验证 <time dateTime={item.observed_at}>{new Date(item.observed_at).toLocaleString("zh-CN")}</time></p>}
+            {item.window_days && <p>已核对统计日期 {item.window_start} 至 {item.window_end}（{item.window_days} 天）</p>}
             {item.next_at && <p>{item.key === "pilot" || item.key === "backup" ? "有效期至" : "下次计划"}
               {" "}<time dateTime={item.next_at}>{new Date(item.next_at).toLocaleString("zh-CN")}</time></p>}
           </details>
