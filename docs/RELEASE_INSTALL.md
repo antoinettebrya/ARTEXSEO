@@ -47,9 +47,9 @@ docker compose up -d --wait
 
 ## 3. WordPress Bridge 与 Theme Worker
 
-首次接入时，先在 ARTEXSEO 的「站点与页面」登记站点，并从所选站点的 WordPress Bridge 卡片复制 ARTEXSEO 站点 ID。安装并启用与发布清单一致的插件后，在 WordPress 管理后台打开「设置 → ARTEXSEO Bridge」。页面会显示 WordPress 安装 UUID，并检查 HTTPS、站点 ID、专用用户和签名密钥的配置状态。
+首次接入时，先在 ARTEXSEO 的「站点与页面」登记 WordPress 的 HTTPS 地址。安装并启用与发布清单一致的插件后，用 WordPress 管理员账号打开「设置 → ARTEXSEO Bridge」，生成并复制连接码。插件准备专用账号、应用密码和签名密钥。专用账号的初始权限为 `read` 和 `edit_posts`。
 
-沿用 WordPress 服务器的私有配置设置 `ARTEXSEO_BRIDGE_SITE_ID`、`ARTEXSEO_PILOT_USER_ID` 和 `ARTEXSEO_BRIDGE_KEY`。在 ARTEXSEO 连接表单登记 WordPress 安装 UUID、专用执行账号的登录名、应用密码和 Bridge 签名密钥，再做连接与能力验证。保留 WordPress 站点原有备份及原设置。新内容、媒体和更新继续经过同一 Bridge 的签名、幂等、CAS 与回读合同。WordPress V1 用于历史读取。 [专用角色与连接配置](architecture-freeze/R4_03_EXTERNAL_PILOT.md)
+在 ARTEXSEO 选中已登记的站点，将连接码粘贴到 WordPress Bridge 卡片并验证。平台核对 HTTPS 地址，自动绑定所选站点 ID 和 WordPress 安装 UUID，验证安装身份和能力，再加密保存凭据。连接码含有凭据，仅在管理后台签发时显示。请在 15 分钟内直接粘贴到 ARTEXSEO 的连接表单。配对前重新签发会撤销旧码。旧安装仍可使用已经部署的私有配置和 ARTEXSEO 的「旧版插件手动连接」。新内容、媒体和更新继续经过同一 Bridge 的发布授权、签名、幂等、CAS 与回读。WordPress V1 用于历史读取。 [专用角色与连接配置](architecture-freeze/R4_03_EXTERNAL_PILOT.md)
 
 默认沿用站点现有 SEO 输出。若站点使用 WordPress 核心标题输出，在确认没有 SEO 插件接管后，可在站点私有配置中启用 `ARTEXSEO_BRIDGE_SEO_METADATA_ENABLED`，并由站点所有者在中心发布策略中选择 Bridge 原生输出。WordPress 连接会报告适配器能力。启用 Yoast、Rank Math 等冲突插件时保留原插件输出，Bridge 拒绝新的 SEO 字段操作。经典主题需调用 `wp_head()` 并声明 `title-tag`。 [SEO 字段部署与验收](architecture-freeze/RC1_SEO_FIELDS.md)
 

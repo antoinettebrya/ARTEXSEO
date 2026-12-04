@@ -134,11 +134,26 @@ func (s *Server) wpConnector(c db.SEOBridgeConnection) (wordpress.Connector, err
 func (s *Server) wpConnect(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		wordpress.Credential
-		Remote   string `json:"remote_site_identity"`
-		Revision int    `json:"expected_revision"`
+		Remote   string  `json:"remote_site_identity"`
+		Revision int     `json:"expected_revision"`
+		Pairing  *string `json:"pairing_code"`
 	}
 	if !decodeSEORequest(w, r, &input) {
 		return
+	}
+	var pairing wordpress.PairingCode
+	if input.Pairing != nil {
+		if input.Remote != "" || input.Credential != (wordpress.Credential{}) {
+			wpError(w, wordpress.ErrInvalid)
+			return
+		}
+		var err error
+		pairing, err = wordpress.ParsePairingCode(*input.Pairing)
+		if err != nil {
+			wpError(w, err)
+			return
+		}
+		input.Remote, input.Credential = pairing.Identity, pairing.Credential
 	}
 	if !wordpress.ValidID(input.Remote) || input.Revision < 0 {
 		wpError(w, wordpress.ErrInvalid)
@@ -149,6 +164,10 @@ func (s *Server) wpConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Close()
+	if input.Pairing != nil && pairing.Origin != tx.Site.Origin {
+		wpError(w, wordpress.ErrIdentity)
+		return
+	}
 	current, err := tx.Connection("")
 	if err != nil && !errors.Is(err, db.ErrSEOTaskNotFound) {
 		wpError(w, err)
@@ -167,6 +186,12 @@ func (s *Server) wpConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 16*time.Second)
 	defer cancel()
+	if input.Pairing != nil {
+		if err := client.Pair(ctx, input.Remote); err != nil {
+			wpError(w, err)
+			return
+		}
+	}
 	identity, err := client.GetSiteIdentity(ctx)
 	if err == nil && identity.RemoteID != input.Remote {
 		err = wordpress.ErrIdentity

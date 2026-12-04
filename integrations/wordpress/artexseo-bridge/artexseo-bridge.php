@@ -2,7 +2,7 @@
 /**
  * Plugin Name: ARTEXSEO Controlled Execution Bridge
  * Description: Site-bound signed draft operations and transactional execution receipts.
- * Version: 3.3.1
+ * Version: 3.4.0
  * Requires at least: 6.6
  * Requires PHP: 8.1
  */
@@ -29,6 +29,7 @@ function artexseo_bridge_activate(): void {
         PRIMARY KEY  (execution_id)
     ) ENGINE=InnoDB " . $wpdb->get_charset_collate() . ';');
     add_option('artexseo_bridge_identity', wp_generate_uuid4(), '', false);
+    artexseo_bridge_prepare_pairing();
 }
 register_activation_hook(__FILE__, 'artexseo_bridge_activate');
 
@@ -37,8 +38,15 @@ function artexseo_bridge_error(string $code, int $status): WP_Error {
 }
 
 function artexseo_bridge_auth(): bool {
-    return !is_multisite() && defined('ARTEXSEO_PILOT_USER_ID') &&
-        get_current_user_id() > 0 && get_current_user_id() === (int) ARTEXSEO_PILOT_USER_ID &&
+    return artexseo_bridge_authenticate(false);
+}
+
+function artexseo_bridge_authenticate(bool $pairing): bool {
+    $manual = artexseo_bridge_manual_config();
+    if (($pairing && $manual) || (!$manual && !artexseo_bridge_paired_password($pairing))) {
+        return false;
+    }
+    return !is_multisite() && get_current_user_id() > 0 && get_current_user_id() === artexseo_bridge_user_id() &&
         did_action('application_password_did_authenticate') > 0 && is_ssl() &&
         current_user_can('read') && current_user_can('edit_posts') &&
         !current_user_can('publish_posts') && !current_user_can('edit_others_posts') &&
@@ -51,7 +59,10 @@ function artexseo_bridge_auth(): bool {
 }
 
 function artexseo_bridge_secret(): string {
-    $secret = defined('ARTEXSEO_BRIDGE_KEY') ? base64_decode(ARTEXSEO_BRIDGE_KEY, true) : false;
+    $value = artexseo_bridge_manual_config()
+        ? (defined('ARTEXSEO_BRIDGE_KEY') ? ARTEXSEO_BRIDGE_KEY : '')
+        : (artexseo_bridge_pairing_state()['secret'] ?? '');
+    $secret = is_string($value) ? base64_decode($value, true) : false;
     return is_string($secret) && strlen($secret) === 32 ? $secret : '';
 }
 
@@ -265,8 +276,10 @@ function artexseo_bridge_execute(): WP_Error {
 }
 
 function artexseo_bridge_scope(): string {
-    $site = defined('ARTEXSEO_BRIDGE_SITE_ID') ? ARTEXSEO_BRIDGE_SITE_ID : '';
-    return is_string($site) && preg_match('/^[a-z0-9][a-z0-9_-]{0,63}$/D', $site) ? $site : '';
+    $site = artexseo_bridge_manual_config()
+        ? (defined('ARTEXSEO_BRIDGE_SITE_ID') ? ARTEXSEO_BRIDGE_SITE_ID : '')
+        : (artexseo_bridge_pairing_state()['site_id'] ?? '');
+    return artexseo_bridge_site_id_valid($site) ? $site : '';
 }
 
 function artexseo_bridge_uncached(array $record, int $status = 200): WP_REST_Response {
@@ -525,6 +538,10 @@ function artexseo_bridge_verify_fields(mysqli $db, int $id, array $expected): vo
 }
 
 function artexseo_bridge_execute_v2(WP_REST_Request $request): WP_REST_Response|WP_Error {
+    if (!artexseo_bridge_manual_config() &&
+        (!defined('ARTEXSEO_BRIDGE_RELEASE_ENABLED') || ARTEXSEO_BRIDGE_RELEASE_ENABLED !== true)) {
+        return artexseo_bridge_error('write_disabled', 403);
+    }
     global $wpdb;
     if (strlen($request->get_body()) > 2 * 1024 * 1024) {
         return artexseo_bridge_error('payload_limit', 413);
@@ -631,6 +648,7 @@ function artexseo_bridge_execute_v2(WP_REST_Request $request): WP_REST_Response|
     return artexseo_bridge_uncached($result, 201);
 }
 
+require_once __DIR__ . '/onboarding.php';
 require_once __DIR__ . '/release.php';
 
 if (function_exists('is_admin') && is_admin()) {

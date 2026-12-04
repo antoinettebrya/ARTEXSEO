@@ -5,11 +5,12 @@ defined('ABSPATH') || exit;
 const ARTEXSEO_TEMPLATE_DISCOVERY_CONTRACT = 'WordPressTemplateSources@1';
 
 function artexseo_template_discovery_capability(): string {
+    $user_id = artexseo_bridge_user_id();
     if (!defined('ARTEXSEO_BRIDGE_TEMPLATE_DISCOVERY_ENABLED') || ARTEXSEO_BRIDGE_TEMPLATE_DISCOVERY_ENABLED !== true ||
-        !defined('ARTEXSEO_PILOT_USER_ID') || is_multisite() || version_compare(get_bloginfo('version'), '6.9', '<')) {
+        $user_id <= 0 || is_multisite() || version_compare(get_bloginfo('version'), '6.9', '<')) {
         return '';
     }
-    $user = get_user_by('id', (int) ARTEXSEO_PILOT_USER_ID);
+    $user = get_user_by('id', $user_id);
     if (!$user || !user_can($user, 'artexseo_discover_templates')) {
         return '';
     }

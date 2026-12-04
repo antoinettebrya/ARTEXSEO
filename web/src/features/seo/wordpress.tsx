@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { Download } from "lucide-react";
 import { CopyButton } from "@/components/copy-button";
 import { Badge } from "@/components/ui/badge";
@@ -145,6 +145,7 @@ function WordPressBridgeHeader() {
 
 export function WordPressAssets({ site, member }: { site: string; member: boolean }) {
   const path = wpPath(site);
+  const pairingHelpId = useId();
   const [refresh, setRefresh] = useState(0);
   const [healthy, setHealthy] = useState<number>();
   const [kind, setKind] = useState("post");
@@ -163,16 +164,17 @@ export function WordPressAssets({ site, member }: { site: string; member: boolea
     event.preventDefault();
     const form = event.currentTarget;
     const values = new FormData(form);
+    const pairingCode = values.get("pairing_code");
+    const credentials = pairingCode !== null ? { pairing_code: String(pairingCode).trim() } : {
+      login: values.get("login"),
+      application_password: values.get("password"),
+      bridge_key: values.get("signing"),
+      remote_site_identity: values.get("identity"),
+    };
     await action.run(async () => {
       await http(path, {
         method: "PUT",
-        body: JSON.stringify({
-          login: values.get("login"),
-          application_password: values.get("password"),
-          bridge_key: values.get("signing"),
-          remote_site_identity: values.get("identity"),
-          expected_revision: connection?.revision || 0,
-        }),
+        body: JSON.stringify({ ...credentials, expected_revision: connection?.revision || 0 }),
       });
       form.reset();
       setHealthy(undefined);
@@ -184,20 +186,23 @@ export function WordPressAssets({ site, member }: { site: string; member: boolea
     <Card className="min-w-0">
       <WordPressBridgeHeader />
       <CardContent className="space-y-4">
-        {!member && (
-          <div className="space-y-2 rounded border p-3 text-sm">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-medium">平台站点 ID</span>
-              <code className="select-all break-all">{site}</code>
-              <CopyButton text={site} label="复制站点 ID" successMessage="已复制站点 ID" />
-            </div>
-            <p className="text-muted-foreground">
-              在 WordPress 私有配置中设置 <code className="break-all">ARTEXSEO_BRIDGE_SITE_ID</code>。然后打开 WordPress 后台「设置 → ARTEXSEO Bridge」，复制安装 UUID 并填到下方。
-            </p>
-          </div>
-        )}
         {state?.error && <Notice error>{state.error}</Notice>}
         {action.failure && <Notice error>{action.failure}</Notice>}
+        {!member && state?.value && (
+          <form onSubmit={connect} className="space-y-3 rounded border p-3">
+            <p id={pairingHelpId} className="text-sm text-muted-foreground">
+              在 WordPress 后台「设置 → ARTEXSEO Bridge」复制连接码，再粘贴到这里。
+            </p>
+            <label className="block space-y-1 text-sm">
+              WordPress Bridge 连接码
+              <Input name="pairing_code" type="password" required autoComplete="off" autoCapitalize="none"
+                spellCheck={false} aria-describedby={pairingHelpId} />
+            </label>
+            <Button type="submit" disabled={action.busy}>
+              {connection ? "使用连接码更新连接" : "连接 WordPress"}
+            </Button>
+          </form>
+        )}
         {connection ? (
           <>
             <dl className="grid gap-2 break-all text-sm sm:grid-cols-[auto_1fr]">
@@ -241,18 +246,31 @@ export function WordPressAssets({ site, member }: { site: string; member: boolea
           </>
         ) : state?.value && <p className="text-sm text-muted-foreground">{t("No verified WordPress connection.")}</p>}
         {!member && state?.value && (
-          <form onSubmit={connect} className="grid gap-3 rounded border p-3 sm:grid-cols-2">
-            <label className="space-y-1 text-sm">
-              WordPress 安装 UUID
-              <Input name="identity" defaultValue={connection?.remote_site_identity} required autoCapitalize="none" spellCheck={false} />
-            </label>
-            <label className="space-y-1 text-sm">{t("Username")}<Input name="login" required autoComplete="off" /></label>
-            <label className="space-y-1 text-sm">{t("Application Password")}<Input name="password" type="password" required autoComplete="new-password" /></label>
-            <label className="space-y-1 text-sm">{t("Bridge signing key")}<Input name="signing" type="password" required autoComplete="new-password" /></label>
-            <Button type="submit" className="w-fit" disabled={action.busy}>
-              {connection ? t("Verify and rotate credentials") : t("Connect WordPress")}
-            </Button>
-          </form>
+          <details className="rounded border p-3 text-sm">
+            <summary className="cursor-pointer font-medium">旧版插件手动连接</summary>
+            <div className="mt-3 space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">平台站点 ID</span>
+                <code className="select-all break-all">{site}</code>
+                <CopyButton text={site} label="复制站点 ID" successMessage="已复制站点 ID" />
+              </div>
+              <p className="text-muted-foreground">
+                已有旧版连接可沿用 WordPress 私有配置中的 <code className="break-all">ARTEXSEO_BRIDGE_SITE_ID</code> 和原凭据。
+              </p>
+              <form onSubmit={connect} className="grid gap-3 sm:grid-cols-2">
+                <label className="space-y-1 text-sm">
+                  WordPress 安装 UUID
+                  <Input name="identity" defaultValue={connection?.remote_site_identity} required autoCapitalize="none" spellCheck={false} />
+                </label>
+                <label className="space-y-1 text-sm">{t("Username")}<Input name="login" required autoComplete="off" /></label>
+                <label className="space-y-1 text-sm">{t("Application Password")}<Input name="password" type="password" required autoComplete="new-password" /></label>
+                <label className="space-y-1 text-sm">{t("Bridge signing key")}<Input name="signing" type="password" required autoComplete="new-password" /></label>
+                <Button type="submit" variant="outline" className="w-fit" disabled={action.busy}>
+                  {connection ? t("Verify and rotate credentials") : t("Connect WordPress")}
+                </Button>
+              </form>
+            </div>
+          </details>
         )}
         {active && (
           <div className="space-y-3 border-t pt-4">
