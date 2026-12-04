@@ -83,11 +83,20 @@ for ($number = 1; $number <= 23; $number++) {
 }
 update_option('artexseo_fixture_classic_fault_path','/classic-impact-23/',false);
 `)
+	fixture := newWPFixture(t)
+	if status, source := themeArtifactPublic(t, fixture, "/"); status != http.StatusOK || source != themeartifact.Digest(original["index.php"]) {
+		t.Fatalf("packaged Classic worker did not provide a readable initial generation: status=%d source=%s", status, source)
+	}
 	t.Run("SharedRuntimeLargeImpactUnixSocket", func(t *testing.T) {
 		runClassicBatchTemplateRuntime(t, root, driver, socket, policy, original, fault, false)
+		themeArtifactDriver(t, driver, "permissions")
+		if status, source := themeArtifactPublic(t, fixture, "/"); status != http.StatusOK || source != themeartifact.Digest(original["index.php"]) {
+			t.Fatalf("native PHP could not read the restored signed generation: status=%d source=%s", status, source)
+		}
 	})
 	t.Run("SharedRuntimeLargeImpactRemoteNodes", func(t *testing.T) {
 		runClassicBatchTemplateRuntime(t, root, driver, "", policy, original, nil, true)
+		themeArtifactDriver(t, driver, "permissions")
 	})
 	t.Run("SharedRuntimeSingleRemoteWorker", func(t *testing.T) {
 		single := policy

@@ -55,6 +55,10 @@ func loadConfig(name string) (configuration, []byte, error) {
 		return c, nil, err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return c, nil, errors.New("theme worker configuration requires a private, regular file")
+	}
 	dec := json.NewDecoder(io.LimitReader(f, 64<<10))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&c); err != nil {
@@ -97,6 +101,9 @@ func loadSigningKey(path string) ([]byte, error) {
 
 func serve(ctx context.Context, cfg configuration, key []byte) error {
 	worker := themeartifact.Store{Root: cfg.Root, Policy: cfg.Policy, Key: key}
+	if err := worker.EnsureActiveReadable(); err != nil {
+		return fmt.Errorf("verify active theme generation permissions: %w", err)
+	}
 	var listener net.Listener
 	var handler http.Handler
 	if cfg.Remote == nil {

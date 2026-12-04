@@ -175,13 +175,91 @@ func TestStorePinsAuthorizedBytesAndReconcilesAtomicPointer(t *testing.T) {
 	if got, err := store.Status(artifact.ID); err != nil || got != restoring {
 		t.Fatalf("restart during restore was not recognized: %+v %v", got, err)
 	}
+	sourceIndex := filepath.Join(root, "versions", artifact.Source, "index.php")
+	if err := os.Chmod(sourceIndex, 0600); err != nil {
+		t.Fatal(err)
+	}
 	if restored, err := store.Restore(artifact.ID, receipt.Payload); err != nil || restored.State != "restored" {
 		t.Fatalf("restore did not resume: %+v %v", restored, err)
 	}
+	assertThemeFileMode(t, sourceIndex, 0644)
 	if err := store.locked(func(open *os.Root) error { return saveReceipt(open, restoring) }); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := store.Status(artifact.ID); err != nil || got.State != "restored" {
 		t.Fatalf("status did not settle after restore switch: %+v %v", got, err)
+	}
+}
+
+func TestStoreRepairsOnlyVerifiedActiveGenerationPermissions(t *testing.T) {
+	source, root := t.TempDir(), t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(source, "assets"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "assets", "source.css"), []byte("body { margin: 0; }"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := Store{Root: root}
+	if err := store.Initialize(source); err != nil {
+		t.Fatal(err)
+	}
+	pointer, err := os.Readlink(filepath.Join(root, "current"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := []struct {
+		path string
+		mode os.FileMode
+	}{
+		{"versions", 0755}, {pointer, 0755}, {filepath.Join(pointer, "assets"), 0755},
+		{filepath.Join(pointer, "assets", "source.css"), 0644},
+	}
+	for _, path := range public {
+		if err := os.Chmod(filepath.Join(root, path.path), path.mode&0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.EnsureActiveReadable(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range public {
+		assertThemeFileMode(t, filepath.Join(root, path.path), path.mode)
+	}
+	assertThemeFileMode(t, root, 0700)
+	assertThemeFileMode(t, filepath.Join(root, ".deploy-lock"), 0600)
+
+	changed := filepath.Join(root, public[len(public)-1].path)
+	if err := os.WriteFile(changed, []byte("unverified content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(changed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureActiveReadable(); !errors.Is(err, ErrConflict) {
+		t.Fatalf("unverified bytes were accepted: %v", err)
+	}
+	assertThemeFileMode(t, changed, 0600)
+	if err := os.Rename(filepath.Join(root, "versions"), filepath.Join(root, "untrusted")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("untrusted", filepath.Join(root, "versions")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureActiveReadable(); !errors.Is(err, ErrScope) {
+		t.Fatalf("a symlink was accepted as the verified versions directory: %v", err)
+	}
+}
+
+func assertThemeFileMode(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != mode {
+		t.Fatalf("%s mode: %o, want %o", path, info.Mode().Perm(), mode)
 	}
 }

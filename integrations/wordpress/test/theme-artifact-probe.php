@@ -16,6 +16,7 @@ add_filter('template_include', static function (string $template): string {
         $resolved = realpath($template);
         if ($resolved !== false) {
             header('X-Artex-Fixture-Template-SHA256: ' . hash_file('sha256', $resolved));
+            header('X-Artex-Fixture-PHP-UID: ' . (function_exists('posix_geteuid') ? posix_geteuid() : fileowner('/proc/self')));
         }
     }
     // Only the real public late-route read of the newly deployed stylesheet

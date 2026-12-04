@@ -84,6 +84,9 @@ func TestWordPressThemeArtifactLifecycle(t *testing.T) {
 	wpFixtureCLI(t, "theme", "activate", "artex-managed")
 	wpFixtureCLI(t, "post", "create", "--post_type=page", "--post_name=artex-theme-article",
 		"--post_title=原站专题文章", "--post_status=publish", "--porcelain")
+	if status, source := themeArtifactPublic(t, fixture, "/"); status != http.StatusOK || source != themeartifact.Digest(original["index.php"]) {
+		t.Fatalf("PHP could not read the initialized generation: status=%d source=%s", status, source)
+	}
 	baseline := themeArtifactScreens(t, "active", originalLabel)
 	assertThemeTemplate(t, baseline, original["index.php"])
 
@@ -101,6 +104,10 @@ func TestWordPressThemeArtifactLifecycle(t *testing.T) {
 	}
 	artifact := prepareThemeArtifactFixture(t, original, candidate, previews, baseline, lint, "fixture-classic-apply")
 	first := applyThemeArtifactFixture(t, store, control, artifact)
+	themeArtifactDriver(t, driver, "permissions")
+	if status, source := themeArtifactPublic(t, fixture, "/"); status != http.StatusOK || source != themeartifact.Digest(candidate["index.php"]) {
+		t.Fatalf("PHP could not read the newly applied generation: status=%d source=%s", status, source)
+	}
 	recovered, err := control.Status(t.Context(), artifact.ID, first.Payload)
 	if err != nil || recovered != first || recovered.State != "applied" {
 		t.Fatalf("unable to read the original apply receipt: %+v %v", recovered, err)
@@ -136,6 +143,7 @@ func TestWordPressThemeArtifactLifecycle(t *testing.T) {
 	if readback := themeArtifactScreens(t, "active", deployedLabel); !slices.Equal(readback, previews) {
 		t.Fatal("out-of-process restore did not restore the exact verified render")
 	}
+	themeArtifactDriver(t, driver, "permissions")
 	t.Run("SharedRuntimePreviewVisualAndPublish", func(t *testing.T) {
 		fault.armed.Store(true)
 		operation, payload := assertSharedWordPressTemplateRuntime(t, root, driver, socket, store.Policy, candidate, fault, 0)
@@ -155,6 +163,9 @@ func themeArtifactDriver(t *testing.T, driver, action string) {
 	out, err := exec.CommandContext(t.Context(), driver, action).CombinedOutput()
 	if err != nil {
 		t.Fatalf("isolated Linux theme worker %s: %s: %v", action, out, err)
+	}
+	if action == "permissions" {
+		t.Log(strings.TrimSpace(string(out)))
 	}
 }
 
@@ -377,5 +388,8 @@ func themeArtifactPublic(t *testing.T, fixture *wpFixture, path string) (int, st
 		t.Fatal(fmt.Errorf("read real WordPress response: %w", err))
 	}
 	defer res.Body.Close()
+	if uid := res.Header.Get("X-Artex-Fixture-PHP-UID"); uid != "33" {
+		t.Fatalf("native WordPress response did not run with PHP reader UID 33: status=%d uid=%q", res.StatusCode, uid)
+	}
 	return res.StatusCode, res.Header.Get("X-Artex-Fixture-Template-SHA256")
 }

@@ -20,33 +20,109 @@ test -x "$worker_artifact"
 docker run -d --name "$prefix-theme-worker" --network "$prefix" -p 127.0.0.1::9443 -p 127.0.0.1::9444 \
   -v "$prefix-theme-store:/artex-theme-store:rw" --entrypoint /bin/sh "$wp_image" -c 'exec tail -f /dev/null' >/dev/null
 docker cp "$worker_artifact" "$prefix-theme-worker:/usr/local/bin/artexseo-theme-worker"
-docker exec "$prefix-theme-worker" mkdir -m 0700 -p /run/artex-fixture
+docker exec "$prefix-theme-worker" install -d -m 0700 -o 991 -g 991 /run/artex-fixture
 {
   printf '#!/usr/bin/env bash\nset -euo pipefail\n'
-  printf 'worker=%q\nstaging=%q\n' "$prefix-theme-worker" "$fixture/theme-store"
+  printf 'worker=%q\nwordpress=%q\nstaging=%q\n' "$prefix-theme-worker" "$prefix-wp" "$fixture/theme-store"
   cat <<'SH'
+run_worker() {
+  local execution_mode="$1"
+  shift
+  docker exec "$execution_mode" --user 991:991 "$worker" sh -ec '
+    test "$(id -u)" = 991
+    umask 0077
+    exec /usr/local/bin/artexseo-theme-worker "$@"
+  ' sh "$@"
+}
+
+reader_permissions() {
+  docker exec --user 33:33 "$wordpress" sh -ec '
+    test "$(id -u)" = 33
+    root=/artex-theme-store/active
+    test -x "$root"
+    test -r "$root/current/index.php"
+    test -r "$root/current/style.css"
+    test -r "$root/current/assets/site-image.png"
+    test "$(stat -c %a "$root/versions")" = 755
+    test "$(stat -Lc %a "$root/current")" = 755
+    test "$(stat -c %a "$root/current/assets")" = 755
+    test "$(stat -c %a "$root/current/index.php")" = 644
+    test "$(stat -c %a "$root/current/assets/site-image.png")" = 644
+  '
+  # Check the same identities on the writable mount too. A read-only mount
+  # alone would mask an incorrect reader-writable permissions configuration.
+  docker exec --user 33:33 "$worker" sh -ec '
+    root=/artex-theme-store/active
+    test ! -w "$root"
+    test ! -w "$root/versions"
+    test ! -w "$root/current"
+    test ! -w "$root/current/index.php"
+    test ! -r "$root/.deploy-lock"
+    test ! -r "$root/receipts"
+    test ! -x "$root/receipts"
+    test ! -r "$root/.remote-scope.json"
+    test ! -x /run/artex-fixture
+    test ! -r /run/artex-fixture/config.json
+    test ! -r /run/artex-fixture/key
+    test ! -r /run/artex-fixture/worker.sock
+  '
+  docker exec --user 991:991 "$worker" sh -ec '
+    root=/artex-theme-store/active
+    test "$(stat -c %a "$root/.deploy-lock")" = 600
+    test "$(stat -c %a /run/artex-fixture)" = 700
+    test "$(stat -c %a /run/artex-fixture/config.json)" = 600
+    test "$(stat -c %a /run/artex-fixture/key)" = 600
+    if [ -e "$root/receipts" ]; then
+      test "$(stat -c %a "$root/receipts")" = 700
+      test -z "$(find "$root/receipts" -type f ! -perm 600 -print -quit)"
+    fi
+  '
+}
+
 case "$1" in
   initialize)
-    docker exec "$worker" mkdir -p /artex-theme-store/active /artex-theme-store/original
+    docker exec "$worker" install -d -m 0711 -o 991 -g 991 /artex-theme-store/active
+    docker exec "$worker" install -d -m 0700 -o 991 -g 991 /artex-theme-store/original
     docker cp "$staging/original/." "$worker:/artex-theme-store/original"
     docker cp "$staging/worker.json" "$worker:/run/artex-fixture/config.json"
     docker cp "$staging/key" "$worker:/run/artex-fixture/key"
-    docker exec "$worker" chmod 600 /run/artex-fixture/key
-    docker exec "$worker" artexseo-theme-worker -config /run/artex-fixture/config.json -initialize-from /artex-theme-store/original
-    docker exec -d "$worker" artexseo-theme-worker -config /run/artex-fixture/config.json
+    docker exec "$worker" chown -R 991:991 /artex-theme-store/original
+    docker exec "$worker" chown 991:991 /run/artex-fixture/config.json /run/artex-fixture/key
+    docker exec "$worker" chmod 600 /run/artex-fixture/config.json /run/artex-fixture/key
+    run_worker --detach=false -config /run/artex-fixture/config.json -initialize-from /artex-theme-store/original
+    reader_permissions
+    # Reproduce the restrictive modes left by a pre-fix installation. A new
+    # service must repair the verified active generation under its own UID.
+    docker exec --user 991:991 "$worker" sh -ec '
+      find /artex-theme-store/active/versions -type f -exec chmod 600 {} +
+      find /artex-theme-store/active/versions -type d -exec chmod 700 {} +
+    '
+    run_worker --detach -config /run/artex-fixture/config.json
     for _ in {1..30}; do
-      if docker exec "$worker" test -S /run/artex-fixture/worker.sock; then exit; fi
+      if docker exec --user 991:991 "$worker" test -S /run/artex-fixture/worker.sock; then
+        reader_permissions
+        exit
+      fi
       sleep 0.1
     done
     exit 1
     ;;
+  permissions)
+    reader_permissions
+    docker exec --user 991:991 "$worker" sh -ec '
+      test -s "$(find /artex-theme-store/active/receipts -maxdepth 1 -name "*.json" -type f -print -quit)"
+      test "$(stat -c %a /run/artex-fixture/worker.sock)" = 600
+    '
+    printf '%s\n' 'Classic permissions verified with Worker UID 991, PHP UID 33 and UMask 0077'
+    ;;
   remote)
     case "${2:-}" in 9443|9444) port="$2" ;; *) exit 64 ;; esac
     remote="/run/artex-fixture/remote-$port"
-    docker exec "$worker" mkdir -m 0700 -p "$remote"
+    docker exec "$worker" install -d -m 0700 -o 991 -g 991 "$remote"
     docker cp "$staging/remote-$port/." "$worker:$remote"
-    docker exec "$worker" chmod 600 "$remote/signing-key" "$remote/server-key.pem"
-    docker exec -d "$worker" artexseo-theme-worker -config "$remote/worker.json"
+    docker exec "$worker" chown -R 991:991 "$remote"
+    docker exec "$worker" chmod 600 "$remote/signing-key" "$remote/server-key.pem" "$remote/worker.json"
+    run_worker --detach -config "$remote/worker.json"
     docker port "$worker" "$port/tcp"
     ;;
   preview)
@@ -54,7 +130,7 @@ case "$1" in
     docker cp "$staging/preview/." "$worker:/artex-theme-store/preview"
     ;;
   request)
-    docker exec -i "$worker" php -r '
+    docker exec -i --user 991:991 "$worker" php -r '
       $payload = stream_get_contents(STDIN);
       $socket = stream_socket_client("unix:///run/artex-fixture/worker.sock");
       if (!$socket) { exit(1); }
