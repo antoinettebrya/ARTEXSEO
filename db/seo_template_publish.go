@@ -7,6 +7,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/Autumn-27/artex/internal/wordpress"
 	"github.com/Autumn-27/artex/internal/wordpress/themeartifact"
@@ -25,6 +26,161 @@ type SEOTemplateFileRelease struct {
 	OriginalStyles     map[string][]wordpress.TemplateStylesheetProof `json:"original_styles,omitempty"`
 	OriginalComputed   map[string][]SEOTemplateFrameDigest            `json:"original_computed_frames,omitempty"`
 	OriginalObserved   map[string]SEONativeTemplatePublicProof        `json:"original_public_observations,omitempty"`
+}
+
+// BindClassicBatchBaseline copies the original public evidence from the same
+// immutable preview approved for the signed candidate and full impact scope.
+func (op *SEOTemplateFileRelease) BindClassicBatchBaseline(proof SEOTemplatePreviewProof, routes []string) error {
+	artifact := op.Artifact
+	coverage := artifact.Evidence.BatchEvidence
+	if coverage == nil || proof.Candidate != coverage.Candidate || proof.ImpactManifest != artifact.TemplateEvidence ||
+		!coverage.Valid(routes, proof.ImpactManifest) || proof.Target != artifact.Target ||
+		proof.StaticProof != artifact.Evidence.StaticCheck || proof.WordPressVersion != artifact.Evidence.NativeVersion ||
+		len(proof.OriginalPublic) != len(routes) || len(proof.Frames) != len(routes)*2 ||
+		len(artifact.Evidence.Checks) != len(routes) {
+		return ErrSEOReleaseAuthority
+	}
+
+	frames := make(map[seoTemplateStyleSlot]SEOTemplateFrameDigest, len(proof.Frames))
+	for _, frame := range proof.Frames {
+		slot := seoTemplateStyleSlot{frame.Route, frame.Width}
+		if _, exists := frames[slot]; exists || frame.Width != 1440 && frame.Width != 412 {
+			return ErrSEOReleaseAuthority
+		}
+		frames[slot] = frame
+	}
+	originalFrames := make(map[seoTemplateStyleSlot]SEOTemplateFrameDigest, len(proof.OriginalComputed))
+	computed := make(map[string][]SEOTemplateFrameDigest)
+	for _, frame := range proof.OriginalComputed {
+		slot := seoTemplateStyleSlot{frame.Route, frame.Width}
+		if _, exists := originalFrames[slot]; exists || len(frame.ComputedStyles) == 0 {
+			return ErrSEOReleaseAuthority
+		}
+		originalFrames[slot] = frame
+		computed[frame.Route] = append(computed[frame.Route], frame)
+	}
+
+	for i, route := range routes {
+		observed, ok := proof.OriginalPublic[route]
+		if !ok || !observed.Valid() || len(observed.ComputedStyles) != 0 {
+			return ErrSEOReleaseAuthority
+		}
+		check := artifact.Evidence.Checks[i]
+		desktop := frames[seoTemplateStyleSlot{route, 1440}]
+		mobile := frames[seoTemplateStyleSlot{route, 412}]
+		if check.Route != route || !wordpress.ValidHash(check.Source) || desktop.TemplateHash != check.Source ||
+			mobile.TemplateHash != check.Source || !wordpress.ValidHash(check.At1440) || !wordpress.ValidHash(check.At412) ||
+			desktop.SHA != check.At1440 || mobile.SHA != check.At412 {
+			return ErrSEOReleaseAuthority
+		}
+		for _, frame := range []SEOTemplateFrameDigest{desktop, mobile} {
+			if !proof.RequiredFrameStylesObserved(frame) {
+				return ErrSEOReleaseAuthority
+			}
+			slot := seoTemplateStyleSlot{route, frame.Width}
+			original, captured := originalFrames[slot]
+			probes := frame.OriginalStyleProbes(proof.StyleProbes)
+			if captured != (len(probes) > 0) || !slices.EqualFunc(probes, original.ComputedStyles, sameSEOStyleObservation) {
+				return ErrSEOReleaseAuthority
+			}
+			for _, requirement := range frame.StyleRequirements {
+				if !slices.Contains(original.ComputedStyles, requirement.Before) {
+					return ErrSEOReleaseAuthority
+				}
+			}
+			delete(originalFrames, slot)
+		}
+	}
+	if len(originalFrames) != 0 || !matchesClassicOriginalStylesheets(artifact.Changes, proof.OriginalStyles, proof.OriginalPublic) {
+		return ErrSEOReleaseAuthority
+	}
+	op.OriginalObserved = maps.Clone(proof.OriginalPublic)
+	op.OriginalStyles = maps.Clone(proof.OriginalStyles)
+	op.OriginalComputed = computed
+	return nil
+}
+
+// RestoreClassicBatchBaseline reads the typed evidence from the immutable
+// preview for reservations that used the older render-digest contract.
+func (op *SEOTemplateFileRelease) RestoreClassicBatchBaseline(proof SEOTemplatePreviewProof, routes []string) error {
+	if op.Artifact.Evidence.BatchEvidence == nil || len(op.OriginalObserved) != 0 && len(op.OriginalPublic) == 0 {
+		return nil
+	}
+	archived := SEOTemplateFileRelease{Artifact: op.Artifact}
+	if err := archived.BindClassicBatchBaseline(proof, routes); err != nil {
+		return err
+	}
+	if len(op.OriginalPublic) != len(archived.OriginalObserved) || !op.sameClassicBatchStyles(archived) {
+		return ErrSEOReleaseAuthority
+	}
+	for route, original := range archived.OriginalObserved {
+		if op.OriginalPublic[route] != original.RenderHash {
+			return ErrSEOReleaseAuthority
+		}
+	}
+	op.OriginalObserved = archived.OriginalObserved
+	return nil
+}
+
+func (op SEOTemplateFileRelease) sameClassicBatchBaseline(expected SEOTemplateFileRelease) bool {
+	return maps.EqualFunc(op.OriginalObserved, expected.OriginalObserved, func(a, b SEONativeTemplatePublicProof) bool {
+		return a.RenderHash == b.RenderHash && a.BodyHash == b.BodyHash && a.NoIndex == b.NoIndex && len(a.ComputedStyles) == 0
+	}) && op.sameClassicBatchStyles(expected)
+}
+
+func (op SEOTemplateFileRelease) sameClassicBatchStyles(expected SEOTemplateFileRelease) bool {
+	return maps.EqualFunc(op.OriginalStyles, expected.OriginalStyles, slices.Equal) &&
+		maps.EqualFunc(op.OriginalComputed, expected.OriginalComputed, func(a, b []SEOTemplateFrameDigest) bool {
+			return wordpress.Digest(a) == wordpress.Digest(b)
+		})
+}
+
+func matchesClassicOriginalStylesheets(changes []themeartifact.Change, assets map[string][]wordpress.TemplateStylesheetProof,
+	observations map[string]SEONativeTemplatePublicProof) bool {
+	required := make(map[string]string)
+	for _, change := range changes {
+		if strings.HasSuffix(change.Path, ".css") {
+			required[change.Path] = change.Before
+		}
+	}
+	observed := make(map[string]struct{}, len(required))
+	for route, styles := range assets {
+		if _, ok := observations[route]; !ok || len(styles) == 0 {
+			return false
+		}
+		seen := make(map[string]struct{}, len(styles))
+		for _, style := range styles {
+			if _, duplicate := seen[style.Path]; duplicate || !style.Valid() || required[style.Path] != style.Hash {
+				return false
+			}
+			seen[style.Path] = struct{}{}
+			observed[style.Path] = struct{}{}
+		}
+	}
+	return len(observed) == len(required)
+}
+
+// OriginalStyleProbes describes both the previous and the candidate selectors
+// that must be measured on the original page for an exact restoration.
+func (frame SEOTemplateFrameDigest) OriginalStyleProbes(probes []wordpress.TemplateComputedStyle) []wordpress.TemplateComputedStyle {
+	var original []wordpress.TemplateComputedStyle
+	add := func(probe wordpress.TemplateComputedStyle) {
+		if !slices.ContainsFunc(original, func(existing wordpress.TemplateComputedStyle) bool {
+			return existing.Selector == probe.Selector && existing.Property == probe.Property
+		}) {
+			original = append(original, wordpress.TemplateComputedStyle{Selector: probe.Selector, Property: probe.Property})
+		}
+	}
+	for i, style := range frame.ComputedStyles {
+		add(style)
+		if i < len(frame.StyleRequirements) {
+			add(frame.StyleRequirements[i].Before)
+		} else if i < len(probes) && probes[i].OriginalSelector != "" {
+			style.Selector = probes[i].OriginalSelector
+			add(style)
+		}
+	}
+	return original
 }
 
 func (d *DB) SEOTemplateVisualEvidence(ctx context.Context, site, task, candidate string) (SEOProfileRef, SEOTemplateVisualResult, error) {
@@ -128,33 +284,15 @@ AND c.revision=(SELECT max(x.revision) FROM seo.template_candidates x WHERE (x.s
 	}
 	if run.UsesBatchedEvidence() {
 		var proof SEOTemplatePreviewProof
-		if json.Unmarshal(previewRaw, &proof) != nil || len(proof.OriginalPublic) != len(op.OriginalPublic) ||
-			!maps.EqualFunc(proof.OriginalStyles, op.OriginalStyles, slices.Equal) {
+		if json.Unmarshal(previewRaw, &proof) != nil {
 			return ErrSEOReleaseAuthority
 		}
-		type routeFrame struct {
-			route string
-			width int
+		expected := SEOTemplateFileRelease{Artifact: a}
+		if err := expected.BindClassicBatchBaseline(proof, run.Policy.Routes); err != nil {
+			return err
 		}
-		frames := make(map[routeFrame]SEOTemplateFrameDigest, len(proof.Frames))
-		for _, frame := range proof.Frames {
-			frames[routeFrame{frame.Route, frame.Width}] = frame
-		}
-		for _, route := range a.Evidence.Checks {
-			desktop, mobile := frames[routeFrame{route.Route, 1440}], frames[routeFrame{route.Route, 412}]
-			if route.At1440 != desktop.SHA || route.At412 != mobile.SHA || route.Source != desktop.TemplateHash ||
-				op.OriginalPublic[route.Route] != proof.OriginalPublic[route.Route].RenderHash {
-				return ErrSEOReleaseAuthority
-			}
-			var computed []SEOTemplateFrameDigest
-			for _, frame := range proof.OriginalComputed {
-				if frame.Route == route.Route {
-					computed = append(computed, frame)
-				}
-			}
-			if wordpress.Digest(computed) != wordpress.Digest(op.OriginalComputed[route.Route]) {
-				return ErrSEOReleaseAuthority
-			}
+		if len(op.OriginalPublic) != 0 || !op.sameClassicBatchBaseline(expected) {
+			return ErrSEOReleaseAuthority
 		}
 	}
 	raw, err := json.Marshal(op)

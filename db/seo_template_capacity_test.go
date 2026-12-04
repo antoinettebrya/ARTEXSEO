@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"maps"
 	"slices"
 	"testing"
 	"time"
@@ -237,11 +238,9 @@ func verifySEOTemplateCapacity(t *testing.T, count int) {
 		}
 		frameHashes[frame.Route][frame.Width] = frame.SHA
 	}
-	original := make(map[string]string, count)
 	for _, route := range run.Policy.Routes {
 		artifact.Evidence.Checks = append(artifact.Evidence.Checks, themeartifact.Check{Route: route, Source: candidate.TargetHash,
 			At1440: frameHashes[route][1440], At412: frameHashes[route][412]})
-		original[route] = aggregate.OriginalPublic[route].RenderHash
 	}
 	policy := themeartifact.Policy{Site: f.site, Theme: run.Policy.Theme, Revision: run.PolicyRevision,
 		Routes: run.Policy.Routes, Files: run.Policy.Files}
@@ -250,7 +249,24 @@ func verifySEOTemplateCapacity(t *testing.T, count int) {
 		t.Fatal(err)
 	}
 	release := SEOTemplateFileRelease{Artifact: artifact, Signed: signature, Payload: wordpress.Digest(artifact),
-		Connection: run.Connection, ConnectionRevision: run.ConnectionRevision, OriginalPublic: original}
+		Connection: run.Connection, ConnectionRevision: run.ConnectionRevision}
+	if err := release.BindClassicBatchBaseline(aggregate, run.Policy.Routes); err != nil {
+		t.Fatalf("bind exact original public evidence: %v", err)
+	}
+	first := run.Policy.Routes[0]
+	invalid := release
+	invalid.OriginalObserved = maps.Clone(release.OriginalObserved)
+	changed := invalid.OriginalObserved[first]
+	changed.NoIndex = !changed.NoIndex
+	invalid.OriginalObserved[first] = changed
+	if err := f.d.AuthorizeSEOTemplateFileRelease(ctx, task.ID, claim.stage.Intent, claim.token, candidate.Hash, invalid); !errors.Is(err, ErrSEOReleaseAuthority) {
+		t.Fatalf("authorize altered original indexing evidence: %v", err)
+	}
+	invalid = release
+	invalid.OriginalPublic = map[string]string{first: release.OriginalObserved[first].RenderHash}
+	if err := f.d.AuthorizeSEOTemplateFileRelease(ctx, task.ID, claim.stage.Intent, claim.token, candidate.Hash, invalid); !errors.Is(err, ErrSEOReleaseAuthority) {
+		t.Fatalf("authorize ambiguous legacy original projection: %v", err)
+	}
 	if err := f.d.AuthorizeSEOTemplateFileRelease(ctx, task.ID, claim.stage.Intent, claim.token, candidate.Hash, release); err != nil {
 		t.Fatalf("authorize complete large proof: %v", err)
 	}

@@ -162,7 +162,7 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 			return state("template_artifact_unverified", false, nil)
 		}
 		if templateReadbackBatched(prepared.Run.Policy.Routes) {
-			if err := bindClassicTemplatePublicBaseline(proof, prepared.Run.Policy.Routes, op); err != nil {
+			if err := op.BindClassicBatchBaseline(proof, prepared.Run.Policy.Routes); err != nil {
 				return state("template_artifact_unverified", false, nil)
 			}
 		} else if err := s.captureClassicTemplatePublicBaseline(ctx, connection, prepared.Run, proof, op); err != nil {
@@ -354,6 +354,9 @@ func (s *Server) runSEOTemplatePublish(ctx context.Context, stage db.SEOClaimedW
 		return state(status, true, report)
 	}
 	verifyRestored := func(receipt themeartifact.Receipt) (db.SEOWorkflowOutput, error) {
+		if err := op.RestoreClassicBatchBaseline(proof, classicRoutes); err != nil {
+			return readbackPending("restore", "template_restore_readback_pending", "template_original_public_unverified", receipt, nil)
+		}
 		if scope != (themeartifact.RemoteScope{}) {
 			info, err := single.Info(ctx)
 			if err != nil {
@@ -585,29 +588,6 @@ func (s *Server) captureClassicTemplatePublicBaseline(ctx context.Context, conne
 	}
 	if len(observed) != len(changedStyles) {
 		return wordpress.ErrIdentity
-	}
-	return nil
-}
-
-func bindClassicTemplatePublicBaseline(proof db.SEOTemplatePreviewProof, routes []string, op *db.SEOTemplateFileRelease) error {
-	original, err := frozenSEOTemplateOriginal(proof, routes)
-	if err != nil {
-		return err
-	}
-	op.OriginalObserved = proof.OriginalPublic
-	op.OriginalStyles = proof.OriginalStyles
-	op.OriginalComputed = make(map[string][]db.SEOTemplateFrameDigest, len(routes))
-	for route, before := range original {
-		if len(before.ComputedStyles) != 0 {
-			op.OriginalComputed[route] = before.ComputedStyles
-		}
-	}
-	for _, change := range op.Artifact.Changes {
-		if strings.HasSuffix(change.Path, ".css") && !slices.ContainsFunc(routes, func(route string) bool {
-			return slices.Contains(proof.OriginalStyles[route], wordpress.TemplateStylesheetProof{Path: change.Path, Hash: change.Before})
-		}) {
-			return db.ErrSEOReleaseAuthority
-		}
 	}
 	return nil
 }

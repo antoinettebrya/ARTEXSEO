@@ -136,26 +136,8 @@ func seoTemplateOriginalStyleProof(proof db.SEOTemplatePreviewProof, route strin
 		if frame.Route != route {
 			continue
 		}
-		observed := db.SEOTemplateFrameDigest{Route: frame.Route, Width: frame.Width}
-		add := func(probe wordpress.TemplateComputedStyle) {
-			if !slices.ContainsFunc(observed.ComputedStyles, func(existing wordpress.TemplateComputedStyle) bool {
-				return existing.Selector == probe.Selector && existing.Property == probe.Property
-			}) {
-				observed.ComputedStyles = append(observed.ComputedStyles, wordpress.TemplateComputedStyle{
-					Selector: probe.Selector, Property: probe.Property,
-				})
-			}
-		}
-		for i, style := range frame.ComputedStyles {
-			add(style)
-			if i < len(frame.StyleRequirements) {
-				add(frame.StyleRequirements[i].Before)
-			} else if i < len(proof.StyleProbes) && proof.StyleProbes[i].OriginalSelector != "" {
-				style.Selector = proof.StyleProbes[i].OriginalSelector
-				add(style)
-			}
-		}
-		original.Frames = append(original.Frames, observed)
+		original.Frames = append(original.Frames, db.SEOTemplateFrameDigest{Route: frame.Route, Width: frame.Width,
+			ComputedStyles: frame.OriginalStyleProbes(proof.StyleProbes)})
 	}
 	return original
 }
