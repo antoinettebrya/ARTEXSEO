@@ -419,3 +419,64 @@ func TestRemoteThemeWorkerDistinguishesReplayRejectionFromVersionConflict(t *tes
 		}
 	}
 }
+
+func TestRemoteThemeWorkerObservesReceiptAndGenerationTogether(t *testing.T) {
+	ctx := t.Context()
+	store, scope := remoteStoreFixture(t)
+	keys := newRemoteTLSFixture(t)
+	server := startRemoteWorkerFixture(t, store, scope, keys)
+	client := fixtureRemoteClient(t, server, store, scope, keys)
+	artifact, proof, payload := fixtureRemoteArtifact(t, store, "index.php", "<?php echo 'observed apply';")
+	started := time.Now()
+	absent, err := client.ObserveOperation(ctx, artifact.ID, payload)
+	if err != nil || absent.Operation != artifact.ID || absent.Payload != payload || absent.Receipt != nil ||
+		absent.Worker.Scope != scope || absent.Worker.CurrentVersion != artifact.Source || absent.Worker.ObservedAt.Before(started) {
+		t.Fatalf("confirmed absence was not bound to the active verified source: %+v %v", absent, err)
+	}
+	if _, err := client.Apply(ctx, artifact, proof); err != nil {
+		t.Fatal(err)
+	}
+	// Roll the durable status record back to prepared after the switch to
+	// reproduce a Worker that stopped before recording its apply result.
+	forceReceiptState := func(state string) {
+		t.Helper()
+		if err := store.locked(func(root *os.Root) error {
+			receipt, err := loadReceipt(root, artifact.ID)
+			if err != nil {
+				return err
+			}
+			receipt.State = state
+			return saveReceipt(root, receipt)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	forceReceiptState("prepared")
+	server.Close()
+	server = startRemoteWorkerFixture(t, store, scope, keys)
+	client = fixtureRemoteClient(t, server, store, scope, keys)
+	applied, err := client.ObserveOperation(ctx, artifact.ID, payload)
+	if err != nil || applied.Receipt == nil || applied.Receipt.State != "applied" ||
+		applied.Worker.CurrentVersion != artifact.Target || !applied.Worker.ObservedAt.After(absent.Worker.ObservedAt) {
+		t.Fatalf("apply result was not recovered from a single observation: %+v %v", applied, err)
+	}
+	if _, err := client.ObserveOperation(ctx, artifact.ID, Digest([]byte("wrong payload"))); err == nil {
+		t.Fatal("a mismatched payload received an operation observation")
+	}
+	if _, err := client.Restore(ctx, artifact.ID, payload); err != nil {
+		t.Fatal(err)
+	}
+	forceReceiptState("restoring")
+	restored, err := client.ObserveOperation(ctx, artifact.ID, payload)
+	if err != nil || restored.Receipt == nil || restored.Receipt.State != "restored" || restored.Worker.CurrentVersion != artifact.Source {
+		t.Fatalf("restore result was not recovered from a single observation: %+v %v", restored, err)
+	}
+	independent, proof, _ := fixtureRemoteArtifact(t, store, "index.php", "<?php echo 'independent change';")
+	if _, err := client.Apply(ctx, independent, proof); err != nil {
+		t.Fatal(err)
+	}
+	drifted, err := client.ObserveOperation(ctx, artifact.ID, payload)
+	if err != nil || drifted.Receipt == nil || *drifted.Receipt != *restored.Receipt || drifted.Worker.CurrentVersion != independent.Target {
+		t.Fatalf("independent generation was conflated with the original receipt: %+v %v", drifted, err)
+	}
+}

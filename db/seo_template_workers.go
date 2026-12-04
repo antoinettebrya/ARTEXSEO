@@ -10,15 +10,17 @@ import (
 )
 
 type SEOTemplateWorkerState struct {
-	Scope           themeartifact.RemoteScope `json:"scope"`
-	State           string                    `json:"state"`
-	ApplyAttempts   int                       `json:"apply_attempts"`
-	RestoreAttempts int                       `json:"restore_attempts"`
-	CurrentVersion  string                    `json:"current_version,omitempty"`
-	TargetVersion   string                    `json:"target_version"`
-	Reason          string                    `json:"reason,omitempty"`
-	Receipt         *themeartifact.Receipt    `json:"receipt,omitempty"`
-	ObservedAt      *time.Time                `json:"observed_at,omitempty"`
+	Scope               themeartifact.RemoteScope           `json:"scope"`
+	State               string                              `json:"state"`
+	ApplyAttempts       int                                 `json:"apply_attempts"`
+	RestoreAttempts     int                                 `json:"restore_attempts"`
+	CurrentVersion      string                              `json:"current_version,omitempty"`
+	TargetVersion       string                              `json:"target_version"`
+	Reason              string                              `json:"reason,omitempty"`
+	Receipt             *themeartifact.Receipt              `json:"receipt,omitempty"`
+	ObservedAt          *time.Time                          `json:"observed_at,omitempty"`
+	IndependentConflict bool                                `json:"-"`
+	ConflictCorrection  *themeartifact.OperationObservation `json:"-"`
 }
 
 func reserveSEOTemplateWorkers(tx *SEOBridgeTx, task lockedSEOWorkflow, operation string, workers []themeartifact.RemoteScope) error {
@@ -51,9 +53,16 @@ SELECT site_id,operation_id,worker_id,state,apply_attempts,restore_attempts,curr
 	return nil
 }
 
+// A previous observation of a generation outside this operation is immutable
+// evidence of independent change even if later observations return to the target.
+const templateWorkerIndependentConflict = `EXISTS (SELECT 1 FROM seo.template_deployment_worker_events history
+WHERE (history.site_id,history.operation_id,history.worker_id)=(n.site_id,n.operation_id,n.worker_id)
+AND history.state='conflict' AND (history.reason='template_worker_atomic_conflict' OR (history.current_version<>''
+AND history.current_version NOT IN (r.record#>>'{artifact,source_manifest_sha256}',r.record#>>'{artifact,target_manifest_sha256}'))))`
+
 func loadSEOTemplateWorkers(ctx context.Context, q seoTemplateDirectoryQuery, site, task, operation string) ([]SEOTemplateWorkerState, error) {
 	rows, err := q.QueryContext(ctx, `SELECT n.worker_id,n.installation_id,n.state,n.apply_attempts,n.restore_attempts,n.current_version,
-  r.record#>>'{artifact,target_manifest_sha256}',n.reason,n.receipt,n.observed_at
+  r.record#>>'{artifact,target_manifest_sha256}',n.reason,n.receipt,n.observed_at,n.state='conflict' AND `+templateWorkerIndependentConflict+`
 FROM seo.template_deployment_workers n JOIN seo.template_file_releases r USING(site_id,task_id,operation_id)
 WHERE n.site_id=$1 AND n.task_id=$2 AND ($3='' OR n.operation_id::text=$3)
 ORDER BY n.worker_id`, site, task, operation)
@@ -66,7 +75,7 @@ ORDER BY n.worker_id`, site, task, operation)
 		var state SEOTemplateWorkerState
 		var raw []byte
 		if err := rows.Scan(&state.Scope.Worker, &state.Scope.Installation, &state.State, &state.ApplyAttempts, &state.RestoreAttempts,
-			&state.CurrentVersion, &state.TargetVersion, &state.Reason, &raw, &state.ObservedAt); err != nil {
+			&state.CurrentVersion, &state.TargetVersion, &state.Reason, &raw, &state.ObservedAt, &state.IndependentConflict); err != nil {
 			return nil, err
 		}
 		if len(raw) != 0 {
@@ -153,16 +162,21 @@ func (d *DB) ObserveSEOTemplateWorker(ctx context.Context, shared, intent int64,
 	}
 	defer tx.Close()
 	var artifact SEOTemplateFileRelease
-	var previous string
+	var previous, previousVersion string
+	var independentConflict bool
 	var raw []byte
-	err = tx.q.QueryRowContext(ctx, `SELECT r.record,n.state
+	err = tx.q.QueryRowContext(ctx, `SELECT r.record,n.state,n.current_version,n.state='conflict' AND `+templateWorkerIndependentConflict+`
 FROM seo.template_file_releases r JOIN seo.template_deployment_workers n USING(site_id,task_id,operation_id)
 WHERE (n.site_id,n.task_id,n.operation_id,n.worker_id,n.installation_id)=($1,$2,$3,$4,$5)
-FOR UPDATE OF n`, task.site, task.task, op, observed.Scope.Worker, observed.Scope.Installation).Scan(&raw, &previous)
+FOR UPDATE OF n`, task.site, task.task, op, observed.Scope.Worker, observed.Scope.Installation).Scan(&raw, &previous, &previousVersion, &independentConflict)
 	if err != nil {
 		return err
 	}
 	if json.Unmarshal(raw, &artifact) != nil || !validSEOTemplateWorkerObservation(previous, observed, artifact) {
+		return ErrSEOReleaseAuthority
+	}
+	if previous == "conflict" && observed.State != previous &&
+		(independentConflict || previousVersion != "" && previousVersion != artifact.Artifact.Source && previousVersion != artifact.Artifact.Target) {
 		return ErrSEOReleaseAuthority
 	}
 	var evidence []byte
@@ -197,9 +211,11 @@ func validSEOTemplateWorkerObservation(previous string, observed SEOTemplateWork
 	}
 	switch observed.State {
 	case "applied":
-		return previous != "restored" && previous != "conflict" && current == a.Target && r != nil && r.State == "applied"
+		return previous != "restored" && current == a.Target && r != nil && r.State == "applied" &&
+			(previous != "conflict" || validSEOTemplateWorkerConflictCorrection(observed, op))
 	case "restored":
-		return previous != "conflict" && current == a.Source && r != nil && r.State == "restored"
+		return current == a.Source && r != nil && r.State == "restored" &&
+			(previous != "conflict" || validSEOTemplateWorkerConflictCorrection(observed, op))
 	case "unapplied", "expired", "rejected":
 		return current == a.Source && (r == nil || r.State == "prepared") &&
 			previous != "applied" && previous != "restored" && previous != "restoring" &&
@@ -207,7 +223,8 @@ func validSEOTemplateWorkerObservation(previous string, observed SEOTemplateWork
 	case "apply_unknown":
 		return previous == "applying" || previous == "apply_unknown"
 	case "restoring", "restore_unknown":
-		return previous == "applied" || previous == "restoring" || previous == "restore_unknown"
+		return previous == "applied" || previous == "restoring" || previous == "restore_unknown" ||
+			previous == "restore_rejected" && observed.State == "restoring" && r != nil && r.State == "restoring" && current == a.Target
 	case "restore_rejected":
 		return (previous == "restoring" || previous == "restore_rejected") &&
 			current == a.Target && r != nil && r.State == "applied"
@@ -216,6 +233,18 @@ func validSEOTemplateWorkerObservation(previous string, observed SEOTemplateWork
 	default:
 		return false
 	}
+}
+
+func validSEOTemplateWorkerConflictCorrection(observed SEOTemplateWorkerState, op SEOTemplateFileRelease) bool {
+	proof, a := observed.ConflictCorrection, op.Artifact
+	if proof == nil || proof.Receipt == nil || observed.Receipt == nil || observed.Reason != "template_worker_conflict_corrected" {
+		return false
+	}
+	worker := proof.Worker
+	return proof.Contract == themeartifact.OperationObservationContract && proof.Operation == a.ID && proof.Payload == op.Payload &&
+		*proof.Receipt == *observed.Receipt && worker.Contract == themeartifact.RemoteControlContract && worker.Scope == observed.Scope &&
+		worker.Site == a.Site && worker.Theme == a.Theme && worker.Revision == a.PolicyRevision &&
+		worker.CurrentVersion == observed.CurrentVersion && !worker.ObservedAt.IsZero()
 }
 
 func requireSEOTemplateWorkerPartial(tx *SEOBridgeTx, task lockedSEOWorkflow, operation string, receipt themeartifact.Receipt) error {

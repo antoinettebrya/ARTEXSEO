@@ -22,6 +22,10 @@ import (
 )
 
 const RemoteControlContract = "WordPressThemeRemoteControl@1"
+const OperationObservationContract = "WordPressThemeOperationObservation@1"
+
+var ErrObservationUnsupported = errors.New("theme worker does not expose atomic operation observation")
+
 const remoteControlPath = "/theme-control"
 const maxRemoteRequest = maxControlRequest
 const maxRemoteResponse = 8 << 20
@@ -46,6 +50,16 @@ type WorkerInfo struct {
 	ObservedAt     time.Time   `json:"observed_at,omitempty"`
 }
 
+// OperationObservation is one locked Worker read. A nil receipt means that
+// the bound operation had no durable receipt at the observed generation.
+type OperationObservation struct {
+	Contract  string     `json:"contract_version"`
+	Worker    WorkerInfo `json:"worker"`
+	Operation string     `json:"operation_id"`
+	Payload   string     `json:"payload_sha256"`
+	Receipt   *Receipt   `json:"receipt,omitempty"`
+}
+
 // RemoteSigningKey allows an explicit, time-bounded HMAC rotation overlap.
 // Established receipts remain accessible using the current key.
 type RemoteSigningKey struct {
@@ -65,12 +79,13 @@ type remoteRequest struct {
 }
 
 type remoteResponse struct {
-	Contract string          `json:"contract_version"`
-	Scope    RemoteScope     `json:"scope"`
-	ID       string          `json:"request_id"`
-	Receipt  *Receipt        `json:"receipt,omitempty"`
-	Info     *WorkerInfo     `json:"info,omitempty"`
-	Source   *SourceSnapshot `json:"source,omitempty"`
+	Contract    string                `json:"contract_version"`
+	Scope       RemoteScope           `json:"scope"`
+	ID          string                `json:"request_id"`
+	Receipt     *Receipt              `json:"receipt,omitempty"`
+	Info        *WorkerInfo           `json:"info,omitempty"`
+	Source      *SourceSnapshot       `json:"source,omitempty"`
+	Observation *OperationObservation `json:"observation,omitempty"`
 }
 
 func canonicalUUID(value string) bool {
@@ -102,6 +117,11 @@ func (r remoteRequest) authorize(policy Policy, scope RemoteScope, key []byte, n
 		return ErrIdentity
 	}
 	switch r.Control.Action {
+	case "observe":
+		if !opaqueID.MatchString(r.Control.Operation) || !validDigest(r.Control.Payload) ||
+			r.Control.Proof != "" || r.Control.Artifact != nil || len(r.Paths) != 0 {
+			return ErrScope
+		}
 	case "info", "source":
 		if r.Control.Operation != "" || r.Control.Payload != "" || r.Control.Proof != "" || r.Control.Artifact != nil ||
 			r.Control.Action == "info" && len(r.Paths) != 0 ||
@@ -214,6 +234,16 @@ func (s Store) RemoteHandler(scope RemoteScope, previous ...RemoteSigningKey) (h
 			}
 			response.Info = &WorkerInfo{Contract: RemoteControlContract, Scope: scope, Site: s.Policy.Site,
 				Theme: s.Policy.Theme, Revision: s.Policy.Revision, CurrentVersion: version, ObservedAt: observedAt}
+		case "observe":
+			snapshot, err := worker.observeOperation(packet.Control.Operation, packet.Control.Payload)
+			if err != nil {
+				writeControlResult(w, Receipt{}, err)
+				return
+			}
+			response.Observation = &OperationObservation{Contract: OperationObservationContract,
+				Worker: WorkerInfo{Contract: RemoteControlContract, Scope: scope, Site: s.Policy.Site,
+					Theme: s.Policy.Theme, Revision: s.Policy.Revision, CurrentVersion: snapshot.Version, ObservedAt: snapshot.ObservedAt},
+				Operation: packet.Control.Operation, Payload: packet.Control.Payload, Receipt: snapshot.Receipt}
 		case "source":
 			source, err := worker.Source(packet.Paths)
 			if err != nil {
@@ -326,6 +356,30 @@ func (c ControlClient) Info(ctx context.Context) (WorkerInfo, error) {
 	return info, nil
 }
 
+func (c ControlClient) ObserveOperation(ctx context.Context, operation, payload string) (OperationObservation, error) {
+	if !opaqueID.MatchString(operation) || !validDigest(payload) {
+		return OperationObservation{}, ErrIdentity
+	}
+	request := c.makeRequest("observe", operation, payload)
+	response, err := c.remoteCall(ctx, request, nil)
+	if err != nil {
+		return OperationObservation{}, err
+	}
+	if response.Observation == nil || response.Info != nil || response.Source != nil || response.Receipt != nil {
+		return OperationObservation{}, ErrIdentity
+	}
+	observed := *response.Observation
+	worker := observed.Worker
+	if observed.Contract != OperationObservationContract || observed.Operation != operation || observed.Payload != payload ||
+		worker.Contract != RemoteControlContract || worker.Scope != c.scope || worker.Site != c.policy.Site ||
+		worker.Theme != c.policy.Theme || worker.Revision != c.policy.Revision || !validDigest(worker.CurrentVersion) ||
+		worker.ObservedAt.IsZero() || observed.Receipt != nil &&
+		(!validControlReceipt(*observed.Receipt, request) || !validStoredReceiptState(observed.Receipt.State)) {
+		return OperationObservation{}, ErrIdentity
+	}
+	return observed, nil
+}
+
 func (c ControlClient) Source(ctx context.Context, paths []string) (SourceSnapshot, error) {
 	var source SourceSnapshot
 	if !validSourcePaths(paths) || slices.ContainsFunc(paths, func(p string) bool { return !slices.Contains(c.policy.Files, p) }) {
@@ -387,6 +441,10 @@ func (c ControlClient) remoteCall(ctx context.Context, control ControlRequest, p
 		}
 		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&failure)
 		switch {
+		case control.Action == "observe" && resp.StatusCode == http.StatusForbidden && failure.Reason == "invalid_authorization":
+			// Earlier workers reject the new action as unknown. Preserve
+			// authentication on each compatibility read.
+			return response, ErrObservationUnsupported
 		case resp.StatusCode == http.StatusForbidden && failure.Reason == "remote_scope_rejected":
 			return response, ErrScope
 		case resp.StatusCode == http.StatusConflict && failure.Reason == "source_changed":
@@ -402,7 +460,8 @@ func (c ControlClient) remoteCall(ctx context.Context, control ControlRequest, p
 	dec := json.NewDecoder(limited)
 	dec.DisallowUnknownFields()
 	if dec.Decode(&response) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || limited.N <= 0 ||
-		response.Contract != RemoteControlContract || response.ID != packet.ID || response.Scope != c.scope {
+		response.Contract != RemoteControlContract || response.ID != packet.ID || response.Scope != c.scope ||
+		(control.Action == "observe") != (response.Observation != nil) {
 		return remoteResponse{}, ErrIdentity
 	}
 	return response, nil

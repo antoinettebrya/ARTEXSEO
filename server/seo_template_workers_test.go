@@ -35,6 +35,8 @@ type isolatedClusterPeer struct {
 	dropRestore   atomic.Bool
 	sends         atomic.Int32
 	restores      atomic.Int32
+	legacy        atomic.Bool
+	afterStatus   atomic.Pointer[func()]
 }
 
 func startIsolatedClusterPeer(t *testing.T, policy themeartifact.Policy, scope themeartifact.RemoteScope, source string, key []byte) *isolatedClusterPeer {
@@ -70,6 +72,21 @@ func serveIsolatedClusterPeer(t *testing.T, store themeartifact.Store, scope the
 			return
 		}
 		switch packet.Control.Action {
+		case "observe":
+			if node.legacy.Load() {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, `{"reason":"invalid_authorization"}`)
+				return
+			}
+		case "status":
+			if after := node.afterStatus.Swap(nil); after != nil {
+				old := httptest.NewRecorder()
+				handler.ServeHTTP(old, r)
+				(*after)()
+				w.WriteHeader(old.Code)
+				_, _ = w.Write(old.Body.Bytes())
+				return
+			}
 		case "apply":
 			node.sends.Add(1)
 			if node.pauseApply.Load() || node.failNextApply.CompareAndSwap(true, false) {
@@ -355,6 +372,18 @@ func TestRemoteTemplateWorkerClusterResumesAndFencesRecovery(t *testing.T) {
 		nodes[0].RestoreAttempts != 1 || nodes[1].RestoreAttempts != 0 || a.restores.Load() != 1 || b.restores.Load() != 0 {
 		t.Fatalf("partial recovery was not represented faithfully: %+v %v", nodes, err)
 	}
+	// Even an independently authorized revert to identical target bytes
+	// must preserve the prior observation of a different generation.
+	if receipt, err := b.client.Restore(ctx, drift.ID, wordpress.Digest(drift)); err != nil || receipt.State != "restored" {
+		t.Fatalf("restore the independent fixture operation: %+v %v", receipt, err)
+	}
+	if receipt, err := cluster.Status(ctx, op.Artifact.ID, op.Payload); !errors.Is(err, themeartifact.ErrConflict) || receipt.State == "restored" {
+		t.Fatalf("independent conflict was erased by bytes returning to the original target: %+v %v", receipt, err)
+	}
+	nodes, err = f.pg.SEOTemplateWorkerViews(ctx, cluster.stage.SiteID, cluster.stage.TaskID)
+	if err != nil || len(nodes) != 2 || nodes[1].State != "conflict" || !nodes[1].IndependentConflict || nodes[1].RestoreAttempts != 0 {
+		t.Fatalf("independent version evidence lost: %+v %v", nodes, err)
+	}
 }
 
 func TestRemoteTemplateWorkerClusterRecoversLostRestoreResponse(t *testing.T) {
@@ -423,5 +452,112 @@ func TestRemoteTemplateWorkerAttemptExpiresOnlyAtWorker(t *testing.T) {
 	}
 	if !remoteWorkerApplyPermitExpired(0, expires, worker, central) {
 		t.Fatal("an unsent, centrally expired permit cannot create a future mutation")
+	}
+}
+
+func TestRemoteTemplateWorkerClusterReconcilesLegacyReadsAcrossLateMutations(t *testing.T) {
+	const source = "<?php echo 'original public theme';"
+	f, cluster, a, b := prepareIsolatedClusterLedger(t, source)
+	ctx := t.Context()
+	op := cluster.op
+	nodes := func() []db.SEOTemplateWorkerState {
+		t.Helper()
+		result, err := f.pg.SEOTemplateWorkerViews(ctx, cluster.stage.SiteID, cluster.stage.TaskID)
+		if err != nil || len(result) != 2 {
+			t.Fatalf("load deployment peers: %+v %v", result, err)
+		}
+		return result
+	}
+	begin := func(action string, worker themeartifact.RemoteScope) {
+		t.Helper()
+		ok, err := f.pg.BeginSEOTemplateWorker(ctx, cluster.stage.SharedTaskID, cluster.stage.Intent, cluster.token, op.Artifact.ID, action, worker)
+		if err != nil || !ok {
+			t.Fatalf("durable %s fence on %s: %t %v", action, worker.Worker, ok, err)
+		}
+	}
+	apply := func(peer *isolatedClusterPeer) {
+		signed, err := op.Artifact.Sign(cluster.policy, peer.key, time.Now())
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if r, err := peer.client.Apply(ctx, op.Artifact, signed); err != nil || r.State != "applied" {
+			t.Errorf("late apply on %s did not commit: %+v %v", peer.scope.Worker, r, err)
+		}
+	}
+	restore := func(peer *isolatedClusterPeer) {
+		if r, err := peer.client.Restore(ctx, op.Artifact.ID, op.Payload); err != nil || r.State != "restored" {
+			t.Errorf("late restore on %s did not commit: %+v %v", peer.scope.Worker, r, err)
+		}
+	}
+	restart := func() {
+		t.Helper()
+		f.exec(`UPDATE public.exploration_nodes SET last_heartbeat_at=clock_timestamp()-interval '1 hour' WHERE id=$1`, cluster.stage.Intent)
+		if n, err := f.pg.Exploration(cluster.stage.Exploration).ResetRunningIntents(); err != nil || n != 1 {
+			t.Fatalf("restart coordinator for the original operation: %d %v", n, err)
+		}
+		cluster.claimForTest(t, cluster.stage.SharedTaskID, cluster.stage.Intent)
+	}
+	if _, err := cluster.Status(ctx, op.Artifact.ID, op.Payload); !errors.Is(err, themeartifact.ErrAbsent) {
+		t.Fatalf("initial deployment is not available: %v", err)
+	}
+	begin("apply", a.scope)
+	begin("apply", b.scope)
+	apply(b)
+	a.legacy.Store(true)
+	lateApply := func() { apply(a) }
+	a.afterStatus.Store(&lateApply)
+	result, err := cluster.Status(ctx, op.Artifact.ID, op.Payload)
+	if a.afterStatus.Load() != nil || !errors.Is(err, errThemeWorkersPending) || result.State != "" || nodes()[0].State != "applying" {
+		t.Fatalf("legacy absent receipt and target generation must stay pending: %+v %v", result, err)
+	}
+	restart()
+	result, err = cluster.Status(ctx, op.Artifact.ID, op.Payload)
+	if err != nil || result.State != "applied" || result.Operation != op.Artifact.ID || a.sends.Load() != 1 || b.sends.Load() != 1 {
+		t.Fatalf("coordinator failed to recover the original apply without duplicate writes: %+v %v", result, err)
+	}
+
+	// Simulate the historical false classification from the previous
+	// coordinator. A split read alone cannot erase it. The exact locked
+	// receipt and matching generation can append a correction.
+	f.exec(`UPDATE seo.template_deployment_workers SET state='conflict',reason='template_worker_version_conflict'
+WHERE (operation_id,worker_id)=($1,$2)`, op.Artifact.ID, a.scope.Worker)
+	f.exec(`INSERT INTO seo.template_deployment_worker_events(site_id,operation_id,worker_id,state,apply_attempts,restore_attempts,current_version,reason,receipt)
+SELECT site_id,operation_id,worker_id,state,apply_attempts,restore_attempts,current_version,reason,receipt FROM seo.template_deployment_workers
+WHERE (operation_id,worker_id)=($1,$2)`, op.Artifact.ID, a.scope.Worker)
+	if _, err := cluster.Status(ctx, op.Artifact.ID, op.Payload); !errors.Is(err, errThemeWorkersPending) || nodes()[0].State != "conflict" {
+		t.Fatalf("compatibility reads corrected old conflict without locked evidence: %v", err)
+	}
+	a.legacy.Store(false)
+	result, err = cluster.Status(ctx, op.Artifact.ID, op.Payload)
+	if err != nil || result.State != "applied" || nodes()[0].Reason != "template_worker_conflict_corrected" {
+		t.Fatalf("atomic exact receipt could not reconcile history: %+v %v", result, err)
+	}
+	var historical, corrections int
+	err = f.pg.QueryRowContext(ctx, `SELECT count(*) FILTER(WHERE state='conflict'),count(*) FILTER(WHERE reason='template_worker_conflict_corrected')
+FROM seo.template_deployment_worker_events WHERE (operation_id,worker_id)=($1,$2)`, op.Artifact.ID, a.scope.Worker).Scan(&historical, &corrections)
+	if err != nil || historical < 1 || corrections != 1 {
+		t.Fatalf("correction lost historical conflict or failed to append new evidence: %d %d %v", historical, corrections, err)
+	}
+	if err := f.pg.RestoreSEOTemplateFileRelease(ctx, cluster.stage.SharedTaskID, cluster.stage.Intent, cluster.token, op.Artifact.ID, result); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.pg.BeginSEOTemplateDispatch(ctx, cluster.stage.SharedTaskID, cluster.stage.Intent, cluster.token, op.Artifact.ID, "restore", true); err != nil || !ok {
+		t.Fatalf("durable parent restore: %t %v", ok, err)
+	}
+	begin("restore", a.scope)
+	begin("restore", b.scope)
+	restore(b)
+	a.legacy.Store(true)
+	lateRestore := func() { restore(a) }
+	a.afterStatus.Store(&lateRestore)
+	result, err = cluster.Status(ctx, op.Artifact.ID, op.Payload)
+	if a.afterStatus.Load() != nil || err != nil || result.State != "restoring" || nodes()[0].State != "restoring" {
+		t.Fatalf("legacy applied receipt and source generation must stay pending: %+v %v", result, err)
+	}
+	restart()
+	result, err = cluster.Restore(ctx, op.Artifact.ID, op.Payload)
+	if err != nil || result.State != "restored" || result.Operation != op.Artifact.ID || a.restores.Load() != 1 || b.restores.Load() != 1 {
+		t.Fatalf("coordinator repeated or lost original restore after restart: %+v %v", result, err)
 	}
 }

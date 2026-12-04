@@ -127,51 +127,84 @@ func (s Store) Apply(artifact Artifact, proof string, now time.Time) (Receipt, e
 	return receipt, err
 }
 
-// Status can reconcile an interrupted pointer switch without asking WordPress
-// to load the active theme. An unrelated active generation is reported distinctly.
+// Status preserves the legacy receipt interface. New remote callers observe
+// the receipt and verified generation together without losing either fact.
 func (s Store) Status(id string) (Receipt, error) {
-	var receipt Receipt
+	snapshot, err := s.observeOperation(id, "")
+	if err != nil {
+		return Receipt{}, err
+	}
+	if snapshot.Receipt == nil {
+		return Receipt{}, ErrAbsent
+	}
+	receipt := *snapshot.Receipt
+	if receipt.State != "restored" && !(receipt.State == "prepared" && snapshot.Version == receipt.Source) &&
+		snapshot.Version != receipt.Target {
+		receipt.State = "conflict"
+	}
+	return receipt, nil
+}
+
+type operationSnapshot struct {
+	Version    string
+	ObservedAt time.Time
+	Receipt    *Receipt
+}
+
+// The version, absence or receipt and observation time are read under the
+// deployment lock. A prepared receipt is settled when its switch already
+// happened. No observation switches the active pointer.
+func (s Store) observeOperation(id, payload string) (operationSnapshot, error) {
+	var snapshot operationSnapshot
 	err := s.locked(func(root *os.Root) error {
-		var err error
-		receipt, err = loadReceipt(root, id)
-		if errors.Is(err, os.ErrNotExist) {
-			active, err := current(root)
-			if err != nil {
-				return err
+		receipt, err := loadReceipt(root, id)
+		if err == nil {
+			if receipt.Operation != id || !validDigest(receipt.Payload) || payload != "" && payload != receipt.Payload ||
+				!validDigest(receipt.Source) || !validDigest(receipt.Target) || !validStoredReceiptState(receipt.State) {
+				return ErrIdentity
 			}
-			if _, err := verifyVersion(root, active); err != nil {
-				return err
-			}
-			return ErrAbsent
-		}
-		if err != nil || receipt.State == "restored" {
+			stored := receipt
+			snapshot.Receipt = &stored
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		active, err := current(root)
 		if err != nil {
 			return err
 		}
-		switch {
-		case active == receipt.Target:
-			if _, err := verifyVersion(root, receipt.Target); err != nil {
-				return err
-			}
-			if receipt.State == "prepared" {
-				receipt.State = "applied"
-				return saveReceipt(root, receipt)
-			}
-		case active == receipt.Source && receipt.State == "restoring":
-			receipt.State = "restored"
-			return saveReceipt(root, receipt)
-		case active == receipt.Source && receipt.State == "prepared":
-			_, err = verifyVersion(root, receipt.Source)
+		if _, err := verifyVersion(root, active); err != nil {
 			return err
-		default:
-			receipt.State = "conflict"
 		}
+		if snapshot.Receipt != nil {
+			switch {
+			case receipt.State == "prepared" && active == receipt.Target:
+				receipt.State = "applied"
+			case receipt.State == "restoring" && active == receipt.Source:
+				receipt.State = "restored"
+			}
+			if receipt != *snapshot.Receipt {
+				if err := saveReceipt(root, receipt); err != nil {
+					return err
+				}
+				snapshot.Receipt = &receipt
+			}
+		}
+		snapshot.Version, snapshot.ObservedAt = active, time.Now().UTC()
 		return nil
 	})
-	return receipt, err
+	if err != nil {
+		return operationSnapshot{}, err
+	}
+	return snapshot, nil
+}
+
+func validStoredReceiptState(state string) bool {
+	switch state {
+	case "prepared", "applied", "restoring", "restored":
+		return true
+	default:
+		return false
+	}
 }
 
 // Restore is a trusted deployment-worker operation. The caller verifies the

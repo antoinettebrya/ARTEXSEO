@@ -2,6 +2,7 @@ package db
 
 import (
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/internal/wordpress/themeartifact"
 )
@@ -40,5 +41,34 @@ func TestSEOTemplateWorkerTerminalEvidenceRequiresCurrentGeneration(t *testing.T
 				t.Fatalf("observation bound to parent and active generation = %t, want %t", got, tc.allowed)
 			}
 		})
+	}
+}
+
+func TestSEOTemplateWorkerConflictCorrectionRequiresExactLockedEvidence(t *testing.T) {
+	a := themeartifact.Artifact{ID: "exact-fixture-operation", Site: "fixture-site", Theme: "fixture-theme", PolicyRevision: 2,
+		Source: themeartifact.Digest([]byte("before")), Target: themeartifact.Digest([]byte("after"))}
+	op := SEOTemplateFileRelease{Artifact: a, Payload: themeartifact.Digest([]byte("payload"))}
+	scope := themeartifact.RemoteScope{Installation: "323a8a7e-b088-4b6b-9bd9-474017a1128b", Worker: "fixture-peer"}
+	r := themeartifact.Receipt{Operation: a.ID, Source: a.Source, Target: a.Target, Payload: op.Payload, State: "restored"}
+	observation := SEOTemplateWorkerState{Scope: scope, State: "restored", CurrentVersion: a.Source, Receipt: &r,
+		Reason: "template_worker_conflict_corrected"}
+	if validSEOTemplateWorkerObservation("conflict", observation, op) {
+		t.Fatal("legacy evidence repaired historical conflict")
+	}
+	proof := themeartifact.OperationObservation{Contract: themeartifact.OperationObservationContract,
+		Worker: themeartifact.WorkerInfo{Contract: themeartifact.RemoteControlContract, Scope: scope, Site: a.Site, Theme: a.Theme,
+			Revision: a.PolicyRevision, CurrentVersion: a.Source, ObservedAt: time.Now()}, Operation: a.ID, Payload: op.Payload, Receipt: &r}
+	observation.ConflictCorrection = &proof
+	if !validSEOTemplateWorkerObservation("conflict", observation, op) {
+		t.Fatal("exact locked restore evidence was refused")
+	}
+	proof.Worker.Scope.Worker = "another-worker"
+	if validSEOTemplateWorkerObservation("conflict", observation, op) {
+		t.Fatal("another Worker's evidence repaired historical conflict")
+	}
+	proof.Worker.Scope = scope
+	proof.Worker.CurrentVersion = a.Target
+	if validSEOTemplateWorkerObservation("conflict", observation, op) {
+		t.Fatal("a different active generation repaired historical conflict")
 	}
 }

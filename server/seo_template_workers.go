@@ -17,6 +17,7 @@ var errThemeWorkersPending = errors.New("theme worker deployment is waiting for 
 
 type seoThemeClusterClient interface {
 	Info(context.Context) (themeartifact.WorkerInfo, error)
+	ObserveOperation(context.Context, string, string) (themeartifact.OperationObservation, error)
 	Apply(context.Context, themeartifact.Artifact, string) (themeartifact.Receipt, error)
 	Status(context.Context, string, string) (themeartifact.Receipt, error)
 	Restore(context.Context, string, string) (themeartifact.Receipt, error)
@@ -90,69 +91,139 @@ func (c *seoThemeWorkerCluster) validPeerReceipt(r themeartifact.Receipt) bool {
 }
 
 func (c *seoThemeWorkerCluster) inspectPeer(ctx context.Context, previous db.SEOTemplateWorkerState) (seoThemeWorkerObservation, error) {
-	out := seoThemeWorkerObservation{record: previous}
+	pending := func(reason string) (seoThemeWorkerObservation, error) {
+		record := previous
+		record.Reason, record.CurrentVersion, record.Receipt = reason, "", nil
+		return seoThemeWorkerObservation{record: previous}, c.record(ctx, record)
+	}
 	peer := c.peers[previous.Scope]
 	if peer.client == nil {
-		previous.Reason, previous.CurrentVersion, previous.Receipt = "template_worker_enrollment_unavailable", "", nil
-		return out, c.record(ctx, previous)
-	}
-	receipt, statusErr := peer.client.Status(ctx, c.op.Artifact.ID, c.op.Payload)
-	if statusErr != nil && !errors.Is(statusErr, themeartifact.ErrAbsent) && !errors.Is(statusErr, themeartifact.ErrConflict) {
-		previous.Reason, previous.CurrentVersion, previous.Receipt = "template_worker_receipt_unavailable", "", nil
-		return out, c.record(ctx, previous)
-	}
-	info, err := peer.client.Info(ctx)
-	if err != nil || !c.validPeerInfo(info, previous.Scope) {
-		previous.Reason, previous.CurrentVersion, previous.Receipt = "template_worker_version_unavailable", "", nil
-		return out, c.record(ctx, previous)
+		return pending("template_worker_enrollment_unavailable")
 	}
 	a := c.op.Artifact
-	// The node samples its own clock while reading current under the
-	// generation lock. A central expiry alone cannot rule out delayed sends.
-	remoteExpired := !info.ObservedAt.Before(a.Expires)
-	permitExpired := remoteWorkerApplyPermitExpired(previous.ApplyAttempts, a.Expires, info.ObservedAt, time.Now())
-	next := previous
-	next.CurrentVersion, next.Reason, next.Receipt = info.CurrentVersion, "", nil
+	observation, err := peer.client.ObserveOperation(ctx, a.ID, c.op.Payload)
+	var receipt *themeartifact.Receipt
+	var info themeartifact.WorkerInfo
+	var atomic *themeartifact.OperationObservation
+	legacyConflict := false
 	switch {
-	case previous.State == "conflict" || errors.Is(statusErr, themeartifact.ErrConflict):
-		next.State, next.Reason = "conflict", "template_worker_version_conflict"
-	case errors.Is(statusErr, themeartifact.ErrAbsent) || receipt.State == "prepared":
+	case err == nil:
+		if observation.Contract != themeartifact.OperationObservationContract || observation.Operation != a.ID ||
+			observation.Payload != c.op.Payload || observation.Worker.ObservedAt.IsZero() {
+			return pending("template_worker_receipt_unavailable")
+		}
+		atomic, receipt, info = &observation, observation.Receipt, observation.Worker
+	case errors.Is(err, themeartifact.ErrObservationUnsupported):
+		legacy, statusErr := peer.client.Status(ctx, a.ID, c.op.Payload)
 		switch {
-		case info.CurrentVersion != a.Source || previous.State == "applied" || previous.State == "restored" ||
-			previous.State == "restoring" || previous.State == "restore_unknown" || previous.State == "restore_rejected":
-			next.State, next.Reason = "conflict", "template_worker_version_conflict"
-		case previous.State == "rejected":
-			next.State, next.Reason = "rejected", previous.Reason
-			if previous.ApplyAttempts > 1 && !remoteExpired {
+		case statusErr == nil:
+			receipt = &legacy
+		case errors.Is(statusErr, themeartifact.ErrConflict):
+			// Old status errors do not identify which current generation
+			// was present. A separate read can only prove a third version.
+			legacyConflict = true
+		case !errors.Is(statusErr, themeartifact.ErrAbsent):
+			return pending("template_worker_receipt_unavailable")
+		}
+		info, err = peer.client.Info(ctx)
+		if err != nil {
+			return pending("template_worker_version_unavailable")
+		}
+	default:
+		return pending("template_worker_receipt_unavailable")
+	}
+	if !c.validPeerInfo(info, previous.Scope) {
+		return pending("template_worker_version_unavailable")
+	}
+	if receipt != nil && !c.validPeerReceipt(*receipt) {
+		return pending("template_worker_receipt_unavailable")
+	}
+	next, settled := c.classifyWorkerObservation(previous, info, receipt, atomic, legacyConflict)
+	if !settled {
+		return pending("template_worker_observation_pending")
+	}
+	return seoThemeWorkerObservation{record: next, fresh: true}, c.record(ctx, next)
+}
+
+func (c *seoThemeWorkerCluster) classifyWorkerObservation(previous db.SEOTemplateWorkerState, info themeartifact.WorkerInfo,
+	receipt *themeartifact.Receipt, atomic *themeartifact.OperationObservation, legacyConflict bool) (db.SEOTemplateWorkerState, bool) {
+	a := c.op.Artifact
+	next := previous
+	next.CurrentVersion, next.Reason, next.Receipt = info.CurrentVersion, "", receipt
+	current := next.CurrentVersion
+	status := ""
+	if receipt != nil {
+		status = receipt.State
+	} else if legacyConflict {
+		status = "conflict"
+	}
+	if current != a.Source && current != a.Target {
+		next.State, next.Reason = "conflict", "template_worker_version_conflict"
+		return next, true
+	}
+	if previous.State == "conflict" {
+		if previous.IndependentConflict {
+			next.Reason = "template_worker_version_conflict"
+			return next, true
+		}
+		if atomic == nil {
+			return next, false
+		}
+		if (previous.CurrentVersion == "" || previous.CurrentVersion == a.Source || previous.CurrentVersion == a.Target) &&
+			(status == "applied" && current == a.Target || status == "restored" && current == a.Source) {
+			next.State, next.Reason, next.ConflictCorrection = status, "template_worker_conflict_corrected", atomic
+			return next, true
+		}
+		next.Reason = "template_worker_version_conflict"
+		return next, true
+	}
+	if atomic == nil && (status == "conflict" || (status == "" || status == "prepared") && current == a.Target ||
+		(status == "applied" || status == "restoring") && current == a.Source) {
+		// Status can be sampled before the original request settles, with
+		// Info sampled after. Do not settle or send from mixed evidence.
+		return next, false
+	}
+	switch {
+	case (status == "" || status == "prepared") && current == a.Source:
+		switch previous.State {
+		case "applied", "restored", "restoring", "restore_unknown", "restore_rejected":
+			if atomic == nil {
+				return next, false
+			}
+			next.State, next.Reason = "conflict", "template_worker_atomic_conflict"
+		case "rejected":
+			next.Reason = previous.Reason
+			if previous.ApplyAttempts > 1 && info.ObservedAt.Before(a.Expires) {
 				// A rejected retry does not settle an earlier uncertain send.
-				return seoThemeWorkerObservation{record: next}, c.record(ctx, next)
+				return next, false
 			}
-		case permitExpired:
-			next.State, next.Reason = "expired", "template_worker_apply_permit_expired"
 		default:
-			next.State = "unapplied"
-			if previous.ApplyAttempts > 0 {
-				next.Reason = "template_worker_waiting_retry"
+			if remoteWorkerApplyPermitExpired(previous.ApplyAttempts, a.Expires, info.ObservedAt, time.Now()) {
+				next.State, next.Reason = "expired", "template_worker_apply_permit_expired"
+			} else {
+				next.State = "unapplied"
+				if previous.ApplyAttempts > 0 {
+					next.Reason = "template_worker_waiting_retry"
+				}
 			}
 		}
-		if c.validPeerReceipt(receipt) {
-			next.Receipt = &receipt
-		}
-	case c.validPeerReceipt(receipt) && receipt.State == "applied" && info.CurrentVersion == a.Target && previous.State != "restored":
-		next.Receipt = &receipt
+	case status == "applied" && current == a.Target && previous.State != "restored":
 		if previous.State == "restore_rejected" {
 			next.Reason = previous.Reason
 		} else {
 			next.State = "applied"
 		}
-	case c.validPeerReceipt(receipt) && receipt.State == "restoring" && info.CurrentVersion == a.Target:
-		next.State, next.Receipt = "restoring", &receipt
-	case c.validPeerReceipt(receipt) && receipt.State == "restored" && info.CurrentVersion == a.Source:
-		next.State, next.Receipt = "restored", &receipt
+	case status == "restoring" && current == a.Target:
+		next.State = "restoring"
+	case status == "restored" && current == a.Source:
+		next.State = "restored"
 	default:
 		next.State, next.Reason = "conflict", "template_worker_receipt_conflict"
+		if atomic != nil {
+			next.Reason = "template_worker_atomic_conflict"
+		}
 	}
-	return seoThemeWorkerObservation{record: next, fresh: true}, c.record(ctx, next)
+	return next, true
 }
 
 func remoteWorkerApplyPermitExpired(attempts int, expires, workerObserved, now time.Time) bool {
@@ -320,8 +391,6 @@ func (c *seoThemeWorkerCluster) Apply(ctx context.Context, artifact themeartifac
 		switch {
 		case errors.Is(err, themeartifact.ErrScope):
 			node.State, node.Reason, node.Receipt = "rejected", "template_worker_scope_rejected", nil
-		case errors.Is(err, themeartifact.ErrConflict):
-			node.State, node.Reason, node.CurrentVersion, node.Receipt = "conflict", "template_worker_version_conflict", "", nil
 		case err != nil:
 			node.State, node.Reason, node.CurrentVersion, node.Receipt = "apply_unknown", "template_worker_apply_response_unknown", "", nil
 		default:
@@ -360,8 +429,6 @@ func (c *seoThemeWorkerCluster) Restore(ctx context.Context, operation, payload 
 		switch {
 		case errors.Is(err, themeartifact.ErrScope) && node.Receipt != nil && node.Receipt.State == "applied":
 			node.State, node.Reason = "restore_rejected", "template_restore_rejected"
-		case errors.Is(err, themeartifact.ErrConflict):
-			node.State, node.Reason, node.CurrentVersion, node.Receipt = "conflict", "template_worker_version_conflict", "", nil
 		default:
 			node.State, node.Reason, node.CurrentVersion, node.Receipt = "restore_unknown", "template_worker_restore_response_unknown", "", nil
 		}
