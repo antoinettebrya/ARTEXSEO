@@ -6,6 +6,8 @@
 
 站点配置的凭据由现有密钥封装加密。保存后显示待验证，成功请求后才显示证据状态。同步页分开展示实际覆盖、缺失或未定稿、空结果、已归档成功版本与失败原因。已知供应方费用记录为整数微美元，未知费用保持空值。
 
+Search Console 的 OAuth 客户端 ID、密钥和刷新令牌应来自同一客户端。通过 Google OAuth Playground 取令牌时，先选择使用自己的 OAuth 凭据，并在同一个客户端下验证令牌可刷新，再保存配置。同步状态分别显示 OAuth 刷新请求和 Search Console 资源权限的错误。令牌端点的诊断记录使用经过校验的固定错误分类和 HTTP 状态。 [Google OAuth Playground](https://developers.google.com/oauthplayground/)
+
 在原发布策略中选定固定 WordPress permalink 和创建规则，并在插件本地配置同一允许范围。示例 permalink 为 `/guides/%postname%/`，创建规则为 `{"prefix":"/guides/","slug_prefix":"guide"}`。保留已有 `ARTEXSEO_BRIDGE_RELEASE_PATHS` 精确范围。新增本地配置如下。
 
 ```php

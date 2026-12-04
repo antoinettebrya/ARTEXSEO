@@ -51,8 +51,21 @@ const sourceStates: Record<string, string> = {
 };
 const reasons: Record<string, string> = {
   gsc_window_not_final_or_missing: "统计日期尚未定稿或缺少数据",
-  gsc_property_denied: "当前 Google 账号无权访问此资源",
-  gsc_reauthorize: "Google 授权已失效",
+  gsc_property_denied: "当前 Google 账号无权读取此 Search Console 资源。请核对资源地址，并确认授权账号具有该资源的访问权限。",
+  gsc_reauthorize: "Google 拒绝了令牌刷新。再次同步可查看更具体的原因。",
+  gsc_oauth_invalid_grant: "Google 拒绝了刷新令牌。请先用同一个 OAuth 客户端在授权工具中验证令牌能刷新，再将该客户端的三项凭据一起保存。",
+  gsc_oauth_invalid_client: "Google 拒绝了 OAuth 客户端认证。请核对客户端 ID 和密钥是否属于同一个仍启用的客户端。",
+  gsc_oauth_invalid_scope: "Google 拒绝了 OAuth 授权范围。请重新授权并选择 Search Console 只读权限（webmasters.readonly）。",
+  gsc_oauth_policy_denied: "Google 的组织或应用策略阻止了 OAuth 授权。请使用获准账号，或联系管理员核对授权策略。",
+  gsc_oauth_invalid_request: "Google 拒绝了 OAuth 请求参数。请完整填写客户端 ID、密钥和为该客户端生成的刷新令牌。",
+  gsc_oauth_http_rejected: "Google 拒绝用刷新令牌换取访问令牌。请核对同一 OAuth 客户端的三项凭据，必要时重新授权。",
+  gsc_oauth_access_denied: "Google 在获取访问令牌时拒绝了授权。请核对授权账号和 OAuth 应用的授权设置，再重新授权。",
+  gsc_oauth_rate_limited: "Google OAuth 暂时限流。请等待下一次同步。",
+  gsc_oauth_unavailable: "暂时无法连接 Google OAuth。请查看下一次同步计划。",
+  gsc_oauth_quota_exceeded: "Google 拒绝继续发放访问令牌。请检查 OAuth 客户端所在项目的用量限制。",
+  gsc_oauth_request_invalid: "平台无法发起 Google OAuth 请求。请检查同步服务的连接配置。",
+  gsc_oauth_invalid_response: "Google OAuth 返回的令牌结果无法使用。请稍后再试，持续失败时联系平台管理员。",
+  gsc_oauth_response_too_large: "Google OAuth 返回的结果超出读取上限。请稍后再试，持续失败时联系平台管理员。",
   gsc_property_out_of_scope: "Google 资源与当前站点范围不匹配",
   gsc_scope_no_intersection: "本次路径不在已验证的 Google 资源目录内",
   gsc_rate_limited: "Google Search Console 暂时限流",
@@ -316,7 +329,14 @@ function SourceConfig({ source, endpoint, onChanged }: {
             <label className="space-y-1 text-sm">Search Console 资源
               <Input required={enabled} name="property" defaultValue={settings.property ?? ""} placeholder="sc-domain:example.com 或完整 URL 前缀" maxLength={512} />
             </label>
-            {enabled && <p className="text-xs text-muted-foreground">使用对该资源有权限的 OAuth 只读授权（webmasters.readonly）。</p>}
+            {enabled && <div className="space-y-1 text-xs text-muted-foreground">
+              <p>使用有权读取此资源的 Google 账号授予只读权限 <code className="break-all">https://www.googleapis.com/auth/webmasters.readonly</code>。客户端 ID、密钥和刷新令牌须对应同一个 OAuth 客户端。</p>
+              <p>在授权结果中填写 <code>refresh_token</code>。<code>access_token</code> 用于调用接口，授权码用于换取令牌。</p>
+              <p>通过 Playground 生成时，请在客户端配置中加入回调地址 <code className="break-all">https://developers.google.com/oauthplayground</code>，再在 Playground 设置中选择使用自己的 OAuth 凭据。</p>
+              <a href="https://developers.google.com/oauthplayground/" target="_blank" rel="noopener noreferrer" className="inline-block underline underline-offset-4">
+                打开 Google OAuth Playground
+              </a>
+            </div>}
             {enabled && <CredentialFields required={requiresCredentials} fields={[
               ["client_id", "Google OAuth 客户端 ID", false], ["client_secret", "Google OAuth 客户端密钥", true],
               ["refresh_token", "Google OAuth 刷新令牌", true],

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -17,10 +18,11 @@ import (
 )
 
 const (
-	gscBaseURL  = "https://www.googleapis.com"
-	gscTokenURL = "https://oauth2.googleapis.com/token"
-	gscMaxRows  = 100_000
-	gscMaxPages = 128
+	gscBaseURL           = "https://www.googleapis.com"
+	gscTokenURL          = "https://oauth2.googleapis.com/token"
+	gscOAuthFailureLimit = 4 << 10
+	gscMaxRows           = 100_000
+	gscMaxPages          = 128
 )
 
 // GSCMaxWindowDays bounds an inclusive collection window.
@@ -206,16 +208,57 @@ func (c *GSCClient) accessToken(ctx context.Context) (string, error) {
 		AccessToken string `json:"access_token"`
 		TokenType   string `json:"token_type"`
 	}
-	if err := providerDecode(ctx, c.http, req, "gsc_oauth", false, &response); err != nil {
-		if e, ok := err.(*ProviderError); ok && (e.HTTPStatus == http.StatusBadRequest || e.HTTPStatus == http.StatusUnauthorized || e.HTTPStatus == http.StatusForbidden) {
-			e.Code = "gsc_reauthorize"
-		}
+	if err := providerDecodeWithRejection(ctx, c.http, req, "gsc_oauth", false, &response, gscOAuthRejection); err != nil {
 		return "", err
 	}
 	if !validSecret(response.AccessToken, 8192) || (response.TokenType != "" && !strings.EqualFold(response.TokenType, "bearer")) {
 		return "", &ProviderError{Code: "gsc_oauth_invalid_response"}
 	}
 	return response.AccessToken, nil
+}
+
+func gscOAuthRejection(res *http.Response) error {
+	fallback := providerHTTPError("gsc_oauth", false, res.StatusCode)
+	switch res.StatusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+	default:
+		return fallback
+	}
+	if res.ContentLength > gscOAuthFailureLimit {
+		return fallback
+	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, gscOAuthFailureLimit+1))
+	if err != nil || len(body) > gscOAuthFailureLimit {
+		return fallback
+	}
+	// Only known error identifiers become public reason codes. Descriptions
+	// and other upstream fields may contain credential material.
+	var failure struct {
+		Code    string `json:"error"`
+		Subtype string `json:"error_subtype"`
+	}
+	if json.Unmarshal(body, &failure) != nil {
+		return fallback
+	}
+	var code string
+	switch failure.Code {
+	case "invalid_grant":
+		code = "gsc_oauth_invalid_grant"
+		if failure.Subtype == "invalid_rapt" {
+			code = "gsc_oauth_policy_denied"
+		}
+	case "invalid_client", "deleted_client", "unauthorized_client":
+		code = "gsc_oauth_invalid_client"
+	case "invalid_scope":
+		code = "gsc_oauth_invalid_scope"
+	case "admin_policy_enforced", "org_internal":
+		code = "gsc_oauth_policy_denied"
+	case "invalid_request", "unsupported_grant_type":
+		code = "gsc_oauth_invalid_request"
+	default:
+		return fallback
+	}
+	return &ProviderError{Code: code, HTTPStatus: res.StatusCode}
 }
 
 // VerifyProperty checks the provider's current permission for this exact

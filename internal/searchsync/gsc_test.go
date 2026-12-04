@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -49,6 +50,92 @@ func gscFixtureClient(t *testing.T, upstream http.HandlerFunc, size int) *GSCCli
 		t.Fatal(err)
 	}
 	return client
+}
+
+func TestGSCOAuthClassifiesRefreshFailuresWithoutForwardingProviderData(t *testing.T) {
+	const (
+		origin  = "https://tenant.example.test"
+		client  = "fixture-client"
+		secret  = "fixture-secret-+%&"
+		refresh = "fixture-refresh-+/=&"
+	)
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		code      string
+		retryable bool
+	}{
+		{"refresh rejected", 400, `{"error":"invalid_grant","error_description":"reflected fixture-refresh-+/=&"}`, "gsc_oauth_invalid_grant", false},
+		{"client rejected with bad request", 400, `{"error":"invalid_client","error_description":"reflected fixture-secret-+%&"}`, "gsc_oauth_invalid_client", false},
+		{"client rejected with unauthorized", 401, `{"error":"invalid_client"}`, "gsc_oauth_invalid_client", false},
+		{"client removed", 400, `{"error":"deleted_client"}`, "gsc_oauth_invalid_client", false},
+		{"scope rejected", 400, `{"error":"invalid_scope"}`, "gsc_oauth_invalid_scope", false},
+		{"organization policy", 403, `{"error":"admin_policy_enforced"}`, "gsc_oauth_policy_denied", false},
+		{"session policy", 400, `{"error":"invalid_grant","error_subtype":"invalid_rapt"}`, "gsc_oauth_policy_denied", false},
+		{"invalid request", 400, `{"error":"invalid_request"}`, "gsc_oauth_invalid_request", false},
+		{"unknown identifier", 400, `{"error":"fixture-refresh-+/=&","error_subtype":"invalid_rapt"}`, "gsc_oauth_http_rejected", false},
+		{"non JSON denial", 403, `<html>fixture-secret-+%&</html>`, "gsc_oauth_access_denied", false},
+		{"oversized JSON", 400, `{"error":"invalid_grant","error_description":"` + strings.Repeat("x", gscOAuthFailureLimit) + `"}`, "gsc_oauth_http_rejected", false},
+		{"rate limited", 429, `{"error":"invalid_grant"}`, "gsc_oauth_rate_limited", true},
+		{"request timeout", 408, `{"error":"invalid_grant"}`, "gsc_oauth_unavailable", true},
+		{"provider unavailable", 503, `{"error":"invalid_grant"}`, "gsc_oauth_unavailable", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var refreshCalls, resourceCalls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path != "/oauth" {
+					resourceCalls.Add(1)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				refreshCalls.Add(1)
+				if req.Method != http.MethodPost || req.URL.RawQuery != "" || req.Header.Get("Content-Type") != "application/x-www-form-urlencoded" ||
+					req.ParseForm() != nil || req.PostForm.Get("grant_type") != "refresh_token" || req.PostForm.Get("client_id") != client ||
+					req.PostForm.Get("client_secret") != secret || req.PostForm.Get("refresh_token") != refresh {
+					t.Error("misencoded OAuth refresh request")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer upstream.Close()
+			c, err := NewGSC(GSCCredentials{ClientID: client, ClientSecret: secret, RefreshToken: refresh}, HTTPOptions{
+				Client: upstream.Client(), BaseURL: upstream.URL, TokenURL: upstream.URL + "/oauth",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = c.VerifyProperty(t.Context(), origin+"/", origin)
+			want := ProviderError{Code: tc.code, HTTPStatus: tc.status, Retryable: tc.retryable}
+			var got *ProviderError
+			if !errors.As(err, &got) || *got != want || err.Error() != tc.code {
+				t.Fatal("refresh result did not match the expected safe classification")
+			}
+			metadata, err := json.Marshal(got)
+			if err != nil || strings.Contains(string(metadata), secret) || strings.Contains(string(metadata), refresh) || strings.Contains(string(metadata), "error_description") {
+				t.Fatal("provider data escaped into OAuth diagnostics")
+			}
+			if refreshCalls.Load() != 1 || resourceCalls.Load() != 0 {
+				t.Fatal("failed authorization reached Search Console or repeated the refresh")
+			}
+		})
+	}
+}
+
+func TestGSCPropertyPermissionFailureIsSeparateFromOAuth(t *testing.T) {
+	const origin = "https://tenant.example.test"
+	client := gscFixtureClient(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet || req.URL.EscapedPath() != "/webmasters/v3/sites/https:%2F%2Ftenant.example.test%2F" {
+			t.Error("expected the exact property verification request")
+		}
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"error":"invalid_client","error_description":"fixture-secret"}`)
+	}, 0)
+	err := client.VerifyProperty(t.Context(), origin+"/", origin)
+	var got *ProviderError
+	if !errors.As(err, &got) || *got != (ProviderError{Code: "gsc_property_denied", HTTPStatus: http.StatusForbidden}) {
+		t.Fatal("Search Console property denial lost its separate classification")
+	}
 }
 
 func readGSCFixtureQuery(t *testing.T, req *http.Request) gscQuery {

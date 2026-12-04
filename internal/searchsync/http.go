@@ -72,6 +72,11 @@ func validSecret(value string, maxBytes int) bool {
 }
 
 func providerDecode(ctx context.Context, client *http.Client, req *http.Request, provider string, paid bool, into any) error {
+	return providerDecodeWithRejection(ctx, client, req, provider, paid, into, nil)
+}
+
+func providerDecodeWithRejection(ctx context.Context, client *http.Client, req *http.Request, provider string, paid bool, into any,
+	reject func(*http.Response) error) error {
 	// Do not begin a paid operation with an already cancelled task.
 	if err := ctx.Err(); err != nil {
 		return err
@@ -82,6 +87,9 @@ func providerDecode(ctx context.Context, client *http.Client, req *http.Request,
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
+		if reject != nil {
+			return reject(res)
+		}
 		return providerHTTPError(provider, paid, res.StatusCode)
 	}
 	if res.ContentLength > maxResponseBytes {
