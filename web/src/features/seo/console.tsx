@@ -130,6 +130,7 @@ function SitePolicy() {
 
 function WorkspaceSettings({ runtimeEnabled }: { runtimeEnabled: boolean }) {
   const settings = useSEORequest<Settings>("/settings");
+  const signIn = useSEORequest<{ site_member_login_enabled: boolean }>("/auth/status");
   if (settings?.error) return <Notice error>{settings.error}</Notice>;
   if (!settings?.value) return <Notice>{t("Loading SEO records…")}</Notice>;
   return (
@@ -145,8 +146,14 @@ function WorkspaceSettings({ runtimeEnabled }: { runtimeEnabled: boolean }) {
           <dd>{settings.value.task_concurrency_enabled ? settings.value.task_concurrency_limit : t("Unlimited")}</dd>
           <dt>{t("Model Pool")}</dt>
           <dd>{settings.value.llm_pool_enabled ? t("Enabled") : t("Disabled")}</dd>
-          <dt>{t("Site member access")}</dt>
-          <dd>{t("Read-only")}</dd>
+          {signIn?.value?.site_member_login_enabled === true && <>
+            <dt>{t("Site member access")}</dt>
+            <dd>{t("Read-only")}</dd>
+          </>}
+          {signIn?.value?.site_member_login_enabled === false && <>
+            <dt>登录方式</dt>
+            <dd>管理员单账号</dd>
+          </>}
         </dl>
       </CardContent>
     </Card>
