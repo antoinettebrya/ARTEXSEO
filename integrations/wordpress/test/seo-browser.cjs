@@ -34,9 +34,10 @@ async function newContext(browser, token, memberSession = "") {
 }
 
 async function mutation(page, suffix, action, expected = 200) {
-  const reply = page.waitForResponse((res) => res.url().endsWith(suffix) && ["PUT", "POST"].includes(res.request().method()));
-  await action();
-  const response = await reply;
+  const [response] = await Promise.all([
+    page.waitForResponse((res) => res.url().endsWith(suffix) && ["PUT", "POST"].includes(res.request().method())),
+    action(),
+  ]);
   assert.equal(response.status(), expected, `${suffix} ${(await response.text()).slice(0, 200)}`);
   return response.json();
 }
@@ -191,10 +192,12 @@ async function operator(browser) {
 
     await page.goto(base + "/chat/?site=beta");
     await goalTarget.selectOption(site);
+    await page.locator("#seo-goal-kind").selectOption("workflow");
     await page.locator("#seo-goal").fill("R5 acceptance control");
     const task = await mutation(page, "/api/seo/v1/tasks",
       () => page.getByRole("button", { name: "Submit SEO goal", exact: true }).click(), 202);
     assert.equal(task.site_id, site);
+    assert.equal(task.kind, "workflow");
     await page.goto(`${base}/function/tasks/detail/?site=${site}&id=${task.id}`);
     const paused = await mutation(page, "/control", () => page.getByRole("button", { name: "Pause", exact: true }).click());
     assert.equal(paused.runtime_state, "paused");
