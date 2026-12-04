@@ -12,6 +12,7 @@ image="$2"
 command -v certutil >/dev/null
 docker image inspect "$image" >/dev/null
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/artexseo-preview-artifact.XXXXXXXX")"
+scratch="$(cd "$scratch" && pwd -P)"
 project="artex-preview-$(basename "$scratch" | cut -d. -f2 | tr '[:upper:]' '[:lower:]')"
 uid="$(id -u)"
 gid="$(id -g)"
@@ -19,10 +20,8 @@ cd "$scratch"
 readonly wp_image=wordpress@sha256:9b46af6a41fd0dcb2e5cf85033a6350d05010356847ede1cfcac5cf94292eb26
 readonly cli_image=wordpress:cli-php8.3@sha256:fc50189ac8d3256891d0d964f8d80cf62189eb6262f53c7fd8bfc40debd71029
 compose=(docker compose -p "$project" -f preview/compose.yml -f preview/browser-fixture.yml)
-legacy_listener=""
 cleanup() {
   if [ "$?" -ne 0 ]; then "${compose[@]}" logs --tail=25 browser wordpress >&2 || true; fi
-  if [ -n "$legacy_listener" ]; then docker rm -f "$legacy_listener" >/dev/null 2>&1 || true; fi
   "${compose[@]}" down --volumes >/dev/null 2>&1 || true
   cd /
   if ! rm -rf "$scratch" 2>/dev/null; then
@@ -325,25 +324,48 @@ docker run --rm --network none --user 1000:1000 --entrypoint /bin/sh --mount "$s
 printf '%s\n' 'PASS regular file at socket path remained intact'
 
 use_socket_fixture live
-legacy_listener="$(docker run -d --network none --user 1000:1000 --entrypoint node --mount "$socket_mount" "$image" \
-  -e 'process.umask(0o077); require("node:net").createServer((client) => client.end()).listen(process.argv[1]);' "$socket_path")"
-wait_for_socket "$legacy_listener"
-live_socket="$(socket_stamp)"
-require_refusal 1 '预览套接字仍在使用或无法确认状态'
-test "$(socket_stamp)" = "$live_socket"
-wait_for_socket "$legacy_listener"
+"${compose[@]}" run --rm --no-deps -T --entrypoint node browser -e '
+  const assert = require("node:assert/strict");
+  const fs = require("node:fs");
+  const net = require("node:net");
+  const { execFile } = require("node:child_process");
+  const socket = process.argv[1];
+  process.umask(0o077);
+  const legacy = net.createServer((client) => client.end());
+  legacy.listen(socket, () => {
+    const original = fs.lstatSync(socket);
+    execFile(process.execPath, ["/opt/artexseo-preview/browser.cjs"], { timeout: 5000 },
+      (error, _stdout, stderr) => {
+        assert.equal(error?.code, 1, stderr);
+        assert.match(stderr, /预览套接字仍在使用或无法确认状态/);
+        assert.equal(fs.lstatSync(socket).ino, original.ino);
+        const client = net.createConnection(socket);
+        client.once("connect", () => { client.destroy(); legacy.close(); });
+        client.setTimeout(1000, () => process.exit(1));
+      });
+  });
+' "$socket_path"
 printf '%s\n' 'PASS uncoordinated live listener remained intact'
 
-docker rm -f "$legacy_listener" >/dev/null
-legacy_listener=""
-use_socket_fixture foreign
-docker run --rm --network none --user 0:0 --entrypoint node --mount "$socket_mount" "$image" -e '
-  process.umask(0o077);
-  require("node:net").createServer().listen(process.argv[1], () => process.exit(0));
+# Keep both test UIDs on a Linux filesystem so host bind mounts cannot remap the socket owner.
+docker run --rm --network none --user 0:0 --entrypoint node \
+  --tmpfs /run/artexseo-preview:rw,uid=1000,gid=1000,mode=0700 \
+  --mount "type=bind,src=$scratch/preview/browser.json,dst=/etc/artexseo-preview/browser.json,readonly" \
+  --mount "type=bind,src=$scratch/preview/keys,dst=/etc/artexseo-preview/keys,readonly" "$image" -e '
+  const assert = require("node:assert/strict");
+  const { execFileSync, spawnSync } = require("node:child_process");
+  const fs = require("node:fs");
+  const socket = process.argv[1];
+  execFileSync(process.execPath, ["-e", "process.umask(0o077); " +
+    "require(\"node:net\").createServer().listen(process.argv[1], () => process.exit(0));", socket], { timeout: 3000 });
+  const foreign = fs.lstatSync(socket);
+  assert(foreign.isSocket() && foreign.uid === 0 && (foreign.mode & 0o777) === 0o700);
+  const rejected = spawnSync(process.execPath, ["/opt/artexseo-preview/browser.cjs"],
+    { uid: 1000, gid: 1000, encoding: "utf8", timeout: 5000 });
+  assert.equal(rejected.status, 1, rejected.stderr);
+  assert.match(rejected.stderr, /预览套接字所有者、权限或文件类型无效/);
+  const retained = fs.lstatSync(socket);
+  assert(retained.isSocket() && retained.uid === foreign.uid && retained.ino === foreign.ino);
 ' "$socket_path"
-foreign_socket="$(socket_stamp)"
-case "$foreign_socket" in *:0:700:socket) ;; *) printf 'Unexpected foreign socket: %s\n' "$foreign_socket" >&2; exit 1 ;; esac
-require_refusal 1 '预览套接字所有者、权限或文件类型无效'
-test "$(socket_stamp)" = "$foreign_socket"
 printf '%s\n' 'PASS socket owned by a different user remained intact'
 printf '%s\n' 'PASS production WordPress calls and external provider calls: 0'
